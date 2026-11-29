@@ -3,6 +3,8 @@
 #
 #   bash ironbrew1-linux/run.sh              # sample input
 #   bash ironbrew1-linux/run.sh myscript.lua # your input
+#   bash ironbrew1-linux/run.sh -w myscript.lua
+#       also stamp the ＫＹＸ watermark (tools/watermark.py)
 #
 # Requires: git, unzip, gcc, node/npm, curl (all present in a stock sandbox).
 # Optional: DOTNET=/path/to/dotnet  to reuse an existing .NET 8 host instead of
@@ -24,6 +26,18 @@ else
   DOTNET="${IRONBREW1_DOTNET:-/tmp/ironbrew1-dotnet}/dotnet"
 fi
 
+WM=0
+if [ "${1:-}" = "-w" ] || [ "${1:-}" = "--watermark" ]; then
+  WM=1
+  shift
+fi
+
 echo "== 2. obfuscate =="
 INPUT="$(realpath "${1:-$HERE/sample/test.lua}")"
 DOTNET="$DOTNET" WORK="$WORK" INPUT="$INPUT" bash "$HERE/build.sh"
+
+if [ "$WM" = 1 ]; then
+  echo "== 3. watermark =="
+  # 只对未压缩产物有意义（压缩版是 Base36+LZW，没有 Base85 段）
+  python3 "$HERE/tools/watermark.py" "$HERE/out/out.lua"
+fi

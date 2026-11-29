@@ -7,6 +7,7 @@ sandbox**, with every third-party input pinned.
 ```bash
 bash ironbrew1-linux/run.sh                 # sample input -> out/out*.lua   (~8 s cold)
 bash ironbrew1-linux/run.sh my_script.lua   # your input
+bash ironbrew1-linux/run.sh -w my_script.lua  # + stamp the ＫＹＸ watermark
 ```
 
 Requires only what a stock sandbox already has: `git`, `unzip`, `gcc`, `node`, `curl`.
@@ -38,9 +39,30 @@ ironbrew1-linux/
 ├── vendor/             darklua-wasm-0.1.0.tgz + CHECKSUMS.sha256
 ├── patches/            lopcodes.{h,c}, lvm.c (opcode patch) + lua-5.1.1.tar.gz
 ├── sample/test.lua     the Roblox demo from the zip
+├── tools/watermark.py  ＫＹＸ watermark (see tools/README.md)
 ├── out/                LuaCompiler-O.so + out.lua / out_comp.lua / out_dyncomp.lua
 └── README.md
 ```
+
+## ＫＹＸ watermark
+
+`tools/watermark.py` stamps a visible mark into the Base85 stream **and makes the
+decoder require it**. Delete or alter the mark and the product silently OOMs on
+IronBrew's own anti-tamper bomb instead of running.
+
+```bash
+python3 ironbrew1-linux/tools/watermark.py out.lua            # apply (backs up .orig)
+python3 ironbrew1-linux/tools/watermark.py out.lua --check    # inspect
+python3 ironbrew1-linux/tools/watermark.py out.lua --strip    # remove
+```
+
+Verified with the `环境.zip` toolchain — Luau and Lua 5.1.5 both produce byte-identical
+output to the unmarked product, while deleting the mark, swapping it for ASCII `KYX`,
+or changing any single character all end in exit 137 (silent OOM). Details and the
+mechanism: [`tools/README.md`](tools/README.md).
+
+Note: full-width `ＫＹＸ` is mandatory. ASCII `K`/`Y`/`X` are 75/89/88, all inside the
+Base85 digit range 33..117, so they would be consumed as digits and break the stream.
 
 ## Result
 
