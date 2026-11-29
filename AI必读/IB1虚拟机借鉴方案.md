@@ -122,6 +122,64 @@ IB1 能写 `l[ek[h]+m]` 是因为它的常量池是**一段连续字节流**，`
 产物报 `attempt to perform arithmetic (add) on number and nil`。
 必须带 `{{CONSTS}}` 前缀精确匹配。
 
+### 第二轮：常量描述符惰性物化（2026-11-18）
+
+在索引混淆之上再加一层：**常量表不再在构造期一次填满**。
+
+原来 `state == s_consts` 分支里，N 个常量的 `{kind, payload, raw_idx}`
+三元组是**一次性全部建好**的：
+
+```lua
+for _=1,N do
+    if t==1 then enc_c[_] = {1, read_byte()~=0}
+    elseif t==2 then enc_c[_] = {2, numbers[raw+1], raw}   -- 立刻取池
+    elseif t==3 then enc_c[_] = {3, strings[raw+1], raw}
+    end
+end
+```
+
+改成只存一个**扁平数字描述符**，把三元组推迟到首次访问：
+
+```lua
+desc[_] = kind * 2^32 + raw_idx      -- 单个数，无表、无池引用
+```
+
+`__index` 里在「查 `enc_c`」失败后插入物化分支：
+
+```lua
+if not e then
+    local dv = desc[k]
+    if dv then
+        desc[k] = nil                       -- 就地销毁
+        local dk = math_floor(dv / 2^32)
+        local di = dv - dk * 2^32
+        -- dk == 1/2/3 还原三元组
+        enc_c[k] = e                        -- 物化结果写回，供缓存清空后复用
+    end
+end
+```
+
+要点与踩坑：
+
+1. **必须写回 `enc_c[k]`**。`cache` 满 `CONST_CACHE_LIMIT`(32) 会整体清空；
+   只销毁 `desc[k]` 不写回，缓存一清该常量就永久丢失。症状是
+   `attempt to get length of a nil value`，且只在常量访问次数 >32 的用例上出现
+   （`examples/print.lua` 访问次数少，测不出来）。
+2. **打包基数只能用 `format_num`，不能用 `obfuscate_num`**。
+   后者会引入 `BIG_POOL` 的模运算包装（`a % big`），而 Lua 里 `%` 对
+   大于 2^53 的浮点值不精确，2^32 会被污染成非整值。
+   症状是 `attempt to perform arithmetic (mod) on table and number`，
+   而且**随机出现**（取决于 `BIG_POOL` 抽到哪个大数）。
+3. `desc` 必须是 `mt_consts` **同一作用域**的局部变量，不能挂到表上
+   （`t.desc`）。挂表会在 `__index` 里递归触发自身，直接 stack overflow。
+
+实测：产物从 119142 B → 125646 B（描述符数组比三元组表多一层索引开销），
+`examples/print.lua` 输出与源**逐字节一致**。
+
+**收益边界（必须说清楚）**：`global_numbers` / `global_strings` 两个池
+仍然在启动时全量读入（受 payload 链式加密限制，无法随机定位），
+所以这层只抹掉了「槽位 → 池下标」的对应关系，抹不掉池本身。
+
 ---
 
 ## 1. 现状核实表
@@ -142,6 +200,7 @@ IB1 能写 `l[ek[h]+m]` 是因为它的常量池是**一段连续字节流**，`
 | 12 | 闭包令牌闸门 | ❌ **缺失** | `chunk.consts` 等是公开字段，随处可读 |
 | 13 | 时变偏移 | ❌ **缺失** | 全仓无 `rotationOffset` |
 | 14 | 静默 OOM 炸弹 | ❌ **缺失** | 建议**不要**加（见 §15） |
+| 15 | 常量描述符惰性物化 | ✅ **已做** | `desc[k]` 首次访问才展开，就地销毁 |
 
 ---
 

@@ -493,9 +493,17 @@ impl Generator {
         let var_tbl = rng.name();
         let var_idx_chunk = rng.name();
         let var_e = rng.name();
+        let var_desc = rng.name();
+        let var_dv = rng.name();
+        let var_dk = rng.name();
+        let var_di = rng.name();
         let var_cache = rng.name();
         let var_cache_n = rng.name();
         let cache_limit_obf = rng.obfuscate_num(CONST_CACHE_LIMIT, 1, &keys);
+        // 描述符打包基数：kind * desc_p + raw_idx（双精度下 < 2^53，精确）。
+        // 必须用 format_num 而不是 obfuscate_num：后者会引入 BIG_POOL 的模运算
+        // 包装，`a % BIG` 在 Lua 里走浮点，导致 2^32 被污染成非精确值。
+        let desc_p = rng.format_num(4294967296i64);
 
         let var_state = rng.name();
         let s_init = rng.range(0x100, 0xFFF) as i64;
@@ -539,6 +547,7 @@ impl Generator {
                         {var_state} = {obf_s_consts}; \
                     elseif {var_state} == {obf_s_consts} then \
                         local {var_enc_c}={{}}; \
+                        local {var_desc}={{}}; \
                         local {var_cache}={{}}; \
                         local {var_cache_n}={zero_obf2}; \
                         local mt_consts={{}}; \
@@ -551,6 +560,22 @@ impl Generator {
                                 return cached \
                             end; \
                             local {var_e}={var_enc_c}[{var_idx_chunk}]; \
+                            if not {var_e} then \
+                                local {var_dv}={var_desc}[{var_idx_chunk}]; \
+                                if {var_dv} then \
+                                    {var_desc}[{var_idx_chunk}]=nil; \
+                                    local {var_dk}=math_floor({var_dv}/{desc_p}); \
+                                    local {var_di}={var_dv}-{var_dk}*{desc_p}; \
+                                    if {var_dk}=={one_obf} then \
+                                        {var_e}={{{one_obf},{var_di}~={zero_obf}}} \
+                                    elseif {var_dk}=={two_obf} then \
+                                        {var_e}={{{two_obf},{global_numbers}[{var_di}+{one_obf}],{var_di}}} \
+                                    else \
+                                        {var_e}={{{three_obf},{global_strings}[{var_di}+{one_obf}],{var_di}}} \
+                                    end \
+                                    {var_enc_c}[{var_idx_chunk}]={var_e}; \
+                                end \
+                            end; \
                             if not {var_e} then \
                                 return nil \
                             end; \
@@ -574,15 +599,11 @@ impl Generator {
                         for _={one_obf},{fn_a5}() do \
                             {t}={fn_a3}(); \
                             if {t}=={one_obf} then \
-                                {var_enc_c}[_]={{1,{fn_a3}()~={zero_obf}}} \
+                                {var_desc}[_]={one_obf}*{desc_p}+{fn_a3}() \
                             elseif {t}=={two_obf} then \
-                                local raw_idx={fn_a5}(); \
-                                local idx=raw_idx+1; \
-                                {var_enc_c}[_]={{2,{global_numbers}[idx],raw_idx}} \
+                                {var_desc}[_]={two_obf}*{desc_p}+{fn_a5}() \
                             elseif {t}=={three_obf} then \
-                                local raw_idx={fn_a5}(); \
-                                local idx=raw_idx+1; \
-                                {var_enc_c}[_]={{3,{global_strings}[idx],raw_idx}} \
+                                {var_desc}[_]={three_obf}*{desc_p}+{fn_a5}() \
                             end \
                         end; \
                         {var_state} = {obf_s_protos}; \
@@ -632,6 +653,11 @@ impl Generator {
             var_idx_chunk = var_idx_chunk,
             var_state_flag = var_state_flag,
             var_e = var_e,
+            var_desc = var_desc,
+            var_dv = var_dv,
+            var_dk = var_dk,
+            var_di = var_di,
+            desc_p = desc_p,
             fn_dec_num = fn_dec_num,
             fn_dec_str = fn_dec_str,
             zero_obf = rng.obfuscate_num(0i64, 1, &keys),
