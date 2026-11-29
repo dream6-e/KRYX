@@ -235,6 +235,20 @@ impl Generator {
         let kf_c_arr = rng.name();
         let kf_consts = rng.name();
         let kf_protos = rng.name();
+        // 常量索引里「+1」的等价随机表达式（恒等于 1）。
+        // 目的是让 `Consts[imm+1]` 这个模式在产物里不成立。
+        // 只用两种一定恒等于 1、且不依赖任何全局的形态。
+        // 必须带外层括号：它会被拼进 `[imm+EXPR]`，优先级不能出问题。
+        let cbase_expr = {
+            let v = rng.range(2, 9);
+            match rng.range(0, 3) {
+                // `((v+v)/(v+v)*1)` → 恒为 1，但不含字面量 1
+                0 => format!("(({a}+{a})/({a}+{a}))", a = v),
+                // `((v*v+1-v*v))` → 恒为 1
+                _ => format!("(({a}*{a}+1-{a}*{a}))", a = v),
+            }
+        };
+
         let fn_bx = rng.name();
         let fn_ba = rng.name();
         let fn_bs = rng.name();
@@ -285,6 +299,7 @@ impl Generator {
         let var_a_arr = rng.name();
         let var_b_arr = rng.name();
         let var_c_arr = rng.name();
+
         let mut block_execute_def = String::new();
         // sample2 形态：执行器也是大表里的一个方法（`?:function(v,...)`），
         // 这样收尾的标识符压缩能把它和其余方法一起压成 1~2 字符。
@@ -305,7 +320,7 @@ impl Generator {
         block_execute_def.push_str(&format!("local inst_C = {}[{}]; ", var_c_arr, var_pc));
         block_execute_def.push_str(&format!("{} = {} + 1; ", var_pc, var_pc));
         
-        let cfg = OpcodeConfig { pc: var_pc.clone(), stk: var_stk.clone(), consts: format!("chunk.{}", kf_consts), top: var_top.clone(), insts: var_insts.clone(), inst: var_inst.clone(), upvals: "upvals".to_string(), env: "env".to_string(), protos: format!("chunk.{}", kf_protos), proto_nups: kf_nups.clone(), handlers: String::new(), varargs: var_varargs.clone(), varargs_len: var_varargs_len.clone(), virtual_closures: var_vc.clone(), builtin_reg: var_builtin_reg.clone(), global_get: gget.clone(), global_set: gset.clone() };
+        let cfg = OpcodeConfig { pc: var_pc.clone(), stk: var_stk.clone(), consts: format!("chunk.{}", kf_consts), top: var_top.clone(), insts: var_insts.clone(), inst: var_inst.clone(), upvals: "upvals".to_string(), env: "env".to_string(), protos: format!("chunk.{}", kf_protos), proto_nups: kf_nups.clone(), const_base: cbase_expr.clone(), handlers: String::new(), varargs: var_varargs.clone(), varargs_len: var_varargs_len.clone(), virtual_closures: var_vc.clone(), builtin_reg: var_builtin_reg.clone(), global_get: gget.clone(), global_set: gset.clone() };
         let mut raw_handlers = Opcodes::generate_handlers(&mapped_opcodes, &cfg, self.ctx.seed).replace("execute(", &format!("{}(", fn_execute));
         
         raw_handlers = raw_handlers.replace(
@@ -359,6 +374,40 @@ impl Generator {
             for &op in &current_ops { handlers_list.push((op, code_str.clone())); }
         }
         handlers_list.sort_by_key(|h| h.0);
+
+        // ── 幽灵 opcode（诱饵分派分支）────────────────────────────────
+        //
+        // 追加若干个**永远不会被执行**的分派分支：它们占据分派树的节点，
+        // 让静态分析无法从树的规模推断真实 opcode 数量。
+        //
+        // 关键约束：假 handler 的代码体必须是**真实 handler 的复制**，
+        // 不能手写。手写的假 handler 一旦在变量命名/语句顺序/空格上
+        // 与真 handler 有差异，反而成了识别特征。
+        //
+        // 这些 opcode 编号不会出现在任何指令列里（指令是编译器生成的，
+        // 只可能取真实编号），所以运行时走不到。
+        if handlers_list.len() >= 4 {
+            let real_n = handlers_list.len();
+            let ghost_n = rng.range(real_n / 6, real_n / 3 + 1).max(2);
+            // 真实编号是 80000..99999（见 Opcodes::generate_opcode_map），
+            // 幽灵编号取在 60000..79999，保证不与真实编号冲突，
+            // 且范围看起来和真实编号是同一类。
+            let mut ghost_ids: Vec<u32> = Vec::with_capacity(ghost_n);
+            let mut guard = 0usize;
+            while ghost_ids.len() < ghost_n && guard < 4096 {
+                guard += 1;
+                let cand = rng.range(60000, 80000) as u32;
+                if !ghost_ids.contains(&cand) {
+                    ghost_ids.push(cand);
+                }
+            }
+            for gid in ghost_ids {
+                let pick = rng.range(0, real_n);
+                let body = handlers_list[pick].1.clone();
+                handlers_list.push((gid, body));
+            }
+            handlers_list.sort_by_key(|h| h.0);
+        }
 
         if !handlers_list.is_empty() { 
             block_execute_def.push_str(&build_opcode_tree(&handlers_list, 0, handlers_list.len() - 1, "op", &keys, &mut rng)); 

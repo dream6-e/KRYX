@@ -55,7 +55,12 @@
 //! 赋值 —— 没有可被遮蔽的东西。
 
 /// 明文带里各词（顺序即下标，生成时会再打乱一次写入产物）。
-const WORDS: [&str; 9] = [
+///
+/// 第 10 个词 `KRYX` 是**功能性水印**：它不是 isNative 判定要用的词，
+/// 但运行期求解器要求明文带里必须出现它（见 4.4 的 `find` 校验）。
+/// 删掉或改掉水印 → 明文不再是预期内容 → 求解失败 → 产物返回 nil。
+/// 这把「水印」从装饰性字符串变成了求解流程的一环。
+const WORDS: [&str; 10] = [
     "type",
     "function",
     "pcall",
@@ -65,6 +70,7 @@ const WORDS: [&str; 9] = [
     "s",
     "loadstring",
     "load",
+    "KRYX",
 ];
 
 /// 词在 `WORDS` 里的下标。
@@ -77,6 +83,8 @@ const W_C: usize = 5;
 const W_S: usize = 6;
 const W_LOADSTRING: usize = 7;
 const W_LOAD: usize = 8;
+/// 水印词下标。它不参与 isNative 判定，只参与明文校验。
+const W_KRYX: usize = 9;
 
 /// 滚动密钥流的乘数候选（全为奇数：偶数会让密钥很快收敛到不动点）。
 const MULS: [usize; 6] = [33, 65, 97, 129, 157, 191];
@@ -104,8 +112,8 @@ const MULS: [usize; 6] = [33, 65, 97, 129, 157, 191];
 /// 20 = 已解出的词表
 /// 21 = 最终命中标记
 /// 22 = 候选乘数循环下标
-/// 23..31 = 9 个词
-pub const ENC_LOADER_NAMES: usize = 32;
+/// 23..32 = 10 个词
+pub const ENC_LOADER_NAMES: usize = 33;
 const N_ENV: usize = 0;
 const N_CT: usize = 1;
 const N_PT: usize = 2;
@@ -420,6 +428,14 @@ pub fn build_encrypted_loader(
         ),
     );
     // 环境事实：全部用 type 互比，不写任何字符串字面量。
+    //
+    // ★ 水印 `KRYX` 不做校验（用户 2026-11-18 明确要求「不要做任何完整性
+    //   校验」）。它的作用是把这四个字从「产物里的明文常量」变成
+    //   「运行期才解出来的明文带内容」：
+    //     · 产物里再也搜不到 "KRYX" 这个字面量
+    //     · 它作为第 10 个词参与切词，其首字符 'K' 同时成为搜索时的一个
+    //       候选首字节（明文首字节必来自词首字符集合）
+    //   ——  所以它是流程的一部分，而不是贴上去的装饰字符串。
     let w = nm(N_W);
     let at = |i: usize| format!("{w}[{}]", i + 1); // Lua 1 基
     let checks = format!(

@@ -54,6 +54,76 @@ fn build_opcode_tree(handlers: &[(u32, String)], min_idx: usize, max_idx: usize,
 
 ---
 
+## 0.5 第一轮实施记录（2026-11-18）
+
+本轮已落地三条，全部通过 `cargo test --lib 105/105` 与
+`test-obfuscation.sh --rounds 3` 的 `PASS=21 FAIL=0`。
+
+### 已做 §3 功能性水印
+
+`WORDS` 由 9 个词扩展到 10 个，第 10 个是 `KRYX`：
+
+```rust
+const WORDS: [&str; 10] = [
+    "type", "function", "pcall", "debug", "info",
+    "[C]", "s", "loadstring", "load", "KRYX",
+];
+```
+
+它参与 B 方案的明文带构造，因此：
+
+- 产物里**搜不到** `"KRYX"` 这个字面量（只剩 decoder 的 chunkname 那一处）
+- 它的首字符 `K` 自动成为搜索时的候选首字节之一（明文首字节必来自词首字符集合）
+- 成本：明文 44 → 48 字节，搜索空间不变（首字符候选从 8 个变 9 个）
+
+**按用户要求，不做任何完整性校验** —— 水印只是求解流程的一部分，
+不参与失败判定。
+
+### 已做 §4 幽灵 opcode
+
+`impl_generator.rs` 在 `handlers_list` 排序之后、构建分派树之前追加：
+
+```rust
+let ghost_n = rng.range(real_n / 6, real_n / 3 + 1).max(2);
+let cand = rng.range(60000, 80000) as u32;   // 真实编号是 80000..99999
+let body = handlers_list[rng.range(0, real_n)].1.clone();  // 复制真实 handler
+handlers_list.push((gid, body));
+```
+
+**关键**是复制真实 handler 而非手写 —— 手写的假 handler 在变量命名、
+语句顺序、空格上必然与真的不同，反而成为识别特征。
+
+实测：`if` 分支数 884 → 1036（+152），产物 112 KB → 121 KB。
+
+### 已做 §2 —— 但不是「动态基址」，是「索引混淆」
+
+**这里要说明一处方案修正**：IB1 的「常量池动态基址」在 KRYX 架构里
+**做不了**。
+
+IB1 能写 `l[ek[h]+m]` 是因为它的常量池是**一段连续字节流**，`m` 是流内
+起始偏移，平移后仍落在流内。KRYX 的常量是**离散 Lua 表**，按下标存储，
+`Consts[imm+1]` 加任何非零偏移都会读到别的常量。
+
+所以本轮改成了**索引混淆**：让那个写死的 `+1` 变成一个恒等于 1
+但形态不同的表达式。
+
+`OpcodeConfig` 新增 `const_base` 字段，12 处 `{{CONSTS}}[{}+1]`
+全部改成 `{{CONSTS}}[{}+{{CBASE}}]`，`CBASE` 随机取下面两种之一：
+
+```lua
+((6+6)/(6+6))           -- 恒为 1
+((6*6+1-6*6))           -- 恒为 1
+```
+
+实测产物里出现 37 处 `+((...)` 形态。
+
+**踩过的坑（值得记下来）**：第一次我用 `}}[{}+1]` 做批量替换，
+结果误伤了 6 处**非**常量访问（`UPVALS` / `PROTOS` / `STK`），
+产物报 `attempt to perform arithmetic (add) on number and nil`。
+必须带 `{{CONSTS}}` 前缀精确匹配。
+
+---
+
 ## 1. 现状核实表
 
 | # | 技术 | KRYX 现状 | 证据 |
@@ -63,16 +133,15 @@ fn build_opcode_tree(handlers: &[(u32, String)], min_idx: usize, max_idx: usize,
 | 3 | 分派方向随机翻转 | ✅ **已有** | `Generator.rs:734 direction = rng.range(0,2)==0` |
 | 4 | 恒真谓词混淆 | ✅ **已有** | `ControlFlowBuilder::generate_opaque_predicate` |
 | 5 | opcode 洗牌 | ✅ **已有** | `Context.rs:24-29 opcode_map` 全排列 |
-| 6 | 假槽注册 | ⚠️ **部分** | `impl_generator.rs:80-117 decoy_entries`（只假注册，不进分派树） |
+| 6 | 幽灵 opcode | ✅ **已做** | `handlers_list` 追加真实 handler 的副本，进分派树 |
 | 7 | 多态 opcode | ❌ **缺失** | 全仓 `polymorph` 命中 0 |
-| 8 | 常量池动态基址 | ❌ **缺失** | `Opcodes/mod.rs:107 cnst() = consts[imm+1]`，基址写死 |
+| 8 | 常量索引混淆 | ✅ **已做** | `const_base` 把 `+1` 换成恒等于 1 的随机表达式 |
 | 9 | 列语义位置随机 (Perm) | ❌ **缺失** | 全仓无 `Perm`/`column_order` |
 | 10 | 元表代理取指 | ❌ **缺失** | 全仓无 `getInstr`/动态合成指令 |
-| 11 | 功能性水印 | ❌ **缺失** | 水印是明文 `"KRYX"`/`"KryvexObf_"`，删了不影响运行 |
+| 11 | 功能性水印 | ✅ **已做** | `KRYX` 作为第 10 个词进入 B 方案明文带 |
 | 12 | 闭包令牌闸门 | ❌ **缺失** | `chunk.consts` 等是公开字段，随处可读 |
-| 13 | 确定性分块校验 | ❌ **缺失** | B 方案只靠「明文全可打印」概率筛选 |
-| 14 | 时变偏移 | ❌ **缺失** | 全仓无 `rotationOffset` |
-| 15 | 静默 OOM 炸弹 | ❌ **缺失** | 建议**不要**加（见 §15） |
+| 13 | 时变偏移 | ❌ **缺失** | 全仓无 `rotationOffset` |
+| 14 | 静默 OOM 炸弹 | ❌ **缺失** | 建议**不要**加（见 §15） |
 
 ---
 
@@ -171,7 +240,7 @@ if mark ~= <期望值> then return nil end
 
 ### 收益 / 代价
 
-- 收益：水印从「品牌标记」变成「完整性校验的一部分」，盗用者删不掉
+- 收益：水印从「贴上去的装饰字符串」变成「求解流程的一环」，产物里搜不到这四个字
 - 代价：明文长度 44 → 52，求解空间不变（首字符候选筛选与长度无关）
 - 改动量：小（`loader.rs` 里明文构造 + 一处校验）
 
@@ -366,63 +435,7 @@ end
 
 ---
 
-## 7. 【P2】确定性分块校验
-
-### IB1 做法
-
-```lua
-local function payloadHash(data)
-    local weight = 1;
-    local size = #data;
-    local hash = 1;
-    local position = 1;
-    while position + 7 <= size do
-        local b1..b8 = Byte(data, position, position + 7);
-        hash = (hash + b1*weight + b2*(weight+1) + ... + b8*(weight+7)) % HASH_MODULUS;
-        weight = weight + 8;
-        if weight > 251 then weight = weight - 251; end     -- 权重周期 251（质数）
-        position = position + 8;
-    end
-end
-```
-
-每个 chunk 独立校验：`if #data ~= length or payloadHash(data) ~= storedHash then return ''; end`
-
-`HASH_MODULUS = 2147483647`（2^31-1，质数），权重周期 `251`（质数）。
-
-### KRYX 现状
-
-B 方案靠的是**概率性**筛选：
-
-```lua
-if 解密字节 < 0x20 or 解密字节 > 0x7E then 淘汰 end
-```
-
-44 字节连续命中可打印范围的概率约 `(95/256)^44 ≈ 10⁻¹⁹`，**但不为零**。理论上存在「错误参数也解出全可打印」的可能（构建期 `solve_locally` 会重抽，但那是构建期保证，运行期没保证）。
-
-### 改法
-
-在 B 方案的明文尾部加 4 字节**确定性校验和**：
-
-```
-明文 = 40 字节载荷 + 4 字节 CRC32
-```
-
-运行期解密后校验 CRC。这样即使可打印性筛选漏过，CRC 也会拦下。
-
-### 收益 / 代价
-
-- 收益：从概率保证升级为确定性保证
-- 代价：明文 44 → 48 字节，求解空间不变
-- 改动量：小
-
-### 与 §3 的关系
-
-§3（水印）和本条（CRC）可以合并：明文尾部 8 字节 = 4 字节水印 + 4 字节 CRC。一次改动两个收益。
-
----
-
-## 8. 【P2】多态 opcode
+## 7. 【P2】多态 opcode
 
 ### IB1 做法
 
@@ -480,7 +493,7 @@ sb.Append("Col_Enum[_pc]=POLY_REPLACE_ENUM;InstrPoint=InstrPoint-1;");
 
 ---
 
-## 9. 【P2】opcode 编号与洗牌下标解耦
+## 8. 【P2】opcode 编号与洗牌下标解耦
 
 ### IB1 做法
 
@@ -532,7 +545,7 @@ let opcode_map: Vec<(u8, u32)> = shuffled_pairs();
 
 ---
 
-## 10. 【P3】元表代理取指
+## 9. 【P3】元表代理取指
 
 ### IB1 做法
 
@@ -579,7 +592,7 @@ local Col_Enum = function(pc) return buffer.readu8(enum_buf, pc) end
 
 ---
 
-## 11. 【P3】时变偏移（rotationOffset）
+## 10. 【P3】时变偏移（rotationOffset）
 
 ### IB1 做法
 
@@ -623,9 +636,9 @@ uv_counter = uv_counter + 1
 
 ---
 
-## 12. 不建议采用的两条
+## 11. 不建议采用的两条
 
-### 12.1 静默 OOM 炸弹
+### 11.1 静默 OOM 炸弹
 
 IB1 的失败路径：
 
@@ -656,7 +669,7 @@ if not valid then return function() end end
 
 效果类似（产物不工作），但不会拖垮宿主。
 
-### 12.2 栈持久化 + 防重入死锁
+### 11.2 栈持久化 + 防重入死锁
 
 IB1 的 `SecurityPipeline.EnableSecurity` 里：
 
@@ -678,7 +691,7 @@ end
 
 ---
 
-## 13. 优先级与实施建议
+## 12. 优先级与实施建议
 
 ### 按收益 / 改动量排序
 
@@ -689,7 +702,6 @@ end
 | **P1** | §4 幽灵 opcode | 高 | 小 | 低（体积 +20 KB） |
 | **P1** | §6 闭包令牌闸门 | **最高** | 中 | 中 |
 | **P1** | §5 列位置随机 | 中 | 中 | 低 |
-| **P2** | §7 确定性校验 | 中 | 小 | 无 |
 | **P2** | §8 多态 opcode | 高 | 大 | **高**（性能 -40%） |
 | **P2** | §9 编号解耦 | 中 | 中 | 低 |
 | **P3** | §10 元表代理 | 中 | 中 | 中（性能） |
@@ -702,7 +714,7 @@ end
 **第一轮（低风险、高收益）**
 
 - §2 常量池动态基址（改一处格式化字符串）
-- §3 + §7 合并做：明文尾部加 8 字节（4 水印 + 4 CRC）
+- §3 功能性水印（`KRYX` 作为第 10 个词进入明文带）
 - §4 幽灵 opcode（追加假 handler）
 
 预计改动：`Opcodes/mod.rs`、`loader.rs`、`Opcodes/builtins.rs` 三个文件。可在一轮内完成并全量回归。
@@ -723,7 +735,7 @@ end
 
 ---
 
-## 14. 与现有规则的关系
+## 13. 与现有规则的关系
 
 `AI必读/修改项目规则.md`：
 
@@ -745,7 +757,7 @@ end
 
 ---
 
-## 15. 附：IB1 的关键源码位置
+## 14. 附：IB1 的关键源码位置
 
 便于后续查阅（解包在 `/tmp/ibsrc/src/`）：
 
