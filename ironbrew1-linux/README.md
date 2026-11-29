@@ -1,90 +1,108 @@
-# IronBrew 1 — running the zip on Linux
+# IronBrew 1 — reproducible Linux runner
 
-`Ironbrew 1.zip` ships **only source + build output**: a .NET 8 C# obfuscator. Two things it
-needs are missing and the sandbox is offline, so the run has to be stitched together. This
-directory does that and keeps the produced artifacts.
+`Ironbrew 1.zip` is source + build output for a .NET 8 Lua/Luau obfuscator. It does not run
+as shipped (see *Why it breaks* below). This directory makes it **one command from a clean
+sandbox**, with every third-party input pinned.
+
+```bash
+bash ironbrew1-linux/run.sh                 # sample input -> out/out*.lua   (~8 s cold)
+bash ironbrew1-linux/run.sh my_script.lua   # your input
+```
+
+Requires only what a stock sandbox already has: `git`, `unzip`, `gcc`, `node`, `curl`.
+Everything lands in `/tmp` (runtime, node_modules, staging); the repo stays small.
+
+## What is pinned
+
+| input | pin | where |
+|---|---|---|
+| .NET 8 runtime | commit `3a23181bf600e9aec4b8ed9010fc0126ef331b2b` of `kus/cs2-modded-server`, 3 paths sparse-checked out | `fetch-dotnet.sh` |
+| darklua shim | `darklua-wasm@0.1.0` tarball, sha256 `5cc7383e…` | `vendor/` + `vendor/CHECKSUMS.sha256` |
+| Lua source | `lua-5.1.1.tar.gz`, sha256 `df4fedfa…` | `patches/` + `CHECKSUMS.sha256` |
+| IronBrew binary | shipped inside `Ironbrew 1.zip`, used untouched | repo root |
+| dotnet.com / nuget.org / apt / GitHub release assets / docker | **unreachable from the sandbox** | — |
+
+`run.sh` verifies the checksums first and aborts on mismatch. `fetch-dotnet.sh` re-runs are a
+no-op (`already present`). `LuaCompiler-O.so` is committed and byte-identical when rebuilt
+(sha256 `ea7e00ec…`), so a cold build and a warm one agree.
+
+## Layout
 
 ```
 ironbrew1-linux/
-├── build.sh            one-shot: native lib -> stage CLI -> obfuscate test.lua
-├── extract-test.sh     pulls test.lua out of the zip
-├── darklua.js          darklua CLI shim (rules part of darkluaconfig.json) via darklua-wasm
-├── sample/test.lua     the Roblox demo script from the zip
-├── out/LuaCompiler-O.so        Lua 5.1.1 + IronBrew opcode table (patched build)
-└── out/out*.lua                the obfuscated products
+├── run.sh              fetch runtime -> build -> obfuscate   (entry point)
+├── fetch-dotnet.sh     pinned .NET 8 from GitHub            -> /tmp/ironbrew1-dotnet
+├── build.sh            LuaCompiler-O.so + stage CLI + obfuscate
+├── darklua.js          darklua CLI shim over darklua-wasm
+├── extract-test.sh     pull sample/test.lua out of the zip
+├── vendor/             darklua-wasm-0.1.0.tgz + CHECKSUMS.sha256
+├── patches/            lopcodes.{h,c}, lvm.c (opcode patch) + lua-5.1.1.tar.gz
+├── sample/test.lua     the Roblox demo from the zip
+├── out/                LuaCompiler-O.so + out.lua / out_comp.lua / out_dyncomp.lua
+└── README.md
 ```
 
 ## Result
 
-The project **does produce obfuscated output** once the missing native library is built.
-`test.lua` (12.8 KB Roblox GUI demo) becomes a single-line 215 KB VM blob:
+`sample/test.lua` (12.8 KB Roblox GUI demo) → single-line VM blob:
 
-```
+```lua
 -- this file was generated using ironbrew1
 return(function(a,b,c,d,e,f,g,h,i,j,j,k,l,m,n,o,o,o,o,p,q,...)local r={70423,17554,-78386,...
 ```
 
 | product | flags | size |
 |---|---|---|
-| `out/out.lua` | default | 214 768 B |
-| `out/out_comp.lua` | `--compression` | 152 165 B |
-| `out/out_dyncomp.lua` | `--dynamic-opcodes --compression` | 146 879 B |
+| `out/out.lua` | default | ~220 KB |
+| `out/out_comp.lua` | `--compression` | ~155 KB |
+| `out/out_dyncomp.lua` | `--dynamic-opcodes --compression` | ~155 KB |
 
-All three pass a Lua 5.1 syntax check. A trivial `print("hi")` input produces a 184 KB blob
-that actually executes and prints `hi`, so the generated VM and constant decryption work.
-The Roblox demo itself can't finish outside Roblox — it dies inside the VM's environment
-lookup (`attempt to index a nil value`) because `game`, `Instance`, `UDim2`, … don't exist.
-Output is intentionally randomised, so two runs of the same input give different bytes.
+Output is randomised per run (sizes and md5 vary); all three variants pass a Lua 5.1 syntax
+check. Verified end-to-end with a `print`/loop program: all three variants execute and print
+the right values, so the custom VM, constant decryption and the anti-tamper gate all work.
+The Roblox demo itself cannot finish outside Roblox — it dies in the VM's environment lookup
+(`attempt to index a nil value`) because `game`, `Instance`, `UDim2`, … do not exist.
 
-## Why it does not run out of the box
+## Why it breaks without this
 
-1. **`LuaCompiler-O` (native Lua) is not in the zip.** `LuaCompiler.cs` P/Invokes a library
-   with a *non-standard* ABI: `lua_*` / `luaL_*` names, plus the C# side re-implements
-   `string.dump`'s layout. A plain `liblua5.1.so` is close but not usable as-is.
-2. **It is not stock Lua 5.1 either.** `IronBrew1.Bytecode.Opcode` inserts seven extra
-   opcodes after `POW` (`BOR BAND BXOR BLSHFT BRSHFT BNOT INTDIV` → 45 opcodes where 5.1 has
-   38). With a stock build, every instruction from `POW` up decodes as the wrong opcode, so
-   `SecurityPipeline` cannot find the `JMP B == -1` marker it inserts into the anti-tamper
-   prologue and the run always dies with:
+1. **`LuaCompiler-O` is not in the zip.** `LuaCompiler.cs` P/Invokes a native lib with a
+   non-standard ABI (`lua_*` / `luaL_*` names, C#-side reimplementation of `string.dump`).
+2. **It is not stock Lua 5.1.** `IronBrew1.Bytecode.Opcode` inserts seven opcodes after `POW`
+   (`BOR BAND BXOR BLSHFT BRSHFT BNOT INTDIV` → 45 where 5.1 has 38). A stock build decodes
+   every instruction from `POW` up one slot off, so `SecurityPipeline` never finds the
+   `JMP B == -1` marker it injects and dies with:
 
    ```
    System.InvalidOperationException: Sequence contains no matching element
       at IronBrew1.Obfuscation.VM.SecurityPipeline.EnableSecurity(...) line 1339
    ```
 
-   `patches/lopcodes.{h,c}`, `patches/lvm.c` add those opcodes (with real VM semantics), and
-   `build.sh` compiles them into `out/LuaCompiler-O.so`. With that library the whole
-   pipeline succeeds. (`--no-security` cannot bypass it; the anti-tamper stage is not gated.)
+   `patches/lopcodes.{h,c}` + `patches/lvm.c` add those opcodes with real VM semantics;
+   `build.sh` compiles them into `out/LuaCompiler-O.so`. `--no-security` does **not** bypass
+   this stage.
 3. **`darklua` is missing.** `IronBrew.Obfuscate` shells out to `darklua process --config …`
-   for the LUAU→Lua 5.1 transpile (`+=`, `continue`, `::type::`, …). The real binary is a
-   GitHub release asset, which this sandbox cannot reach; `darklua.js` reproduces the rule
-   pipeline with the `darklua-wasm` npm package (`npm install darklua-wasm`). Its rule set is
-   slightly narrower than 0.19 — `convert_luau_number`, `remove_floor_division`,
-   `remove_attribute`, `remove_unused_variable`, `remove_continue` are skipped.
-4. **No .NET runtime, no apt, no NuGet.** A portable .NET 8 host is enough to run the
-   prebuilt DLL; `build.sh` takes it via `DOTNET=/path/to/dotnet`.
-5. **Source ≠ binary.** The prebuilt `IronBrew1.dll` has a stripped PDB and uses opcodes
-   (`PushCodeAndPerm`, `PushVMInternal`, `PushDecryptor`, `Add NNN`, …) that don't exist in
-   the included `.cs`, and looks for the template marker `JMP B == -1` that the source
-   doesn't insert — i.e. the binary is built from a different, later revision than the code
-   in the zip. Use the binary as shipped.
+   for the LUAU→5.1 transpile (`+=`, `continue`, `::type::`, …). Its binary is a GitHub
+   release asset (blocked), so `darklua.js` reproduces the rule pipeline via `darklua-wasm`.
+   The wasm build is narrower than 0.19: `convert_luau_number`, `remove_floor_division`,
+   `remove_attribute`, `remove_unused_variable`, `remove_continue` are skipped. Consequence:
+   input still using Luau-only syntax after those rules (`continue`, `//`, typed arrays)
+   will fail the Lua 5.1 parse.
+4. **No .NET runtime installable.** `fetch-dotnet.sh` pulls a trimmed 8.0.3 runtime from a
+   public repo that vendors it, pinned by SHA. Any existing host works too:
+   `DOTNET=/path/to/dotnet bash ironbrew1-linux/run.sh`.
+5. **Source ≠ binary.** The prebuilt `IronBrew1.dll` carries opcodes (`PushCodeAndPerm`,
+   `PushVMInternal`, `PushDecryptor`, …) that the `.cs` in the zip does not define, and it
+   looks for a template marker the source does not emit — it is built from a later revision.
+   Use the binary as shipped; rebuilding from source will not reproduce it.
 
-## Running it
+## Caveat when running products on stock Lua 5.1
 
-```bash
-DOTNET=/path/to/dotnet bash ironbrew1-linux/build.sh
-# then for your own input
-cd ironbrew1-linux/.work/run
-"DOTNET" "IronBrew1 CLI.dll" your_script.lua [--compression] [--dynamic-opcodes] \
-    [--no-strings] [--no-security] [--platform <name>] [--watermark <text>]
-# -> out.lua
-```
+The generated loader unpacks its constants with a single `unpack(...)`, which exceeds
+`LUAI_MAXCSTACK` (2048) in stock Lua 5.1. LUAU (the tool's default target) has no such limit.
+For local testing, raise that limit in `luaconf.h` (nothing else needs changing).
 
-`LuaCompiler-O.so` is ABI-compatible with the DLL, so it can be dropped next to any copy of
-the CLI. It is the only piece that had to be rebuilt; `IronBrew1.dll` is used untouched.
+## Adding a new runtime donor
 
-## Caveat for stock Lua 5.1
-
-The generated loader unpacks its constants with `unpack(...)` in one call, which exceeds
-`LUAI_MAXCSTACK` (2048) in stock Lua 5.1. LUAU (the tool's default target) has no such
-limit. For local testing the limit was raised (2 147 483) with no other change.
+`fetch-dotnet.sh` only assumes a public repo that vendors `dotnet` + `host/fxr/<ver>` +
+`shared/Microsoft.NETCore.App/<ver>`. To repin, change `DONOR_REPO` / `DONOR_SHA` /
+`DONOR_ROOT` and the version checks; keep the SHA, never a branch.
