@@ -106,3 +106,65 @@ For local testing, raise that limit in `luaconf.h` (nothing else needs changing)
 `fetch-dotnet.sh` only assumes a public repo that vendors `dotnet` + `host/fxr/<ver>` +
 `shared/Microsoft.NETCore.App/<ver>`. To repin, change `DONOR_REPO` / `DONOR_SHA` /
 `DONOR_ROOT` and the version checks; keep the SHA, never a branch.
+
+---
+
+## 在 Luau / Lua 5.1 上验证产物（`环境.zip`）
+
+`环境.zip`（仓库根目录，用户上传）带两套参考运行时：
+
+| 二进制 | 版本 | `LUAI_MAXCSTACK` |
+|---|---|---|
+| `toolchains/bin/luau` | Luau 0.735 | 无此限制 |
+| `toolchains/bin/luau-compile` | Luau 0.735 | — |
+| `toolchains/bin/lua5.1` | Lua 5.1.5 | **8000**（不是默认的 2048，所以大常量表不爆栈） |
+
+一键验证：
+
+```bash
+bash ironbrew1-linux/luau/test-luau.sh                        # 纯 Lua 程序
+bash ironbrew1-linux/luau/test-luau.sh my.lua rbx             # Roblox 脚本，带桩
+```
+
+`luau/test-luau.sh` 会解出工具链、重新混淆、然后让三个产物分别跑 `luau` 和 `lua5.1`，
+最后再让 `luau-compile` 编译一遍。
+
+## 已实测结论
+
+纯 Lua 程序（循环 / 函数 / `ipairs` / `setmetatable` / `pcall`）：
+
+```
+out / out_comp / out_dyncomp × {luau, lua5.1.5, luau-compile}   → ALL PASS
+```
+
+Roblox 演示 `sample/test.lua` + `luau/roblox-stub.lua`：
+
+```
+== 原版基线（未混淆）: 18 行输出 ==
+== out        == OK luau（与原版逐行一致，18 行）  OK lua5.1.5（前 15 行一致）  OK luau-compile
+== out_comp   == OK luau（18 行）                  OK lua5.1.5（前 15 行一致）  OK luau-compile
+== out_dyncomp== OK luau（18 行）                  OK lua5.1.5（前 15 行一致）  OK luau-compile
+ALL PASS
+```
+
+**混淆产物在 Luau 上的输出与未混淆原版逐行完全一致**（唯一排除的一行是 `math.random`
+的结果，本来就不该一致）。`lua5.1.5` 跑到第 15 行后停住，因为原版脚本本身用了 Luau 专有
+的 `math.round` —— 原版在 `lua5.1` 上同样停在那里，不是混淆造成的。
+
+## Roblox 桩要点（`luau/roblox-stub.lua`）
+
+混淆器生成的反篡改门会**真的校验** Roblox 数学：
+
+```lua
+Vector3(-5,4,-3):Cross(Vector3(2,-6,7))      -- 必须是 (10, 29, 22)
+Vector3(-5,4,-3):Dot(Vector3(7,-3,9))        -- 必须是 -74
+CFrame(5,-7,11):PointToWorldSpace(Vector3(2,3,-4))  -- 必须是 (7, -4, 7)
+Rect(-8,12,14,19)  -- Min.X == -8, Max.Y == 19
+NumberRange(-11, 39) -- Min/Max
+```
+
+任何一项不对，`tamperBad = 1`，脚本进入 `for _=1,37 do for _=1,9000000000 do ... end end`
+的炸弹循环 —— 表现为**没有任何输出、吃满内存后被 OOM 杀掉**（实测约 32 秒）。
+所以桩里这些类的数值是精确实现的，其余 Roblox API 才是"万能对象"。
+
+这也顺带证明了混淆器的**反篡改检测是真的有效**，而不是摆设。

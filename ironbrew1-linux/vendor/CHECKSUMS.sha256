@@ -2,3 +2,5 @@
 # (paths are relative to ironbrew1-linux/)
 5cc7383e65bbce83ebb1dee53d290659c884443b735a38e3eb1326c789fd88b8  vendor/darklua-wasm-0.1.0.tgz
 df4fedfa18332e21784b8ef197be49296a90ac17d6187cdb8fb3588c28e227ef  patches/lua-5.1.1.tar.gz
+# Luau/Lua toolchain bundle (luau 0.735 + lua 5.1.5), uploaded to this branch
+3be8e92117a53de2484f4ad469df9c4cefe7f55867297f37d8f0f277c966084c  ../环境.zip
