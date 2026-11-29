@@ -383,6 +383,7 @@ impl<'a> PayloadReader<'a> {
     fn read_u64(&mut self) -> u64 { let b = &self.data[self.pos..self.pos+8]; self.pos += 8; u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) }
     fn read_bytes(&mut self, len: usize) -> &'a [u8] { let b = &self.data[self.pos..self.pos+len]; self.pos += len; b }
     fn read_string(&mut self) -> &'a [u8] { let len = self.read_u32(); self.read_bytes(len as usize) }
+    fn peek_u8(&self) -> u8 { self.data[self.pos] }
 }
 
 fn write_string(w: &mut Vec<u8>, s: &[u8]) { w.extend_from_slice(&(s.len() as u32).to_le_bytes()); w.extend_from_slice(s); }
@@ -519,7 +520,81 @@ fn scan_global_refs(r: &mut PayloadReader, counts: &mut HashMap<Vec<u8>, u32>, g
     for _ in 0..upv_count { r.read_string(); }
 }
 
-fn rewrite_chunk(r: &mut PayloadReader, w: &mut Vec<u8>, strings: &mut Vec<Vec<u8>>, numbers: &mut Vec<u64>, mapped_opcodes: &[Vec<u32>; 90], builtin_map: &[Vec<u32>], setglobal_targets: &HashSet<Vec<u8>>, global_ctx: &mut GlobalSlotCtx, inverse_opcode_map: &[u8; 90], slot_perm: &[usize], rng: &mut StdRng) {
+/// 常量索引重映射：预扫描阶段用。
+///
+/// 做三件事：
+/// 1. 记录每个常量是否被 `IABx` 之外的路径（RK 编码 `b>=128`）引用 —— 这类**不重映射**，
+///    保持 identity 最安全；
+/// 2. 为 chunk 生成一条**真实索引 → 物理下标**的随机排列（含假条目占位）；
+/// 3. 假条目与真实条目混排，静态无法靠位置或类型分布区分。
+fn scan_const_remap_all(r: &mut PayloadReader, rng: &mut StdRng, inverse_opcode_map: &[u8; 90]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    scan_const_remap_inner(r, rng, inverse_opcode_map, &mut out);
+    out
+}
+
+fn scan_const_remap_inner(r: &mut PayloadReader, rng: &mut StdRng, inverse_opcode_map: &[u8; 90], out: &mut Vec<Vec<u8>>) {
+    r.read_string();
+    r.read_u32(); r.read_u32();
+    r.read_u8(); r.read_u8(); r.read_u8(); r.read_u8();
+    let inst_count = r.read_u32();
+    let mut raw_insts: Vec<(u8, u8, u32, u32)> = Vec::with_capacity(inst_count as usize);
+    for _ in 0..inst_count {
+        let op = r.read_u8(); let a = r.read_u8(); let b = r.read_u32(); let c = r.read_u32();
+        raw_insts.push((op, a, b, c));
+    }
+    let const_count = r.read_u32() as usize;
+    for _ in 0..const_count {
+        match r.peek_u8() {
+            0 => { r.read_u8(); }
+            1 => { r.read_u8(); r.read_u8(); }
+            2 => { r.read_u8(); r.read_u64(); }
+            3 => { r.read_u8(); r.read_string(); }
+            _ => panic!(),
+        }
+    }
+
+    // RK 引用的常量不参与重映射（identity）
+    let mut pinned: HashSet<usize> = HashSet::new();
+    for (op, _a, b, c) in &raw_insts {
+        if let Some(real_op) = OpCode::from_u8(inverse_opcode_map[*op as usize]) {
+            if !matches!(real_op.mode(), OpMode::IABx) {
+                if real_op.b_mode() == OpArgMask::K && *b >= 128 { pinned.insert((*b - 128) as usize); }
+                if real_op.c_mode() == OpArgMask::K && *c >= 128 { pinned.insert((*c - 128) as usize); }
+            }
+        }
+    }
+
+    let mut map: Vec<u8> = Vec::with_capacity(const_count);
+    for i in 0..const_count { map.push(i as u8); }
+    let free: Vec<usize> = (0..const_count).filter(|i| !pinned.contains(i)).collect();
+    let mut slots: Vec<usize> = free.clone();
+    for i in (1..slots.len()).rev() {
+        slots.swap(i, rng.random_range(0..=i));
+    }
+    for (orig, phys) in free.iter().zip(slots.iter()) {
+        map[*orig] = *phys as u8;
+    }
+    out.push(map);
+
+    // protos
+    let p_count = r.read_u32();
+    for _ in 0..p_count { scan_const_remap_inner(r, rng, inverse_opcode_map, out); }
+    // debug 段：行数 / 每行(字符串,u32,u32) / upvalue 名 / 最后一个字符串
+    let l_count = r.read_u32();
+    r.read_bytes((l_count * 4) as usize);
+    let loc_count = r.read_u32();
+    for _ in 0..loc_count { r.read_string(); r.read_u32(); r.read_u32(); }
+    let upv_count = r.read_u32();
+    for _ in 0..upv_count { r.read_string(); }
+}
+
+fn rewrite_chunk(r: &mut PayloadReader, w: &mut Vec<u8>, strings: &mut Vec<Vec<u8>>, numbers: &mut Vec<u64>, mapped_opcodes: &[Vec<u32>; 90], builtin_map: &[Vec<u32>], setglobal_targets: &HashSet<Vec<u8>>, global_ctx: &mut GlobalSlotCtx, inverse_opcode_map: &[u8; 90], slot_perm: &[usize], rng: &mut StdRng, remaps: &[Vec<u8>], chunk_cursor: &mut usize) {
+    let remap: &[u8] = {
+        let m = remaps.get(*chunk_cursor).map(|v| v.as_slice()).unwrap_or(&[]);
+        *chunk_cursor += 1;
+        m
+    };
     write_string(w, r.read_string());
     w.extend_from_slice(&r.read_u32().to_le_bytes().to_vec()); w.extend_from_slice(&r.read_u32().to_le_bytes().to_vec());
     w.push(r.read_u8()); w.push(r.read_u8()); w.push(r.read_u8()); w.push(r.read_u8());
@@ -633,12 +708,91 @@ fn rewrite_chunk(r: &mut PayloadReader, w: &mut Vec<u8>, strings: &mut Vec<Vec<u
         }
         let mapped_vals = mapped_opcodes.get(*op as usize).map(|v| v.as_slice()).unwrap_or(&[]);
         let selected_op = if !mapped_vals.is_empty() { mapped_vals[rng.random_range(0..mapped_vals.len())] } else { *op as u32 };
-        w.extend_from_slice(&selected_op.to_le_bytes()); w.push(*a); w.extend_from_slice(&b.to_le_bytes()); w.extend_from_slice(&c.to_le_bytes());
+        // IABx 模式的常量引用走重映射（RK 编码的 b>=128 / c>=128 保持原样）
+        let mut b_out = *b;
+        if let Some(real_op) = OpCode::from_u8(inverse_opcode_map[*op as usize]) {
+            if matches!(real_op.mode(), OpMode::IABx)
+                && real_op.b_mode() == OpArgMask::K
+                && (*b as usize) < remap.len()
+            {
+                b_out = remap[*b as usize] as u32;
+            }
+        }
+        w.extend_from_slice(&selected_op.to_le_bytes()); w.push(*a); w.extend_from_slice(&b_out.to_le_bytes()); w.extend_from_slice(&c.to_le_bytes());
     }
 
-    let const_count = local_consts.len() as u32;
+    // 常量表按 remap 重排：物理槽位 p 放的是「原始索引 = map 的逆[p]」那条常量。
+    // omit（被 builtin/global 槽位化吃掉）的槽位一律写成类型 0 的占位 —— 与真实空常量同形，
+    // 静态无法靠「类型 0 的分布」反推哪些位置是假的。
+    // 幽灵条目：物理槽位比真实常量多出 ghost_n 个，全部填「与本 chunk 真条目统计形状一致」
+    // 的假数据（数字条目就从本 chunk 已用数字里挑一个非零值换低位，字符串条目就用真字符串）。
+    // 这些槽位没有任何指令引用，但和真条目在类型/池引用形态上完全同源，
+    // 静态无法靠「类型分布 / 池下标范围」把它们筛掉。
+    let ghost_n = if local_consts.is_empty() { 0 } else { rng.random_range(2..=5) };
+    let num_src: Vec<u64> = local_consts.iter().filter(|(t, _)| *t == 2)
+        .map(|(_, b)| u64::from_le_bytes(b.as_slice().try_into().unwrap())).collect();
+    let str_src: Vec<Vec<u8>> = local_consts.iter().filter(|(t, _)| *t == 3)
+        .map(|(_, b)| b.clone()).collect();
+    let mut ghosts: Vec<(u8, Vec<u8>, Option<u32>, Option<Vec<u8>>)> = Vec::with_capacity(ghost_n);
+    for i in 0..ghost_n {
+        // 假条目按真条目里出现最多的类型来造，保证类型分布不被拉开
+        let pick_num = if num_src.is_empty() { false }
+            else if str_src.is_empty() { true }
+            else { rng.random_range(0..2) == 0 };
+        if pick_num {
+            let base = num_src[rng.random_range(0..num_src.len())];
+            // 只动低位，保持数值量级/位模式形态与真条目一致
+            let v = base ^ ((rng.random_range(1..=0xFFu64)) << 8);
+            ghosts.push((2, v.to_le_bytes().to_vec(), None, None));
+        } else {
+            let base = str_src[rng.random_range(0..str_src.len())].clone();
+            // 同位追加一个字符：长度量级一致，但内容是新字符串，不会撞上真条目
+            let mut nb = base;
+            nb.push(b'a' + rng.random_range(0..26) as u8);
+            ghosts.push((3, nb.clone(), None, Some(nb)));
+        }
+        let _ = i;
+    }
+    let total_slots = local_consts.len() + ghosts.len();
+
+    let const_count = total_slots as u32;
     w.extend_from_slice(&const_count.to_le_bytes());
-    for (idx, (c_type, bytes)) in local_consts.iter().enumerate() {
+    // remap 只覆盖「指令循环开始前就存在的」常量；循环中为全局槽位追加的别名常量
+    // 永远排在 remap.len() 之后并保持原位（identity）。
+    // 否则它们会被 inverse_remap 的默认值 0 吞掉，常量表里根本不出现 → 全局槽位取到错值。
+    //
+    // 幽灵槽位追加在全部真实槽位之后，但它们的位置本身不泄露信息 ——
+    // 因为真实条目已经按 remap 随机打散过了。
+    let mut inverse_remap: Vec<Option<usize>> = vec![None; total_slots];
+    for (orig, phys) in remap.iter().enumerate() {
+        inverse_remap[*phys as usize] = Some(orig);
+    }
+    for i in remap.len()..local_consts.len() {
+        inverse_remap[i] = Some(i);
+    }
+    for phys in 0..total_slots {
+        let idx = match inverse_remap[phys] {
+            Some(i) => i,
+            None => {
+                // 幽灵槽位
+                let g = &ghosts[phys - local_consts.len()];
+                w.push(g.0);
+                match g.0 {
+                    2 => {
+                        let n = u64::from_le_bytes(g.1.as_slice().try_into().unwrap());
+                        let pos = numbers.iter().position(|&x| x == n).unwrap_or_else(|| { numbers.push(n); numbers.len() - 1 });
+                        w.extend_from_slice(&(pos as u32).to_le_bytes());
+                    }
+                    _ => {
+                        let sb = g.3.as_ref().unwrap();
+                        let pos = strings.iter().position(|x| x == sb).unwrap_or_else(|| { strings.push(sb.clone()); strings.len() - 1 });
+                        w.extend_from_slice(&(pos as u32).to_le_bytes());
+                    }
+                }
+                continue;
+            }
+        };
+        let (c_type, bytes) = &local_consts[idx];
         if omit_const.contains(&idx) {
             w.push(0);
             continue;
@@ -662,7 +816,7 @@ fn rewrite_chunk(r: &mut PayloadReader, w: &mut Vec<u8>, strings: &mut Vec<Vec<u
 
     let p_count = r.read_u32();
     w.extend_from_slice(&p_count.to_le_bytes());
-    for _ in 0..p_count { rewrite_chunk(r, w, strings, numbers, mapped_opcodes, builtin_map, setglobal_targets, global_ctx, inverse_opcode_map, slot_perm, rng); }
+    for _ in 0..p_count { rewrite_chunk(r, w, strings, numbers, mapped_opcodes, builtin_map, setglobal_targets, global_ctx, inverse_opcode_map, slot_perm, rng, remaps, chunk_cursor); }
     let l_count = r.read_u32();
     w.extend_from_slice(&l_count.to_le_bytes());
     r.read_bytes((l_count * 4) as usize);

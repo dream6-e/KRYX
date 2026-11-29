@@ -54,7 +54,6 @@ pub struct OpcodeConfig {
     /// 注意：KRYX 的常量是按下标离散存储的，**没有可平移的基址**
     /// （那是 IronBrew 那种连续字节流才有的东西），所以只能做索引
     /// 混淆，不能做基址平移。
-    pub const_base: String,
     /// 原型表的 upvalue 数量字段名（原先模板里写死 `p.nups`，
     /// 产物里一眼可见「这是按 nups 循环装 upvalue」）。
     pub proto_nups: String,
@@ -124,7 +123,6 @@ impl<'a> OpcodeBuilder<'a> {
         code = code.replace("{PC}", &self.cfg.pc);
         code = code.replace("{STK}", &self.cfg.stk);
         code = code.replace("{CONSTS}", &self.cfg.consts);
-        code = code.replace("{CBASE}", &self.cfg.const_base);
         code = code.replace("{TOP}", &self.cfg.top);
         code = code.replace("{INSTS}", &self.cfg.insts);
         code = code.replace("{INST}", &self.local_inst);

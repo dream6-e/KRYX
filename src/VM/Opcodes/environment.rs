@@ -14,7 +14,7 @@ pub fn generate(m: &[Vec<u32>], cfg: &OpcodeConfig, rng: &mut OpcodesRng) -> Str
     let gg_b = getglobal.raw_inst(3);
     let gg_a = getglobal.raw_inst(2);
     out.push_str(&getglobal.build(&format!(
-        "local k = {{CONSTS}}[{}+{{CBASE}}]; local v = {{ENV}}[k]; if v == nil and getgenv then v = getgenv()[k] end; {{STK}}[{}] = v", 
+        "local k = {{CONSTS}}[{}+1]; local v = {{ENV}}[k]; if v == nil and getgenv then v = getgenv()[k] end; {{STK}}[{}] = v", 
         gg_b, gg_a
     )));
 
@@ -28,7 +28,7 @@ pub fn generate(m: &[Vec<u32>], cfg: &OpcodeConfig, rng: &mut OpcodesRng) -> Str
     let sg_b = setglobal.raw_inst(3);
     let sg_a = setglobal.raw_inst(2);
     out.push_str(&setglobal.build(&format!(
-        "local k = {{CONSTS}}[{}+{{CBASE}}]; {{ENV}}[k] = {{STK}}[{}]; if getgenv then getgenv()[k] = {{STK}}[{}] end", 
+        "local k = {{CONSTS}}[{}+1]; {{ENV}}[k] = {{STK}}[{}]; if getgenv then getgenv()[k] = {{STK}}[{}] end", 
         sg_b, sg_a, sg_a
     )));
 
@@ -96,7 +96,7 @@ pub fn generate(m: &[Vec<u32>], cfg: &OpcodeConfig, rng: &mut OpcodesRng) -> Str
     let gi_b = getimport.raw_inst(3);
     let gi_a = getimport.raw_inst(2);
     out.push_str(&getimport.build(&format!(
-        "local k = {{CONSTS}}[{}+{{CBASE}}]; local v = {{ENV}}[k]; if v == nil and getgenv then v = getgenv()[k] end; {{STK}}[{}] = v", 
+        "local k = {{CONSTS}}[{}+1]; local v = {{ENV}}[k]; if v == nil and getgenv then v = getgenv()[k] end; {{STK}}[{}] = v", 
         gi_b, gi_a
     )));
 
@@ -104,25 +104,25 @@ pub fn generate(m: &[Vec<u32>], cfg: &OpcodeConfig, rng: &mut OpcodesRng) -> Str
     let nc_b = namecall.raw_inst(3);
     let nc_c = namecall.raw_inst(4);
     let nc_a = namecall.raw_inst(2);
-    out.push_str(&namecall.build(&format!("local b_ = {{STK}}[{}]; {{STK}}[{}+1] = b_; {{STK}}[{}] = b_[{{CONSTS}}[{}+{{CBASE}}]]", nc_b, nc_a, nc_a, nc_c)));
+    out.push_str(&namecall.build(&format!("local b_ = {{STK}}[{}]; {{STK}}[{}+1] = b_; {{STK}}[{}] = b_[{{CONSTS}}[{}+1]]", nc_b, nc_a, nc_a, nc_c)));
 
     let mut gettablestr = OpcodeBuilder::new(m[54].clone(), cfg, rng);
     let gts_b = gettablestr.raw_inst(3);
     let gts_c = gettablestr.raw_inst(4);
     let gts_a = gettablestr.raw_inst(2);
-    out.push_str(&gettablestr.build(&format!("{{STK}}[{}] = {{STK}}[{}][{{CONSTS}}[{}+{{CBASE}}]]", gts_a, gts_b, gts_c)));
+    out.push_str(&gettablestr.build(&format!("{{STK}}[{}] = {{STK}}[{}][{{CONSTS}}[{}+1]]", gts_a, gts_b, gts_c)));
 
     let mut settablestr = OpcodeBuilder::new(m[55].clone(), cfg, rng);
     let sts_b = settablestr.raw_inst(3);
     let sts_c = settablestr.raw_inst(4);
     let sts_a = settablestr.raw_inst(2);
-    out.push_str(&settablestr.build(&format!("{{STK}}[{}] [{{CONSTS}}[{}+{{CBASE}}]] = {{STK}}[{}]", sts_a, sts_c, sts_b)));
+    out.push_str(&settablestr.build(&format!("{{STK}}[{}] [{{CONSTS}}[{}+1]] = {{STK}}[{}]", sts_a, sts_c, sts_b)));
 
     let mut getglobalstr = OpcodeBuilder::new(m[56].clone(), cfg, rng);
     let ggs_b = getglobalstr.raw_inst(3);
     let ggs_a = getglobalstr.raw_inst(2);
     out.push_str(&getglobalstr.build(&format!(
-        "local k = {{CONSTS}}[{}+{{CBASE}}]; local v = {{ENV}}[k]; if v == nil and getgenv then v = getgenv()[k] end; {{STK}}[{}] = v", 
+        "local k = {{CONSTS}}[{}+1]; local v = {{ENV}}[k]; if v == nil and getgenv then v = getgenv()[k] end; {{STK}}[{}] = v", 
         ggs_b, ggs_a
     )));
 
@@ -130,7 +130,7 @@ pub fn generate(m: &[Vec<u32>], cfg: &OpcodeConfig, rng: &mut OpcodesRng) -> Str
     let sgs_b = setglobalstr.raw_inst(3);
     let sgs_a = setglobalstr.raw_inst(2);
     out.push_str(&setglobalstr.build(&format!(
-        "local k = {{CONSTS}}[{}+{{CBASE}}]; {{ENV}}[k] = {{STK}}[{}]; if getgenv then getgenv()[k] = {{STK}}[{}] end", 
+        "local k = {{CONSTS}}[{}+1]; {{ENV}}[k] = {{STK}}[{}]; if getgenv then getgenv()[k] = {{STK}}[{}] end", 
         sgs_b, sgs_a, sgs_a
     )));
 
@@ -146,13 +146,13 @@ pub fn generate(m: &[Vec<u32>], cfg: &OpcodeConfig, rng: &mut OpcodesRng) -> Str
     let gtc_b = gettableconst.raw_inst(3);
     let gtc_c = gettableconst.raw_inst(4);
     let gtc_a = gettableconst.raw_inst(2);
-    out.push_str(&gettableconst.build(&format!("{{STK}}[{}] = {{STK}}[{}][{{CONSTS}}[{}+{{CBASE}}]]", gtc_a, gtc_b, gtc_c)));
+    out.push_str(&gettableconst.build(&format!("{{STK}}[{}] = {{STK}}[{}][{{CONSTS}}[{}+1]]", gtc_a, gtc_b, gtc_c)));
 
     let mut settableconst = OpcodeBuilder::new(m[80].clone(), cfg, rng);
     let stc_b = settableconst.raw_inst(3);
     let stc_c = settableconst.raw_inst(4);
     let stc_a = settableconst.raw_inst(2);
-    out.push_str(&settableconst.build(&format!("{{STK}}[{}] [{{CONSTS}}[{}+{{CBASE}}]] = {{STK}}[{}]", stc_a, stc_c, stc_b)));
+    out.push_str(&settableconst.build(&format!("{{STK}}[{}] [{{CONSTS}}[{}+1]] = {{STK}}[{}]", stc_a, stc_c, stc_b)));
 
     // Phase 3：全局槽位化处理器（读/写各一条）
     // 字节码中不再出现任何全局名字符串，格式只有冰冷的数字槽位；
@@ -162,7 +162,7 @@ pub fn generate(m: &[Vec<u32>], cfg: &OpcodeConfig, rng: &mut OpcodesRng) -> Str
     let ggs_b = getglobalslot.raw_inst(3);
     let ggs_a = getglobalslot.raw_inst(2);
     out.push_str(&getglobalslot.build(&format!(
-        "local slot = {{CONSTS}}[{}+{{CBASE}}]; {{STK}}[{}] = {{GLOBALGET}}[slot]({{ENV}})",
+        "local slot = {{CONSTS}}[{}+1]; {{STK}}[{}] = {{GLOBALGET}}[slot]({{ENV}})",
         ggs_b, ggs_a
     )));
 
@@ -170,7 +170,7 @@ pub fn generate(m: &[Vec<u32>], cfg: &OpcodeConfig, rng: &mut OpcodesRng) -> Str
     let sgs_b = setglobalslot.raw_inst(3);
     let sgs_a = setglobalslot.raw_inst(2);
     out.push_str(&setglobalslot.build(&format!(
-        "local slot = {{CONSTS}}[{}+{{CBASE}}]; {{GLOBALSET}}[slot]({{ENV}}, {{STK}}[{}])",
+        "local slot = {{CONSTS}}[{}+1]; {{GLOBALSET}}[slot]({{ENV}}, {{STK}}[{}])",
         sgs_b, sgs_a
     )));
 

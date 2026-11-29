@@ -58,7 +58,14 @@ impl Generator {
         let mut strings = Vec::new(); let mut numbers = Vec::new(); let mut rewritten_chunks = Vec::new();
         let mut reader = PayloadReader { data: payload, pos: 0 };
         let mut rewrite_rng = StdRng::seed_from_u64(self.ctx.seed + 1);
-        rewrite_chunk(&mut reader, &mut rewritten_chunks, &mut strings, &mut numbers, &transpile_map, &mapped_opcodes, &setglobal_targets, &mut global_ctx, &inverse_opcode_map, &builtin_slot_perm, &mut rewrite_rng);
+        // 常量索引重映射的预扫描（与 rewrite_chunk 共用同一个 rng，顺序不可调换）
+        let const_remaps = {
+            let mut scan_rng = rewrite_rng.clone();
+            let mut scan_reader = PayloadReader { data: payload, pos: 0 };
+            scan_const_remap_all(&mut scan_reader, &mut scan_rng, &inverse_opcode_map)
+        };
+        let mut remap_cursor = 0usize;
+        rewrite_chunk(&mut reader, &mut rewritten_chunks, &mut strings, &mut numbers, &transpile_map, &mapped_opcodes, &setglobal_targets, &mut global_ctx, &inverse_opcode_map, &builtin_slot_perm, &mut rewrite_rng, &const_remaps, &mut remap_cursor);
 
         let mut builtin_pool_indices: Vec<usize> = Vec::with_capacity(Opcodes::builtins::BUILTIN_NAMES.len());
         for name in Opcodes::builtins::BUILTIN_NAMES.iter() {
@@ -235,20 +242,6 @@ impl Generator {
         let kf_c_arr = rng.name();
         let kf_consts = rng.name();
         let kf_protos = rng.name();
-        // 常量索引里「+1」的等价随机表达式（恒等于 1）。
-        // 目的是让 `Consts[imm+1]` 这个模式在产物里不成立。
-        // 只用两种一定恒等于 1、且不依赖任何全局的形态。
-        // 必须带外层括号：它会被拼进 `[imm+EXPR]`，优先级不能出问题。
-        let cbase_expr = {
-            let v = rng.range(2, 9);
-            match rng.range(0, 3) {
-                // `((v+v)/(v+v)*1)` → 恒为 1，但不含字面量 1
-                0 => format!("(({a}+{a})/({a}+{a}))", a = v),
-                // `((v*v+1-v*v))` → 恒为 1
-                _ => format!("(({a}*{a}+1-{a}*{a}))", a = v),
-            }
-        };
-
         let fn_bx = rng.name();
         let fn_ba = rng.name();
         let fn_bs = rng.name();
@@ -320,7 +313,7 @@ impl Generator {
         block_execute_def.push_str(&format!("local inst_C = {}[{}]; ", var_c_arr, var_pc));
         block_execute_def.push_str(&format!("{} = {} + 1; ", var_pc, var_pc));
         
-        let cfg = OpcodeConfig { pc: var_pc.clone(), stk: var_stk.clone(), consts: format!("chunk.{}", kf_consts), top: var_top.clone(), insts: var_insts.clone(), inst: var_inst.clone(), upvals: "upvals".to_string(), env: "env".to_string(), protos: format!("chunk.{}", kf_protos), proto_nups: kf_nups.clone(), const_base: cbase_expr.clone(), handlers: String::new(), varargs: var_varargs.clone(), varargs_len: var_varargs_len.clone(), virtual_closures: var_vc.clone(), builtin_reg: var_builtin_reg.clone(), global_get: gget.clone(), global_set: gset.clone() };
+        let cfg = OpcodeConfig { pc: var_pc.clone(), stk: var_stk.clone(), consts: format!("chunk.{}", kf_consts), top: var_top.clone(), insts: var_insts.clone(), inst: var_inst.clone(), upvals: "upvals".to_string(), env: "env".to_string(), protos: format!("chunk.{}", kf_protos), proto_nups: kf_nups.clone(), handlers: String::new(), varargs: var_varargs.clone(), varargs_len: var_varargs_len.clone(), virtual_closures: var_vc.clone(), builtin_reg: var_builtin_reg.clone(), global_get: gget.clone(), global_set: gset.clone() };
         let mut raw_handlers = Opcodes::generate_handlers(&mapped_opcodes, &cfg, self.ctx.seed).replace("execute(", &format!("{}(", fn_execute));
         
         raw_handlers = raw_handlers.replace(
