@@ -233,11 +233,16 @@ pub(crate) fn maybe_us(s: &str, rng: &mut GenRng) -> String {
 pub struct Slots {
     map: HashMap<String, String>,
     used_nums: HashSet<u32>,
+    /// 槽号 → 存它的局部变量名。槽号字面量只在顶层声明处出现一次，
+    /// 之后所有引用都写成 `u[<变量>]`，避免同一个大数字在全文重复上百次。
+    var_of: HashMap<String, String>,
+    /// 顶层声明语句，按创建顺序
+    decls: Vec<String>,
 }
 
 impl Slots {
     pub fn new() -> Self {
-        Self { map: HashMap::new(), used_nums: HashSet::new() }
+        Self { map: HashMap::new(), used_nums: HashSet::new(), var_of: HashMap::new(), decls: Vec::new() }
     }
     pub fn key_for(&mut self, name: &str, rng: &mut GenRng) -> String {
         if let Some(k) = self.map.get(name) {
@@ -245,7 +250,22 @@ impl Slots {
         }
         let k = key_lit(rng, &mut self.used_nums);
         self.map.insert(name.to_string(), k.clone());
+        let var = format!("KRSV{}", self.var_of.len());
+        self.var_of.insert(k.clone(), var.clone());
+        self.decls.push(format!("local {}={};", var, k));
         k
+    }
+    /// 该槽号的变量名（未登记则 None）
+    pub fn var_for(&self, key: &str) -> Option<&String> {
+        self.var_of.get(key)
+    }
+    /// 顶层声明块（形如 `local KRSV0=0x1F;local KRSV1=0x2A;`）
+    pub fn decl_block(&self) -> String {
+        self.decls.join("")
+    }
+    /// 槽号 → 变量名 的完整映射副本
+    pub fn var_map(&self) -> HashMap<String, String> {
+        self.var_of.clone()
     }
 }
 

@@ -334,6 +334,7 @@ pub fn apply(full: &str, rng: &mut GenRng) -> (String, Stats) {
         }
     }
 
+
     if std::env::var("KRYX_DEBUG_SHAPE").is_ok() {
         let mut ks: Vec<_> = slot_names.keys().cloned().collect();
         ks.sort();
@@ -659,6 +660,11 @@ pub fn apply(full: &str, rng: &mut GenRng) -> (String, Stats) {
         }
     }
 
+    // 所有槽位都在前面两遍里登记完毕（第三遍只读），此时取出
+    // 「槽号 → 变量名」映射与顶层声明块。
+    let var_of: HashMap<String, String> = slots.var_map();
+    let slot_decl: String = slots.decl_block();
+
     // 第三遍：渲染 BODY（槽位 / 方法调用改写），并跳过被提升的语句
     // 逐 token 生成输出；未改写的 token 用**原始切片**回填，保证空格/换行原样保留
     // （VM core 里 `local A, B = ...;` 这种行首声明不能被压掉换行）。
@@ -687,7 +693,7 @@ pub fn apply(full: &str, rng: &mut GenRng) -> (String, Stats) {
         let mut consumed = 1usize;
         if t.text == "local" {
             // `local a, b = ...` → `u[0x..],u[0x..]=...`（全部名字都在槽位表里才替换）
-            match local_slot_prefix(&body, i, &slot_names) {
+            match local_slot_prefix(&body, i, &slot_names, &var_of) {
                 Some((repl, used)) => {
                     replaced = Some(repl);
                     consumed = used;
@@ -709,7 +715,8 @@ pub fn apply(full: &str, rng: &mut GenRng) -> (String, Stats) {
             && !(i > 0 && (body[i - 1].text == "." || body[i - 1].text == ":"))
         {
             if let Some(key) = slot_names.get(&t.text) {
-                replaced = Some(format!("u[{}]", key));
+                let idx = var_of.get(key).cloned().unwrap_or_else(|| key.clone());
+                replaced = Some(format!("u[{}]", idx));
             } else if let Some(k) = method_names.get(&t.text) {
                 if i + 1 < body.len() && body[i + 1].text == "(" {
                     let empty = i + 2 < body.len() && body[i + 2].text == ")";
@@ -769,7 +776,7 @@ pub fn apply(full: &str, rng: &mut GenRng) -> (String, Stats) {
         }
         let pend = k;
         let inner = &body[pend + 1..he - 1];
-        let inner_str = rewrite_slice(full, inner, &slot_names, &method_names, &self_name);
+        let inner_str = rewrite_slice(full, inner, &slot_names, &var_of, &method_names, &self_name);
         let params = if pstart < pend {
             full[body[pstart].start..body[pend - 1].end].trim().to_string()
         } else {
@@ -796,7 +803,17 @@ pub fn apply(full: &str, rng: &mut GenRng) -> (String, Stats) {
     let prefix = render(&toks[..bstart]);
     let suffix = render(&toks[bend..]);
     let mut out = String::new();
-    out.push_str(&prefix);
+    // 槽号变量必须声明在**表字面量之外**：提升出去的方法定义在表里，
+    // 表构造时壳函数还没运行，声明若在壳体内它们就全是 nil。
+    // prefix 形如 `local X=...;return(`，声明插在 `return(` 之前。
+    if let Some(pos) = prefix.rfind("return(") {
+        out.push_str(&prefix[..pos]);
+        out.push_str(&slot_decl);
+        out.push_str(&prefix[pos..]);
+    } else {
+        out.push_str(&prefix);
+        out.push_str(&slot_decl);
+    }
     // 注入 `u`（环境表）：放在 BODY 最前面
     if !slot_names.is_empty() || !method_names.is_empty() {
         out.push_str("local u={};");
@@ -833,6 +850,7 @@ fn rewrite_slice(
     full: &str,
     toks: &[Tok],
     slot_names: &HashMap<String, String>,
+    var_of: &HashMap<String, String>,
     method_names: &HashMap<String, String>,
     self_name: &str,
 ) -> String {
@@ -848,7 +866,7 @@ fn rewrite_slice(
         let mut consumed = 1usize;
         if t.kind == KIND_WORD && !(i > 0 && (toks[i - 1].text == "." || toks[i - 1].text == ":")) {
             if t.text == "local" {
-                match local_slot_prefix(toks, i, slot_names) {
+                match local_slot_prefix(toks, i, slot_names, var_of) {
                     Some((repl, used)) => {
                         replaced = Some(repl);
                         consumed = used;
@@ -864,7 +882,8 @@ fn rewrite_slice(
             }
             if replaced.is_none() {
                 if let Some(key) = slot_names.get(&t.text) {
-                    replaced = Some(format!("u[{}]", key));
+                    let idx = var_of.get(key).cloned().unwrap_or_else(|| key.clone());
+                    replaced = Some(format!("u[{}]", idx));
                 } else if let Some(k) = method_names.get(&t.text) {
                     if i + 1 < toks.len() && toks[i + 1].text == "(" {
                         let empty = i + 2 < toks.len() && toks[i + 2].text == ")";
@@ -891,6 +910,7 @@ fn rewrite_slice(
 fn rewrite_range(
     toks: &[Tok],
     slot_names: &HashMap<String, String>,
+    var_of: &HashMap<String, String>,
     method_names: &HashMap<String, String>,
     self_name: &str,
 ) -> String {
@@ -901,7 +921,7 @@ fn rewrite_range(
         if t.kind == KIND_WORD && !(i > 0 && (toks[i - 1].text == "." || toks[i - 1].text == ":"))
         {
             if t.text == "local" {
-                match local_slot_prefix(toks, i, slot_names) {
+                match local_slot_prefix(toks, i, slot_names, var_of) {
                     Some((repl, used)) => {
                         out.push_str(&repl);
                         i += used;
@@ -921,7 +941,8 @@ fn rewrite_range(
                 }
             }
             if let Some(key) = slot_names.get(&t.text) {
-                out.push_str(&format!("u[{}]", key));
+                let idx = var_of.get(key).cloned().unwrap_or_else(|| key.clone());
+                out.push_str(&format!("u[{}]", idx));
                 i += 1;
                 continue;
             }
@@ -1067,12 +1088,14 @@ fn local_slot_prefix(
     toks: &[Tok],
     i: usize,
     slot_names: &HashMap<String, String>,
+    var_of: &HashMap<String, String>,
 ) -> Option<(String, usize)> {
     let n = toks.len();
     // `local function NAME(...)` → `u[0x..]=function(...)`
     if i + 2 < n && toks[i + 1].text == "function" && toks[i + 2].kind == KIND_WORD {
         if let Some(key) = slot_names.get(&toks[i + 2].text) {
-            return Some((format!("u[{}]=function", key), 3));
+            let idx = var_of.get(key).cloned().unwrap_or_else(|| key.clone());
+            return Some((format!("u[{}]=function", idx), 3));
         }
         return None;
     }
@@ -1083,7 +1106,8 @@ fn local_slot_prefix(
             break;
         }
         let key = slot_names.get(&toks[k].text)?;
-        keys.push(format!("u[{}]", key));
+        let idx = var_of.get(key).cloned().unwrap_or_else(|| key.clone());
+        keys.push(format!("u[{}]", idx));
         k += 1;
         if k < n && toks[k].text == "," {
             k += 1;
