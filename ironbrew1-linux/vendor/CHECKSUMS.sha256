@@ -1,6 +1,23 @@
-# Third-party inputs, pinned. Verify with:  cd ironbrew1-linux && sha256sum -c vendor/CHECKSUMS.sha256
+# Third-party inputs, pinned.  Verify with:
+#     cd ironbrew1-linux && sha256sum -c vendor/CHECKSUMS.sha256
 # (paths are relative to ironbrew1-linux/)
+
+# --- darklua CLI, wasm build, run through the node shim in darklua.js ----------
 5cc7383e65bbce83ebb1dee53d290659c884443b735a38e3eb1326c789fd88b8  vendor/darklua-wasm-0.1.0.tgz
+
+# --- Lua 5.1.1 source, patched into the opcode-remapped LuaCompiler-O.so ------
 df4fedfa18332e21784b8ef197be49296a90ac17d6187cdb8fb3588c28e227ef  patches/lua-5.1.1.tar.gz
-# Luau/Lua toolchain bundle (luau 0.735 + lua 5.1.5), uploaded to this branch
+
+# --- the obfuscator's own source tree ------------------------------------------
+ad45fe0df9ff13dd4bfd36b2428b73f1be64e5ce25a005d8c1f9e6b6f3fd602d  ../Ironbrew 1.zip
+
+# --- .NET 8 SDK, split into nine parts; cat them back together first -----------
+#     cat dotnet-sdk-8.0.428-linux-x64.*.tar.gz | sha256sum
+6f8b64ef9644b11bcab6748ebfec088d2ae4868df26204bb2354c3ada0f09cbe  combined:dotnet-sdk-8.0.428-linux-x64.tar.gz
+
+# --- Luau/Lua toolchain bundle (luau 0.735 + lua 5.1.5), for verification -----
 3be8e92117a53de2484f4ad469df9c4cefe7f55867297f37d8f0f277c966084c  ../环境.zip
+
+# --- built artifact, byte-identical when rebuilt from the pinned inputs --------
+#     only exists after build.sh has run once
+optional:ea7e00ec8f084e1a987007a46c069c3860bae53996dc1727b5d33494cda3af98  out/LuaCompiler-O.so
