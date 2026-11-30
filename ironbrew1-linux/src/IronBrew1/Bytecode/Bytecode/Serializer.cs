@@ -549,21 +549,32 @@ namespace IronBrew1.Bytecode
             ms.WriteByte(chunk.VarargFlag);
             ms.WriteByte(chunk.StackSize);
 
-            WriteUInt32(ms, (uint)chunk.Constants.Count);
-            for (int i = 0; i < chunk.Constants.Count; i++)
+            // ---- KYX: constants are serialized column-wise (SoA) ----
+            // The tag of every constant goes out first, then each constant's data.
+            // Reading one column no longer drags the other payloads through the
+            // reader's stream position, which is how the instruction table already
+            // works.  Constant payloads are variable-length and may repeat, so the
+            // data column is length-prefixed per entry; the reader walks it with a
+            // second cursor rather than a second stream.
+            int constCount = chunk.Constants.Count;
+            WriteUInt32(ms, (uint)constCount);
+
+            var tags = new byte[constCount];
+            using var dataMs = new MemoryStream();
+            for (int i = 0; i < constCount; i++)
             {
                 var c = chunk.Constants[i];
                 switch (c.Type)
                 {
                     case ConstantType.Boolean:
-                        ms.WriteByte(1);
-                        ms.WriteByte((bool)c.Data! ? (byte)1 : (byte)0);
+                        tags[i] = 1;
+                        dataMs.WriteByte((bool)c.Data! ? (byte)1 : (byte)0);
                         break;
 
                     case ConstantType.Number:
-                        ms.WriteByte(2);
+                        tags[i] = 2;
                         byte[] dbl = BitConverter.GetBytes((double)c.Data!);
-                        ms.Write(dbl, 0, 8);
+                        dataMs.Write(dbl, 0, 8);
                         break;
 
                     case ConstantType.String:
@@ -572,30 +583,36 @@ namespace IronBrew1.Bytecode
                         byte[] raw = _luaEncoding.GetBytes(s);
                         if ((rawGateConstants != null && rawGateConstants.Contains(c)) || c.TamperConstant || c.IsGateBlob)
                         {
-                            ms.WriteByte(3);
-                            WriteUInt32(ms, (uint)raw.Length);
-                            ms.Write(raw, 0, raw.Length);
+                            tags[i] = 3;
+                            WriteUInt32(dataMs, (uint)raw.Length);
+                            dataMs.Write(raw, 0, raw.Length);
                         }
                         else
                         {
                             var (cipher, flags, extraSalt) = IBPContainer.EncryptConstantString(
                                 raw, prepared.ChunkId, i, _context.BuildSeed, _context);
-                            ms.WriteByte(5);
-                            WriteUInt32(ms, (uint)prepared.ChunkId);
-                            WriteUInt32(ms, (uint)i);
-                            WriteUInt32(ms, flags);
-                            WriteUInt32(ms, extraSalt);
-                            WriteUInt32(ms, (uint)cipher.Length);
-                            ms.Write(cipher, 0, cipher.Length);
+                            tags[i] = 5;
+                            WriteUInt32(dataMs, (uint)prepared.ChunkId);
+                            WriteUInt32(dataMs, (uint)i);
+                            WriteUInt32(dataMs, flags);
+                            WriteUInt32(dataMs, extraSalt);
+                            WriteUInt32(dataMs, (uint)cipher.Length);
+                            dataMs.Write(cipher, 0, cipher.Length);
                         }
                         break;
                     }
 
                     default:
-                        ms.WriteByte(0);
+                        tags[i] = 0;
                         break;
                 }
             }
+
+            // tag column, then one length-prefixed data column
+            ms.Write(tags, 0, tags.Length);
+            var data = dataMs.ToArray();
+            WriteUInt32(ms, (uint)data.Length);
+            ms.Write(data, 0, data.Length);
 
             int count = chunk.Instructions.Count;
             WriteUInt32(ms, (uint)count);

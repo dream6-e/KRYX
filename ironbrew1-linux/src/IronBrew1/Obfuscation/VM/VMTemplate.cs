@@ -632,24 +632,34 @@ local function decodeChunkSealed(r, decryptFn, saltOffset)
     local varargFlag = readByte(r);
     local stackSize = readByte(r);
 
+    -- KYX: constants arrive column-wise (SoA).  The tag column is read straight
+    -- from r; the payload column is one blob that gets its own cursor, so the
+    -- two columns never interleave in the stream.
     local constCount = readUInt32(r);
+    local constTags = {};
+    for i = 1, constCount do
+        constTags[i] = readByte(r);
+    end;
+    local constDataLen = readUInt32(r);
+    local constData = readBytesStr(r, constDataLen);
+    local cr = newReader(constData);
     local consts = {};
     for i = 1, constCount do
-        local tag = readByte(r);
+        local tag = constTags[i];
         if tag == 1 then
-            consts[i] = (readByte(r) ~= 0);
+            consts[i] = (readByte(cr) ~= 0);
         elseif tag == 2 then
-            consts[i] = readDouble(r);
+            consts[i] = readDouble(cr);
         elseif tag == 3 then
-            local slen = readUInt32(r);
-            consts[i] = readBytesStr(r, slen);
+            local slen = readUInt32(cr);
+            consts[i] = readBytesStr(cr, slen);
         elseif tag == 5 then
-            local cid = readUInt32(r);
-            local cidx = readUInt32(r);
-            local flags = readUInt32(r);
-            local salt = readUInt32(r);
-            local clen = readUInt32(r);
-            local cipher = readBytesStr(r, clen);
+            local cid = readUInt32(cr);
+            local cidx = readUInt32(cr);
+            local flags = readUInt32(cr);
+            local salt = readUInt32(cr);
+            local clen = readUInt32(cr);
+            local cipher = readBytesStr(cr, clen);
             if decryptFn ~= nil then
                 consts[i] = decryptFn(cid, cidx, cipher, flags, salt);
             else
