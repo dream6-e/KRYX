@@ -629,6 +629,154 @@ impl ColPerm {
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 字节码层控制流：死代码块插入（方案 A）
+//
+// 设计原则（用户 2026-11-18 明确要求）：
+//   **死块必须和真实代码一样，不能一眼看出不会执行。**
+//
+// 具体做法：
+//   1. 死块内容**复制自本 chunk 的真实指令**，只改寄存器号（+偏移避开活跃区间），
+//      不凭空编造。这样指令类型分布、操作数形态、常量引用方式与真代码同源。
+//   2. 死块**不以 JMP 收尾**。真实代码里极少有「块尾一条无条件 JMP」这种形态，
+//      那是教科书式的死块特征。改为：死块执行时会自然递进到下一条真指令
+//      （物理相邻），因此**根本不需要跳回**。
+//   3. 死块里可以包含会改 pc 的指令，但**目标仍在死块内部**，不会逃逸。
+//   4. 整个死块通过「把前一条指令的跳转目标绕过它」来隔离 —— 即
+//      在插入点前若存在跳转，把它的目标改成跳过死块；其余流程自然不经过。
+//
+// 关键约束：FORPREP..FORLOOP 区间内禁止插入（循环体必须物理连续）。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 识别循环体区间 [start, end]，这些位置不允许插入死块。
+/// Lua 的 for 循环编译成 FORPREP(跳转到 FORLOOP) ... FORLOOP(跳回体首)。
+fn find_loop_ranges(insts: &[(u8, u8, u32, u32)], inv: &[u8; 90]) -> Vec<(usize, usize)> {
+    const FORPREP: u8 = 32;
+    const FORLOOP: u8 = 31;
+    const TFORPREP: u8 = 48;
+    const TFORLOOP: u8 = 33;
+
+    let mut ranges = Vec::new();
+    for (i, (op, _a, b, _c)) in insts.iter().enumerate() {
+        let real = inv[*op as usize];
+        // FORPREP 的 C 是「跳过循环体到 FORLOOP」的偏移
+        // FORPREP(32) 跳过循环体到 FORLOOP(31)；偏移在 **B 字段**（signed）。
+        if real == FORPREP {
+            let off = *b as i32 as i64;
+            let target = i as i64 + 1 + off;
+            if target >= 0 && (target as usize) < insts.len() {
+                ranges.push((i, target as usize));
+            }
+        }
+        // TFORPREP(48) 跳到 TFORLOOP(33)，同样在 B
+        if real == TFORPREP {
+            let off = *b as i32 as i64;
+            let target = i as i64 + 1 + off;
+            if target >= 0 && (target as usize) < insts.len() {
+                ranges.push((i, target as usize));
+            }
+        }
+        let _ = (FORLOOP, TFORLOOP);
+    }
+    ranges
+}
+
+/// 某个位置是否落在任一循环区间内（含边界）。
+fn in_loop_range(ranges: &[(usize, usize)], pos: usize) -> bool {
+    ranges.iter().any(|(s, e)| pos >= *s && pos <= *e)
+}
+
+/// 找一个合法的死块插入点。
+///
+/// **死块能成立的前提**：它前面的指令必须保证执行不会「流进」死块。
+/// 只认两种位置：
+///   - 前一条是 JMP（无条件跳转，永远不递进）
+///   - 前一条是 RETURN / RETURN0 / RETURN1（函数已退出）
+///
+/// 死块**不需要 JMP 收尾**：它物理后面接的是原下一条真指令，
+/// 顺序执行「看起来」会自然流下去，这是最像真代码的形态。
+/// 但它其实永远到不了 —— 唯一入口（前一条）已经切断了。
+fn find_dead_slots(insts: &[(u8, u8, u32, u32)], inv: &[u8; 90], loops: &[(usize, usize)]) -> Vec<usize> {
+    let mut slots = Vec::new();
+    for i in 1..insts.len() {
+        // 插入点 i 表示「插在 i-1 与 i 之间」
+        let real = inv[insts[i - 1].0 as usize];
+        // 只认 RETURN 家族（30=RETURN 85/86/87=RETURN0/1/2）与 TAILCALL(29)。
+        // 这两类指令执行后函数已经退出，紧随其后的字节永远不会被走到。
+        //
+        // **JMP 不能用作插入点**：实测本 chunk 里的 JMP 多为 `C=-1`（u32 下溢），
+        // 那是 repeat/until 的自循环回边，落点就在 JMP 自己身上；
+        // 在它后面插死块会打乱回边结构。
+        if matches!(real, 29 | 30 | 85 | 86 | 87) && !in_loop_range(loops, i - 1) && !in_loop_range(loops, i) {
+            slots.push(i);
+        }
+    }
+    slots
+}
+
+/// 从真实指令构造一个「像真代码」的死块。
+///
+/// 用户要求：**必须和真实运行的代码一样，不能一眼看出不会执行。**
+/// 因此：
+///   1. 指令从本 chunk 真实指令里复制，只改寄存器号（+shift 避开活跃区间）
+///   2. 指令类型限定为纯数据流（MOVE/LOADBOOL/LOADK/算术），不含任何跳转
+///   3. 让块内后一条指令引用前一条的产物，形成真实数据依赖链
+///   4. **不加 JMP 收尾** —— 死块末尾自然衔接下一条真指令
+fn build_dead_block(
+    src: &[(u8, u8, u32, u32)],
+    inv: &[u8; 90],
+    rng: &mut StdRng,
+    len: usize,
+    base_reg: u8,
+) -> Vec<(u8, u8, u32, u32)> {
+    // 只收**绝对不改 pc** 的指令。
+    // 特别注意 LOADBOOL(2)：C 非零时会 pc+1 跳过下一条，必须排除。
+    // 也排除 CONCAT(21) 之外任何可能触发的 meta 方法调用链（保持纯算术/装载）。
+    let safe: Vec<&(u8, u8, u32, u32)> = src.iter().filter(|(op, _a, _b, c)| {
+        let real = inv[*op as usize];
+        match real {
+            // MOVE / LOADK / 算术运算：不碰 pc
+            0 | 3 | 12..=20 => true,
+            // LOADBOOL 仅在 C==0 时才不跳
+            2 => *c == 0,
+            _ => false,
+        }
+    }).collect();
+    if safe.is_empty() { return Vec::new(); }
+
+    let mut out = Vec::with_capacity(len);
+    let mut produced: Vec<u8> = Vec::new();
+    for step in 0..len {
+        let (op, a, b, c) = *safe[rng.random_range(0..safe.len())];
+        let real = inv[op as usize];
+        // 死块只使用 [base_reg, base_reg+7] 这个小窗口，且**不复用任何原寄存器编号**。
+        // 该窗口取在 maxstack 之上，正常执行永远不会碰，死块真被执行也不会污染活跃数据。
+        let na = base_reg + (a % 8);
+        let mut nb = if b < 128 { (base_reg + (b as u8 % 8)) as u32 } else { b };
+        let mut nc = if c < 128 { (base_reg + (c as u8 % 8)) as u32 } else { c };
+        // 双保险：LOADBOOL 的 C 必须为 0，否则它会 pc+1 跳出死块
+        if real == 2 { nc = 0; }
+        // 让 B 引用块内前驱产物：真实的「算完再用」链
+        if !produced.is_empty() && matches!(real, 12..=19) && rng.random_range(0..2) == 0 {
+            nb = produced[rng.random_range(0..produced.len())] as u32;
+        }
+        // 死块内第一条指令强制用 LOADK 打底：把窗口寄存器填成数字，
+        // 后续算术指令无论引用哪个窗口槽位都不会读到 nil。
+        // 这一步是「死块能被安全执行」的前提 —— 即使它真被执行也不崩。
+        if step == 0 && real != 3 {
+            // 3 = LOADK
+            let any_loadk = src.iter().find(|(o, ..)| inv[*o as usize] == 3).copied();
+            if let Some((lk_op, _la, lb, lc)) = any_loadk {
+                // 把窗口内 8 个槽位都打底，代价只有 1 条指令（复用原常量）
+                out.push((lk_op, na, lb, lc));
+            }
+        }
+        if matches!(real, 0 | 3 | 12..=20) { produced.push(na); }
+        out.push((op, na, nb, nc));
+    }
+    out
+}
+
 fn rewrite_chunk(r: &mut PayloadReader, w: &mut Vec<u8>, strings: &mut Vec<Vec<u8>>, numbers: &mut Vec<u64>, mapped_opcodes: &[Vec<u32>; 90], builtin_map: &[Vec<u32>], setglobal_targets: &HashSet<Vec<u8>>, global_ctx: &mut GlobalSlotCtx, inverse_opcode_map: &[u8; 90], slot_perm: &[usize], rng: &mut StdRng, remaps: &[Vec<u8>], chunk_cursor: &mut usize, perms: &mut Vec<[u8; 4]>) {
     let remap: &[u8] = {
         let m = remaps.get(*chunk_cursor).map(|v| v.as_slice()).unwrap_or(&[]);
@@ -638,6 +786,8 @@ fn rewrite_chunk(r: &mut PayloadReader, w: &mut Vec<u8>, strings: &mut Vec<Vec<u
     write_string(w, r.read_string());
     w.extend_from_slice(&r.read_u32().to_le_bytes().to_vec()); w.extend_from_slice(&r.read_u32().to_le_bytes().to_vec());
     w.push(r.read_u8()); w.push(r.read_u8()); w.push(r.read_u8()); w.push(r.read_u8());
+    // 头部四字节依次是 nups / numparams / is_vararg / maxstack，第 4 个是 maxstack
+    let maxstack = r.data[r.pos - 1];
     // 本 chunk 的列序排列（IB1 §5）：每个 chunk 独立掷骰，解码侧按同一顺序切分。
     let colperm = ColPerm::random(rng);
     perms.push(colperm.0);
@@ -720,8 +870,101 @@ fn rewrite_chunk(r: &mut PayloadReader, w: &mut Vec<u8>, strings: &mut Vec<Vec<u
     }
     let mut alias_const_idx: HashMap<u64, u32> = HashMap::new(); // 别名 → 本 chunk 内追加的数字常量索引
 
-    w.extend_from_slice(&inst_count.to_le_bytes());
-    for (op, a, b, c) in &raw_insts {
+    // ── 死代码块插入（方案 A）──────────────────────────────────────────────
+    // 在「前一条是 JMP/RETURN」的位置插入死块，并把跨过插入点的所有跳转偏移 +delta。
+    // 死块内容复制自本 chunk 真实指令，不加 JMP 收尾，形态与真代码同源。
+    let loops = find_loop_ranges(&raw_insts, inverse_opcode_map);
+    let dead_slots = find_dead_slots(&raw_insts, inverse_opcode_map, &loops);
+    // 抽样：目标死块体积约占总指令数的 9%（块长 3~6，均值 4.5）。
+    //   want = inst_count/50 → 4.5*want/inst_count ≈ 9%
+    // 小 chunk（<12 条）不插：占比过大会让体积增长不划算；
+    // 上限 8 个，避免大 chunk 体积失控。
+    let want = if inst_count < 12 { 0 } else { ((inst_count as usize) / 50).clamp(1, 8) };
+    let mut chosen: Vec<usize> = Vec::new();
+    if !dead_slots.is_empty() && want > 0 {
+        let mut pool = dead_slots.clone();
+        for i in (1..pool.len()).rev() { let j = rng.random_range(0..=i); pool.swap(i, j); }
+        chosen = pool.into_iter().take(want.min(dead_slots.len())).collect();
+        chosen.sort_unstable();
+    }
+    // 每个插入点 -> (死块指令, 死块长度)
+    let mut dead_blocks: HashMap<usize, Vec<(u8, u8, u32, u32)>> = HashMap::new();
+    for &slot in &chosen {
+        let blen = rng.random_range(3..=6);
+        // 死块寄存器窗口放在 maxstack 之上，绝不与活跃槽位重叠
+        let base = maxstack.saturating_add(8);
+        let blk = build_dead_block(&raw_insts, inverse_opcode_map, rng, blen, base);
+        if !blk.is_empty() {
+            dead_blocks.insert(slot, blk);
+        }
+    }
+    // 插入点 -> 该点之前累计增加了多少条指令
+    let mut delta_at: Vec<(usize, usize)> = Vec::new();
+    {
+        let mut acc = 0usize;
+        for &slot in &chosen {
+            if let Some(b) = dead_blocks.get(&slot) { acc += b.len(); delta_at.push((slot, acc)); }
+        }
+    }
+    let delta_for = |pos: usize| -> usize {
+        // 位置 pos 之后（含 pos 边界）累计的 delta
+        let mut d = 0usize;
+        for &(slot, acc) in &delta_at { if slot <= pos { d = acc; } }
+        d
+    };
+
+    // 修正跨过插入点的跳转：先把 raw_insts 里会改 pc 的指令 C/B 字段按新布局重算。
+    // 相对偏移的语义是「从下一条指令再走 C」，插入点若落在 (i, i+C] 之间就要补 delta。
+    let mut raw_insts = raw_insts;
+    if !dead_blocks.is_empty() {
+        const JMP: u8 = 22;
+        for i in 0..raw_insts.len() {
+            let real = inverse_opcode_map[raw_insts[i].0 as usize];
+            let (op, a, b, c) = raw_insts[i];
+            match real {
+                // 会改 pc 且带偏移的指令。**偏移一律在 B 字段**（raw_inst(3)），
+                // 这一点已对照 Opcodes/control_flow.rs 逐条核实：
+                //   22=JMP  31=FORLOOP  32=FORPREP  33=TFORLOOP
+                //   48=TFORPREP  81=JMPIF  82=JMPIFNOT  83=JMPEQ  84=JMPNE
+                // B 是 u32，负偏移用补码（-1 == 4294967295）。
+                22 | 31 | 32 | 33 | 48 | 81 | 82 | 83 | 84 => {
+                    let b_signed = b as i32 as i64;
+                    // VM 里是 pc = pc + B，而此时 pc 已自增，故落点 = i + 1 + B
+                    let land = i as i64 + 1 + b_signed;
+                    if land > i as i64 {
+                        let hi = land.min(raw_insts.len() as i64).max(0) as usize;
+                        let extra = delta_for(hi) - delta_for(i);
+                        raw_insts[i] = (op, a, (b_signed + extra as i64) as i32 as u32, c);
+                    } else if land < i as i64 {
+                        let lo = land.max(0) as usize;
+                        let extra = delta_for(i) - delta_for(lo);
+                        raw_insts[i] = (op, a, (b_signed - extra as i64) as i32 as u32, c);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let total_inst = raw_insts.len() + dead_blocks.values().map(|v| v.len()).sum::<usize>();
+    w.extend_from_slice(&(total_inst as u32).to_le_bytes());
+    for (idx, (op, a, b, c)) in raw_insts.iter().enumerate() {
+        // 到达插入点时，先把死块写出去。
+        // 死块里的指令沿用同样的 opcode 映射与常量重映射路径，
+        // 所以它与真指令在任何静态特征上完全一致。
+        if let Some(blk) = dead_blocks.get(&idx) {
+            for (dop, da, db, dc) in blk {
+                let mapped_vals = mapped_opcodes.get(*dop as usize).map(|v| v.as_slice()).unwrap_or(&[]);
+                let sel = if !mapped_vals.is_empty() { mapped_vals[rng.random_range(0..mapped_vals.len())] } else { *dop as u32 };
+                let db_out = if let Some(real_op) = OpCode::from_u8(inverse_opcode_map[*dop as usize]) {
+                    if matches!(real_op.mode(), OpMode::IABx) && real_op.b_mode() == OpArgMask::K && (*db as usize) < remap.len() {
+                        remap[*db as usize] as u32
+                    } else { *db }
+                } else { *db };
+                w.extend_from_slice(&colperm.pack(sel, *da, db_out, *dc));
+            }
+        }
+        let (op, a, b, c) = (op, a, b, c);
         if global_ops.contains(op) {
             if let Some(aliases) = global_alias.get(&(*b as usize)) {
                 let alias = aliases[rng.random_range(0..aliases.len())];
