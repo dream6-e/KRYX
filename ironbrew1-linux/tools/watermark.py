@@ -208,48 +208,83 @@ def b85_decode(s):
 
 # ---------------------------------------------------------------- patch
 def _analyze_fn(src, fn, p, body_start, body_end):
-    """检查某个函数是否是滚动密码解码器；是则返回锚点字典。"""
+    """Decide whether `fn(p)` is the rolling-cipher decoder, and locate its anchors.
+
+    The flattener reuses variable names dozens of times inside one proto, so
+    "the seed variable is also the decrypt variable" is not a safe assumption.
+    Instead: find the decrypt statement first, then look for a state update and a
+    reset *for that same variable*, in either order, anywhere in the body.  The
+    seed read is then `state = <something>[1]`, allowing a plain `buf[1]` or the
+    patched `(buf[1]+142)%256` form.
+    """
     body = src[body_start:body_end]
-    seed = re.search(r"(?<![\w,])(?P<st>\w+)=" + re.escape(p) + r"\[1\]", body)
-    patched = False
-    if not seed:
-        # 已打补丁形态: st=(p[1]+ADJUST)%256
-        seed = re.search(
-            r"(?<![\w,])(?P<st>\w+)=\(" + re.escape(p) + r"\[1\]\+" + str(ADJUST)
-            + r"\)%256", body)
-        if not seed:
-            return None
-        patched = True
-    st = seed.group("st")
-    dec = re.search(
-        r"(?P<dst>\w+)\[(?P<idx>\w+)\]=(\(*)\(\s*(?P<ct>\w+)\s*-\s*"
-        + re.escape(st) + r"\s*\)\)*\s*%\s*256", body
-    )
+
+    # 1) decrypt: dst[idx] = ((ct - st)) % 256
+    dec = None
+    for cand in DEC_RE.finditer(body):
+        st = cand.group("st")
+        # a real state variable is both multiplied and reset somewhere in the body
+        if not re.search(rf"\b{re.escape(st)}\*\w+", body):
+            continue
+        if not re.search(
+            r"if\s*(?:\(?\s*" + re.escape(st) + r"\s*==\s*0\s*\)?"
+            r"|not\s*\(\s*" + re.escape(st) + r"\s*~=\s*0\s*\))", body):
+            continue
+        dec = cand
+        break
     if not dec:
         return None
+    st = dec.group("st")
+
+    # 2) seed read for st: st = buf[1]  or  st = (buf[1] + ADJUST) % 256
+    seed = re.search(
+        r"(?<![\w,])(?P<st>" + re.escape(st) + r")\s*=\s*\(?\s*"
+        r"(?P<buf>\w+)\[1\]\s*(?:\+\s*" + str(ADJUST) + r"\s*\)%256)?",
+        body)
+    patched = bool(seed and ")" in seed.group(0) and "+" in seed.group(0))
+
+    # 3) state update: st = (st*M + A + ct) % 256, any bracket nesting
     upd = None
-    for _m in re.finditer(r"[^,;]{0,60}%256", body):
-        _t = _m.group(0)
-        if (re.search(rf"\b{re.escape(st)}\*\w+", _t)
-                and _t.count(st) >= 2
-                and re.search(rf"\b{re.escape(st)}=", _t)):
-            upd = _m
+    for m in re.finditer(r"[^,;]{0,70}%256", body):
+        t = m.group(0)
+        if (re.search(rf"\b{re.escape(st)}\*\w+", t) and t.count(st) >= 2
+                and re.search(rf"\b{re.escape(st)}\s*=", t)):
+            upd = m
             break
-    if upd is None:
-        return None
+
+    # 4) reset: if st == 0 then st = z end
     rst = re.search(
         r"if\s*(?:\(?\s*" + re.escape(st) + r"\s*==\s*0\s*\)?"
         r"|not\s*\(\s*" + re.escape(st) + r"\s*~=\s*0\s*\))"
         r"\s*then\s*" + re.escape(st) + r"\s*=\s*(?P<z>[^\s;]+)\s*end",
-        body,
-    )
-    if not rst:
-        return None
+        body)
+
     return {
         "fn": fn, "param": p, "body_start": body_start, "body_end": body_end,
         "seed": seed, "st": st, "dec": dec, "upd": upd, "rst": rst,
         "patched": patched,
     }
+
+
+def _strip_sites(src):
+    """Locate the anchors a *patched* product needs to be reverted.
+
+    Deliberately independent of _analyze_fn: the rolling-cipher state variable is
+    reused dozens of times per proto by the flattener, so "seed var == decrypt
+    var" does not reliably identify it.  What is reliable is the exact shape this
+    tool wrote, which no other code in the product can produce.
+    """
+    call = CALL_RE.search(src)
+    if not call:
+        raise PatchError("找不到 Base85 调用点")
+
+    seed = re.search(r"(?<![\w,])(?P<st>\w+)=\((?P<buf>\w+)\[1\]\+" + str(ADJUST)
+                     + r"\)%256", src)
+    if not seed:
+        raise PatchError("找不到已打补丁的种子读取  st=(buf[1]+142)%256")
+
+    return {"call": call, "blob": call.group("blob"), "param": None,
+            "seed": seed, "st": seed.group("st"), "buf": seed.group("buf")}
 
 
 def _sites(src):
@@ -348,11 +383,15 @@ def apply_mark(src):
     st = s["st"]
     out = src
 
-    # 1) 种子读取加偏移：st = b[1]  ->  st = (b[1] + ADJUST) % 256
+    # 1) 种子读取加偏移：st = buf[1]  ->  st = (buf[1] + ADJUST) % 256
+    #    buf must come from the *seed match itself*: the flattener gives the
+    #    Base85 decoder and the rolling-cipher decoder unrelated parameter names,
+    #    and only coincidentally does b = b.
     seed = s["seed"]
+    buf = seed.group("buf")
     out = (
         out[: bs + seed.start()]
-        + f"{st}=({s['param']}[1]+{ADJUST})%256 "
+        + f"{st}=({buf}[1]+{ADJUST})%256 "
         + out[bs + seed.end():]
     )
 
@@ -400,7 +439,7 @@ def apply_mark(src):
     return out, (
         f"水印 {MARK_TEXT} 已前置（9 字节，全部 >117 被解码器跳过）\n"
         f"  解码器: {s['fn']}({s['param']})，种子变量 {st}\n"
-        f"  种子读取: {s['param']}[1] -> ({s['param']}[1]+{ADJUST})%256\n"
+        f"  种子读取: {buf}[1] -> ({buf}[1]+{ADJUST})%256\n"
         f"  密文首字节: {orig_seed} -> {(orig_seed - ADJUST) % 256}\n"
         f"  水印守卫: 校验前 9 字节，不匹配 return {{}}\n"
         f"  扫描循环: 1 -> 10\n"
@@ -409,46 +448,43 @@ def apply_mark(src):
 
 
 def strip_mark(src):
+    """Undo everything apply_mark did.
+
+    Every step keys off the exact text this tool wrote, so it works even on
+    builds whose variable names _analyze_fn cannot resolve.
+    """
     if MARK_TEXT not in src:
         raise PatchError("产物里没有水印")
+
     out = src.replace(MARK_TEXT, "", 1)
 
-    s = _sites(out)
-    bs = s["body_start"]
-    st = s["st"]
-
-    # 1) 去守卫
+    # 1) guard, then the loop start it required
     g = GUARD_RE.search(out)
     if not g:
         raise PatchError("找不到水印守卫")
     out = out[: g.start()] + out[g.end():]
 
-    # 2) 扫描循环 10 -> 1
     lp = _find_loop(out, True)
     if not lp:
         raise PatchError("找不到已打补丁的扫描循环")
     out = out[: lp["start"]] + _render_loop(lp, 1) + out[lp["end"]:]
 
-    # 3) 种子读取还原
-    s2 = _sites(out)
-    bs2 = s2["body_start"]
-    pat_seed = re.compile(
-        re.escape(st) + r"=\(" + re.escape(s2["param"]) + r"\[1\]\+" + str(ADJUST)
-        + r"\)%256 ?"
-    )
-    m = pat_seed.search(out, bs2)
-    if not m:
-        raise PatchError("找不到已打补丁的种子读取")
-    out = out[: m.start()] + f"{st}={s2['param']}[1] " + out[m.end():]
+    # 2) seed expression back to a plain read
+    seed = _strip_sites(out)["seed"]
+    out = (out[: seed.start()] + f"{seed.group('st')}={seed.group('buf')}[1] "
+           + out[seed.end():])
 
-    # 4) 密文首字节还原
+    # 3) container's first byte back, and re-encode
     call = CALL_RE.search(out)
     container = bytearray(b85_decode(call.group("blob")))
-    container[0] = (container[0] + ADJUST) % 256
-    rng = random.Random()
-    new_blob = b85_encode(bytes(container), noise=True, rng=rng)
+    orig = (container[0] + ADJUST) % 256
+    container[0] = orig
+    new_blob = b85_encode(bytes(container), noise=True, rng=random.Random())
+    if b85_decode(new_blob) != bytes(container):
+        raise PatchError("Base85 往返校验失败")
     out = out[: call.start("blob")] + new_blob + out[call.end("blob"):]
-    return out, f"水印与全部补丁已移除（种子还原 = {container[0]}）"
+
+    return out, f"水印与全部补丁已移除（种子还原 = {orig}）"
 
 
 def main():

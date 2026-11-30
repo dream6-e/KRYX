@@ -109,6 +109,54 @@ done
 # The same product must behave identically under both interpreters, and the
 # post-processing variant must agree with the compiled-in one on the same input.
 # ---------------------------------------------------------------------------
+echo "== regression: seed buffer must come from the decoder's own parameter =="
+# The flattener names the Base85 decoder's parameter and the rolling-cipher
+# decoder's buffer independently; they coincide only ~90% of the time.
+# An earlier watermark.py reused the Base85 name for the seed rewrite, which
+# silently produced an infinite loop on the remaining ~10%.
+#
+# Samples must come from the *prebuilt* DLL: native products already carry the
+# mark, so watermark.py would (correctly) refuse to patch them.
+if [ -f "$HERE/../Ironbrew 1.zip" ] && command -v unzip >/dev/null; then
+  RW=$(mktemp -d /tmp/ib1-regress-XXXX)
+  unzip -q -o "$HERE/../Ironbrew 1.zip" \
+      'Ironbrew 1/IronBrew1 CLI/bin/Release/net8.0/*' -d "$RW" 2>/dev/null
+  RPRE="$RW/Ironbrew 1/IronBrew1 CLI/bin/Release/net8.0"
+  cp "$HERE/out/LuaCompiler-O.so" "$RPRE/" 2>/dev/null
+  ln -sf LuaCompiler-O.so "$RPRE/libLuaCompiler-O.so"
+  cp "$HERE/darklua.js" "$RPRE/darklua"; chmod +x "$RPRE/darklua"
+  mkdir -p "$RPRE/node_modules"
+  tar xzf "$HERE/vendor/darklua-wasm-0.1.0.tgz" -C "$RPRE/node_modules" 2>/dev/null
+  rm -rf "$RPRE/node_modules/darklua-wasm"
+  mv "$RPRE/node_modules/package" "$RPRE/node_modules/darklua-wasm" 2>/dev/null
+
+  for k in $(seq 1 12); do
+    mk_input 6 > /tmp/ib1seed_src.lua
+    ( cd "$RPRE" && "$SDK/dotnet" "IronBrew1 CLI.dll" /tmp/ib1seed_src.lua >/dev/null 2>&1 )
+    cp "$RPRE/out.lua" /tmp/ib1seed_$k.lua
+    if ! python3 "$HERE/tools/watermark.py" /tmp/ib1seed_$k.lua >/dev/null 2>&1; then
+      no "seed-regression build $k patch" "success" "failed"; continue
+    fi
+    got=$(timeout 20 "$LUA" /tmp/ib1seed_$k.lua 2>/dev/null | head -1)
+    chk "seed-regression build $k runs" "$(expected 6)" "$got"
+  done
+
+  # the strip half of the same round-trip, on a fresh sample
+  ( cd "$RPRE" && "$SDK/dotnet" "IronBrew1 CLI.dll" /tmp/ib1seed_src.lua >/dev/null 2>&1 )
+  cp "$RPRE/out.lua" /tmp/ib1rt.lua
+  if python3 "$HERE/tools/watermark.py" /tmp/ib1rt.lua >/dev/null 2>&1 \
+     && python3 "$HERE/tools/watermark.py" /tmp/ib1rt.lua --strip >/dev/null 2>&1; then
+    ok
+    chk "post-proc round-trip runs"     "$(expected 6)" "$(timeout 20 "$LUA" /tmp/ib1rt.lua 2>/dev/null | head -1)"
+    chk "post-proc round-trip mark gone" "0" "$(grep -c 'ＫＹＸ' /tmp/ib1rt.lua || true)"
+  else
+    no "post-proc round-trip" "success" "failed"
+  fi
+  rm -rf "$RW"
+else
+  printf '  \033[33mSKIP\033[0m seed regression (no Ironbrew 1.zip)\n'
+fi
+
 echo "== cross-checks =="
 mk_input 3 > /tmp/ib1src.lua
 ( cd "$OUT" && "$SDK/dotnet" "IronBrew1 CLI.dll" /tmp/ib1src.lua >/dev/null 2>&1 )
@@ -116,18 +164,6 @@ cp "$OUT/out.lua" /tmp/ib1-native-out.lua
 chk "native vs luau" \
     "$("$LUA" /tmp/ib1-native-out.lua 2>/dev/null | head -1)" \
     "$("$LUAU" /tmp/ib1-native-out.lua 2>/dev/null | head -1)"
-
-# post-processing variant, applied to a product from the *legacy* prebuilt DLL
-if [ -f "$HERE/tools/watermark.py" ]; then
-  cp /tmp/ib1-native-out.lua /tmp/ib1-strip.lua
-  # native products already carry the mark; strip then re-apply to exercise both paths
-  if python3 "$HERE/tools/watermark.py" /tmp/ib1-strip.lua --strip >/dev/null 2>&1; then
-    ok
-    chk "strip removes the mark" "0" "$(grep -c 'ＫＹＸ' /tmp/ib1-strip.lua || true)"
-  else
-    no "strip" "success" "failed"
-  fi
-fi
 
 echo
 if [ "$FAIL" -eq 0 ]; then
