@@ -202,7 +202,7 @@ impl Packer {
         handlers_init.push(format!(
             "s.handlers[{}+{}] = function(inst) {} end;",
             op_state0, tamper_val,
-            cf_wrap::wrap_all(&[
+            cf_wrap::flatten_or_wrap(&[
                 "s.bc = 8;".into(),
                 // sample2 §2.2：解码输出落到 buffer。容量按压缩载荷长度放大估算
                 // （解压后必然大于压缩前，16x + 4K 对现有语料有充足余量）。
@@ -213,88 +213,88 @@ impl Packer {
         handlers_init.push(format!(
             "s.handlers[{}+{}] = function(inst) if s.bc > 7 then {} else {} end end;",
             op_state1, tamper_val,
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state2)], rng),
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state3)], rng)
+            cf_wrap::flatten_or_wrap(&[format!("s.pc = {};", pc_state2)], rng),
+            cf_wrap::flatten_or_wrap(&[format!("s.pc = {};", pc_state3)], rng)
         ));
         handlers_init.push(format!(
             "s.handlers[{}+{}] = function(inst) {} if not s.f then {} return end; {} {} end;",
             op_state2, tamper_val,
-            cf_wrap::wrap_all(&[format!("s.f = q:{}(s);", m_next)], rng),
-            cf_wrap::wrap_all(&[
+            cf_wrap::flatten_or_wrap(&[format!("s.f = q:{}(s);", m_next)], rng),
+            cf_wrap::flatten_or_wrap(&[
                 "s.r_flg = true;".into(),
                 "s.r_vals = {s.snap(s)};".into(),
                 "s.r_len = 1;".into(),
             ], rng),
-            cf_wrap::wrap_all(&["s.bc = 0;".into()], rng),
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state3)], rng)
+            cf_wrap::flatten_or_wrap(&["s.bc = 0;".into()], rng),
+            cf_wrap::flatten_or_wrap(&[format!("s.pc = {};", pc_state3)], rng)
         ));
         handlers_init.push(format!(
             "s.handlers[{}+{}] = function(inst) if (s.f % 2) == 1 then {} else {} end end;",
             op_state3, tamper_val,
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state4)], rng),
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state5)], rng)
+            cf_wrap::flatten_or_wrap(&[format!("s.pc = {};", pc_state4)], rng),
+            cf_wrap::flatten_or_wrap(&[format!("s.pc = {};", pc_state5)], rng)
         ));
         handlers_init.push(format!(
             "s.handlers[{}+{}] = function(inst) {} if not s.u then {} return end; {} {} end;",
             op_state4, tamper_val,
-            cf_wrap::wrap_all(&[format!("s.u = q:{}(s);", m_next)], rng),
-            cf_wrap::wrap_all(&[
+            cf_wrap::flatten_or_wrap(&[format!("s.u = q:{}(s);", m_next)], rng),
+            cf_wrap::flatten_or_wrap(&[
                 "s.r_flg = true;".into(),
                 "s.r_vals = {s.snap(s)};".into(),
                 "s.r_len = 1;".into(),
             ], rng),
-            cf_wrap::wrap_all(&["s.push(s, s.u);".into()], rng),
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state9)], rng)
+            cf_wrap::flatten_or_wrap(&["s.push(s, s.u);".into()], rng),
+            cf_wrap::flatten_or_wrap(&[format!("s.pc = {};", pc_state9)], rng)
         ));
         handlers_init.push(format!(
             "s.handlers[{}+{}] = function(inst) {} if not s.p1 then {} return end; {} end;",
             op_state5, tamper_val,
-            cf_wrap::wrap_all(&[format!("s.p1 = q:{}(s);", m_next)], rng),
-            cf_wrap::wrap_all(&[
+            cf_wrap::flatten_or_wrap(&[format!("s.p1 = q:{}(s);", m_next)], rng),
+            cf_wrap::flatten_or_wrap(&[
                 "s.r_flg = true;".into(),
                 "s.r_vals = {s.snap(s)};".into(),
                 "s.r_len = 1;".into(),
             ], rng),
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state6)], rng)
+            cf_wrap::flatten_or_wrap(&[format!("s.pc = {};", pc_state6)], rng)
         ));
         handlers_init.push(format!(
             "s.handlers[{}+{}] = function(inst) {} if not s.p2 then {} return end; {} end;",
             op_state6, tamper_val,
-            cf_wrap::wrap_all(&[format!("s.p2 = q:{}(s);", m_next)], rng),
-            cf_wrap::wrap_all(&[
+            cf_wrap::flatten_or_wrap(&[format!("s.p2 = q:{}(s);", m_next)], rng),
+            cf_wrap::flatten_or_wrap(&[
                 "s.r_flg = true;".into(),
                 "s.r_vals = {s.snap(s)};".into(),
                 "s.r_len = 1;".into(),
             ], rng),
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state7)], rng)
+            cf_wrap::flatten_or_wrap(&[format!("s.pc = {};", pc_state7)], rng)
         ));
         handlers_init.push(format!(
             "s.handlers[{}+{}] = function(inst) {} if not s.w then {} return end; {} end;",
             op_state7, tamper_val,
-            cf_wrap::wrap_all(&[format!("s.w = q:{}(s);", m_next)], rng),
-            cf_wrap::wrap_all(&[
+            cf_wrap::flatten_or_wrap(&[format!("s.w = q:{}(s);", m_next)], rng),
+            cf_wrap::flatten_or_wrap(&[
                 "s.r_flg = true;".into(),
                 "s.r_vals = {s.snap(s)};".into(),
                 "s.r_len = 1;".into(),
             ], rng),
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state8)], rng)
+            cf_wrap::flatten_or_wrap(&[format!("s.pc = {};", pc_state8)], rng)
         ));
         handlers_init.push(format!(
             "s.handlers[{}+{}] = function(inst, iter) {} {} while {} do if iter >= s.w + 3 then break end; {} {} end; {} end;",
             op_state8, tamper_val,
-            cf_wrap::wrap_all(&["s.ptr = s.size(s) - (s.p1 * 256 + s.p2);".into()], rng),
-            cf_wrap::wrap_all(&["iter = 0;".into()], rng),
+            cf_wrap::flatten_or_wrap(&["s.ptr = s.size(s) - (s.p1 * 256 + s.p2);".into()], rng),
+            cf_wrap::flatten_or_wrap(&["iter = 0;".into()], rng),
             cf_wrap::const_true(rng),
-            cf_wrap::wrap_all(&["s.copy(s, s.ptr + iter);".into()], rng),
-            cf_wrap::wrap_all(&["iter = iter + 1;".into()], rng),
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state9)], rng)
+            cf_wrap::flatten_or_wrap(&["s.copy(s, s.ptr + iter);".into()], rng),
+            cf_wrap::flatten_or_wrap(&["iter = iter + 1;".into()], rng),
+            cf_wrap::flatten_or_wrap(&[format!("s.pc = {};", pc_state9)], rng)
         ));
         handlers_init.push(format!(
             "s.handlers[{}+{}] = function(inst) {} {} {} end;",
             op_state9, tamper_val,
-            cf_wrap::wrap_all(&["s.f = s.floor(s.f / 2);".into()], rng),
-            cf_wrap::wrap_all(&["s.bc = s.bc + 1;".into()], rng),
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state1)], rng)
+            cf_wrap::flatten_or_wrap(&["s.f = s.floor(s.f / 2);".into()], rng),
+            cf_wrap::flatten_or_wrap(&["s.bc = s.bc + 1;".into()], rng),
+            cf_wrap::flatten_or_wrap(&[format!("s.pc = {};", pc_state1)], rng)
         ));
 
         let n_handlers = handlers_init.len();

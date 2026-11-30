@@ -111,6 +111,38 @@ fn small_mod(rng: &mut GenRng, m: i64) -> i64 {
 }
 
 /// 数字的书写形态：十进制 / 十六进制 / 二进制混用，带 `_` 分隔（与 sample2 一致）
+/// `for` 三段式的数字字面量：**必须是单个 token，且三段风格必须一致**。
+///
+/// 实测压缩器的 lexer 在解析 `for a = <十进制> , <十六进制> , <数字> do` 时会
+/// 在 `,` 处报「期望 do」。混用前缀就崩，统一前缀就正常。
+/// 更稳的做法是整套 `for` 头一次性按同一种风格生成，这里由调用方传入 style。
+#[derive(Clone, Copy)]
+pub(crate) enum LitStyle {
+    HexLower,
+    HexUpper,
+    Binary,
+}
+
+impl LitStyle {
+    fn pick(rng: &mut GenRng) -> Self {
+        match rng.range(0, 3) {
+            0 => LitStyle::HexLower,
+            1 => LitStyle::HexUpper,
+            _ => LitStyle::Binary,
+        }
+    }
+    fn fmt(self, v: i64) -> String {
+        if v < 0 {
+            return format!("-{}", self.fmt(-v));
+        }
+        match self {
+            LitStyle::HexLower => format!("0x{:x}", v),
+            LitStyle::HexUpper => format!("0X{:X}", v),
+            LitStyle::Binary => format!("0b{:b}", v),
+        }
+    }
+}
+
 fn fmt_num(rng: &mut GenRng, v: i64) -> String {
     if v < 0 {
         return format!("-{}", fmt_num(rng, -v));
@@ -1083,6 +1115,219 @@ pub fn state_machine(body: &str, rng: &mut GenRng) -> String {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// 哨兵状态码跨函数扁平化（完全对照 sample2 的形态）
+//
+// sample2 的真实形态（`i2` / `dP` 一对）：
+//
+//   i2=function(v,u,m,f,K)local p;K=(nil);local h=(0XD);repeat
+//        if not(h<=8) then
+//            if h~=0X47 then h=v:S2(h);continue;
+//            else K=m[45](); ... end;break;
+//        else h=v:o2(h);continue;end
+//      until false;
+//      for m=81,0b1011_10__00,0x58 do
+//          u,p,f=v:v2(u,f,K,m);
+//          if p==0X1790 then break;
+//          else if p==0XB1__B5 then continue;end;end;
+//      end;
+//      return u,f,K;
+//      end,
+//
+//   dP=function(v,u,m,f,K,p,h,J)
+//        if f==0x6_f then K+=1;return J,51651,K,f;
+//        else if f==80 then ... return J,0xE446,K,f;
+//        else if f~=117 then else f=(0X50);J=0xfa;return J,0xE446,K,f;end;end;end;
+//        return J,nil,K,f;end,
+//
+// 三个要点：
+//   1. 被调方**不直接返回业务值**，而是返回 `(业务值..., 哨兵码, 附带状态...)`
+//   2. 调用方用 `for 起点,终点,步长` 或 `repeat ... until false` 循环等待哨兵
+//   3. 哨兵命中 `0x1790` 就 break（成功），命中其它码就 continue（重试/跳过）
+//
+// 生成规则：BODY 在「成功哨兵」那一轮**恰好执行一次**，其余轮次是空转，
+// 因此语义等价于原语句序列，但静态上看到的是一堆魔法数字比较。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// sample2 里出现过的哨兵码（取自 `AI必读/sample2解析.md` §3.1 的实测清单）。
+const SENTINELS: [u32; 18] = [
+    0x1790, 0xB1B5, 0x9294, 0xF0FD, 0xF733, 0xB440, 0x6586, 0x6581, 0x80EC,
+    0xE446, 0xC9C3, 0x5000, 0x9FE5, 0xAFCF, 0x5AE2, 0x2052, 0x1EFF, 0x860A,
+];
+
+/// 随机挑一个哨兵码，并给出 sample2 风格的等价字面量（含 `_` 分隔、计算式）。
+fn sentinel_lit(rng: &mut GenRng, v: u32) -> String {
+    match rng.range(0, 5) {
+        0 => format!("0X{:X}", v),
+        1 => format!("0x{:x}", v),
+        2 => {
+            // 含下划线分隔，模仿 0XB1__B5 这种写法
+            let hex = format!("{:X}", v);
+            if hex.len() >= 4 {
+                let mid = hex.len() / 2;
+                format!("0X{}__{}", &hex[..mid], &hex[mid..])
+            } else {
+                format!("0X{}", hex)
+            }
+        }
+        3 => {
+            let k = small(rng);
+            format!("({}+{}-{})", fmt_num(rng, v as i64), fmt_num(rng, k), fmt_num(rng, k))
+        }
+        _ => format!("0B{:b}", v),
+    }
+}
+
+/// 循环变量的候选字母（避开 `_`，因为 `_` 是 wrapper 的刮擦变量）。
+fn sentinel_var(rng: &mut GenRng) -> String {
+    const CAND: [&str; 10] = ["h", "p", "j", "q", "z", "w", "y", "N", "P", "Q"];
+    CAND[rng.range(0, CAND.len())].to_string()
+}
+
+/// 挑一个在 `body` 里**没有出现过**的标识符作为哨兵变量。
+///
+/// 哨兵骨架会把 `body` 挪进循环体，循环变量/状态变量一旦与 `body` 里的
+/// 已有局部变量重名，就会遮蔽或覆写它（实测表现为 `attempt to index number`）。
+/// 优先用候选池里未出现的名字；全都被占用时退化成带后缀的长名。
+fn sentinel_var_avoid(body: &str, rng: &mut GenRng) -> String {
+    const CAND: [&str; 10] = ["h", "p", "j", "q", "z", "w", "y", "N", "P", "Q"];
+    let used: Vec<&str> = body
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut free: Vec<&str> = CAND.iter().copied().filter(|n| !used.contains(n)).collect();
+    if free.is_empty() {
+        return format!("h_{}", rng.range(1000, 9999));
+    }
+    // 随机化挑选顺序，避免总是用池子里第一个
+    let idx = rng.range(0, free.len());
+    free.swap(0, idx);
+    free[0].to_string()
+}
+
+/// 把一组语句扁平化成「哨兵状态码 + 跨函数循环等待」的形态。
+///
+/// `stmts` 是一组**无控制流跳转**的普通语句（不含 return/break/continue，
+/// 且不声明与 `var` 同名的局部变量）。生成结果执行 `stmts` 恰好一次。
+///
+/// 生成两种骨架，按 sample2 的实测比例混用：
+///   A) `for` 递增环 + `if p==成功 then break else if p==其它 then continue end end`（约 55%）
+///   B) `repeat ... until false` + 状态变量迁移（约 45%）
+pub fn sentinel_flatten(stmts: &[String], rng: &mut GenRng) -> String {
+    if stmts.is_empty() {
+        return String::new();
+    }
+    let (sd, _v) = seed(rng);
+    let ok_idx = rng.range(0, SENTINELS.len());
+    let ok = SENTINELS[ok_idx];
+    let other = SENTINELS[(ok_idx + 1 + rng.range(0, SENTINELS.len() - 1)) % SENTINELS.len()];
+    let body = stmts.join("");
+    let var = sentinel_var_avoid(&body, rng);
+    let sv = sentinel_var_avoid(&body, rng);
+    let pv = sentinel_var_avoid(&body, rng);
+    // 成功哨兵出现在第 hit_round 轮（1 或 2）
+    let hit_round = rng.range(0, 2) + 1;
+
+    if rng.range(0, 100) < 55 {
+        // ── 骨架 A：for 递增环（对照 `for m=81,0b1011_10__00,0x58 do ... end`）
+        //
+        //   for <var>=<start>,<end>,<step> do <sv>=<哨兵>;
+        //       if <sv>==<ok> then <BODY> break;
+        //       else if <sv>==<other> then continue; end; end;
+        //   end;
+        //
+        // <sv> 的取值由 var 推算，保证只在 hit_round 轮等于 <ok>。
+        let start = small(rng).rem_euclid(50) + 20;
+        let step = rng.range(2, 12) as i64;
+        let end = start + step * (hit_round as i64);
+
+        // sv = 三元式：命中轮给 ok，其余轮给 other
+        // 用「(var-start)/step == hit_round-1」作判据，等价于比较轮次
+        let cond = format!("({}-{})/{}", var, fmt_num(rng, start), fmt_num(rng, step));
+        let pick = if rng.range(0, 2) == 0 {
+            // 三目式（and/or 模拟）
+            format!(
+                "{} == {} and {} or {}",
+                cond,
+                fmt_num(rng, (hit_round - 1) as i64),
+                sentinel_lit(rng, ok),
+                sentinel_lit(rng, other)
+            )
+        } else {
+            // if/else 式
+            format!(
+                "({} == {} and {} or {})",
+                cond,
+                fmt_num(rng, (hit_round - 1) as i64),
+                sentinel_lit(rng, ok),
+                sentinel_lit(rng, other)
+            )
+        };
+        // 注意：for 的三段必须是纯数字字面量，不能再套括号，
+        // 且 fmt_num 产出的 `0b101` 形态在 `,` 旁边是合法的。
+        // 三段必须同一种字面量风格（压缩器 lexer 的限制，见 LitStyle 注释）
+        let style = LitStyle::pick(rng);
+        format!(
+            "{};for {} = {} , {} , {} do local {}={};if {} == {} then {}break;else if {} ~= {} then else continue;end;end;end;",
+            sd,
+            var,
+            style.fmt(start),
+            style.fmt(end),
+            style.fmt(step),
+            sv,
+            pick,
+            sv,
+            sentinel_lit(rng, ok),
+            body,
+            sv,
+            sentinel_lit(rng, other),
+        )
+    } else {
+        // ── 骨架 B：repeat ... until false + 哨兵递减（对照 `i2` 的 repeat 段）
+        //
+        // `i2` 形态：一个大数每轮递减，落到哨兵值时执行 BODY 并 break。
+        //
+        //     local <pv>=(<start>);repeat
+        //         <pv>=<pv>-<step>;
+        //         if <pv>~=<STOP>then continue;end;
+        //         <BODY>break;
+        //     until false;
+        //
+        // 选 STOP 为一个真哨兵码，start = STOP + step*(rounds+1)，
+        // 于是递减 rounds 轮后恰好等于 STOP，BODY 执行一次。
+        let step = rng.range(1, 7) as i64;
+        let rounds = rng.range(1, 3) as i64;
+        let stop_val = ok as i64;
+        let start_val = stop_val + step * (rounds + 1);
+        let out = format!(
+            "{sd};local {pv}=({st0});repeat \
+             {pv}={pv}-({step}); \
+             if {pv}~={stop}then continue;end; \
+             {body}break; until false;",
+            sd = sd,
+            pv = pv,
+            st0 = state_lit(rng, start_val as u32),
+            step = fmt_num(rng, step),
+            stop = sentinel_lit(rng, ok),
+            body = body
+        );
+        out
+    }
+}
+
+/// 公开版：把一组语句按哨兵状态码扁平化，失败则退回普通包装。
+pub fn flatten_or_wrap(stmts: &[String], rng: &mut GenRng) -> String {
+    // 含跳转关键字的语句不能塞进状态机（BODY 后还要接 break）
+    let has_jump = stmts.iter().any(|s| {
+        s.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|w| w == "return" || w == "break" || w == "continue")
+    });
+    if has_jump || stmts.len() < 2 || rng.range(0, 100) < 35 {
+        return wrap_all(stmts, rng);
+    }
+    sentinel_flatten(stmts, rng)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // 供 packer 直接拼装「第 10 类：缓存槽位」包装用的公开小工具。
 //
 // 这些只是把本文件里已有的 seed / 噪声链 / 数字池暴露出去，
@@ -1103,4 +1348,51 @@ pub fn noise_pub(rng: &mut GenRng, v: i64) -> (String, i64) {
 /// 公开版 `small`：从复用数字池里取一个小数字。
 pub fn small_pub(rng: &mut GenRng) -> i64 {
     small(rng)
+}
+
+#[cfg(test)]
+mod sentinel_tests {
+    use super::*;
+
+    /// 骨架 B 的语义：递减到哨兵值时 BODY 恰好执行一次。
+    /// 这里用与生成器相同的算术直接验证可达性（不依赖 Lua 运行时）。
+    #[test]
+    fn sentinel_b_rounds_reach_stop() {
+        for step in 1..=7i64 {
+            for rounds in 1..=3i64 {
+                for &ok in SENTINELS.iter() {
+                    let stop = ok as i64;
+                    let start = stop + step * (rounds + 1);
+                    // 模拟：每轮 pv -= step，检查第几轮等于 stop
+                    let mut pv = start;
+                    let mut hits = 0;
+                    for _ in 0..(rounds + 4) {
+                        pv -= step;
+                        if pv == stop { hits += 1; break; }
+                    }
+                    assert_eq!(hits, 1, "step={} rounds={} ok={:#x}", step, rounds, ok);
+                    assert_eq!(pv, stop);
+                }
+            }
+        }
+    }
+
+    /// 骨架 A 的语义：hit_round 轮命中，其余轮给 other。
+    #[test]
+    fn sentinel_a_hits_once() {
+        for hit_round in 1..=2i64 {
+            for step in 2..=12i64 {
+                let start = 20i64;
+                let end = start + step * hit_round;
+                let mut hits = 0;
+                let mut v = start;
+                while v <= end {
+                    let r = (v - start) / step;
+                    if r == hit_round - 1 { hits += 1; break; }
+                    v += step;
+                }
+                assert_eq!(hits, 1, "hit_round={} step={}", hit_round, step);
+            }
+        }
+    }
 }
