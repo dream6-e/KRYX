@@ -3,6 +3,15 @@
 给 IronBrew1 产物打上「水印即密钥」标记。水印不是装饰——它参与解密，
 删掉或改动会让产物静默 OOM（触发 IronBrew 内置的反篡改炸弹）。
 
+提供两种实现，效果等价：
+
+| 方式 | 入口 | 说明 |
+|------|------|------|
+| **源码级**（推荐） | `bash ironbrew1-linux/build-native.sh` | 打补丁后重编译 `IronBrew1.dll`，水印由混淆器本身生成 |
+| 产物后处理 | `python3 tools/watermark.py out.lua` | 对已有的 `.lua` 产物就地改写 |
+
+源码级的改动见 [`../patches/kyx/`](../patches/kyx/)，只有两个文件、三十来行。
+
 ```bash
 # 打水印（自动备份为 out.lua.orig）
 python3 ironbrew1-linux/tools/watermark.py out.lua

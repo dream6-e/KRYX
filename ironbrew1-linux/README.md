@@ -21,6 +21,7 @@ Everything lands in `/tmp` (runtime, node_modules, staging); the repo stays smal
 | darklua shim | `darklua-wasm@0.1.0` tarball, sha256 `5cc7383e…` | `vendor/` + `vendor/CHECKSUMS.sha256` |
 | Lua source | `lua-5.1.1.tar.gz`, sha256 `df4fedfa…` | `patches/` + `CHECKSUMS.sha256` |
 | IronBrew binary | shipped inside `Ironbrew 1.zip`, used untouched | repo root |
+| .NET 8 SDK | `dotnet-sdk-8.0.428-linux-x64.*.tar.gz`, split across 9 parts | repo root |
 | dotnet.com / nuget.org / apt / GitHub release assets / docker | **unreachable from the sandbox** | — |
 
 `run.sh` verifies the checksums first and aborts on mismatch. `fetch-dotnet.sh` re-runs are a
@@ -39,16 +40,43 @@ ironbrew1-linux/
 ├── vendor/             darklua-wasm-0.1.0.tgz + CHECKSUMS.sha256
 ├── patches/            lopcodes.{h,c}, lvm.c (opcode patch) + lua-5.1.1.tar.gz
 ├── sample/test.lua     the Roblox demo from the zip
-├── tools/watermark.py  ＫＹＸ watermark (see tools/README.md)
+├── build-native.sh     rebuild IronBrew1.dll from source with ＫＹＸ compiled in
+├── patches/kyx/        the 2-file source patch that adds the watermark
+├── tools/watermark.py  ＫＹＸ watermark, post-processing variant
 ├── out/                LuaCompiler-O.so + out.lua / out_comp.lua / out_dyncomp.lua
 └── README.md
 ```
 
 ## ＫＹＸ watermark
 
-`tools/watermark.py` stamps a visible mark into the Base85 stream **and makes the
-decoder require it**. Delete or alter the mark and the product silently OOMs on
-IronBrew's own anti-tamper bomb instead of running.
+The mark is stamped into the Base85 stream **and the decoder requires it**. Delete
+or alter it and the product silently OOMs on IronBrew's own anti-tamper bomb.
+
+Two equivalent implementations:
+
+```bash
+bash ironbrew1-linux/build-native.sh          # (A) rebuild IronBrew1.dll with the mark compiled in
+python3 ironbrew1-linux/tools/watermark.py out.lua   # (B) post-process an existing product
+```
+
+**(A) source-level** — `build-native.sh` unpacks the split .NET SDK from the repo
+root, applies `patches/kyx/*.patch` to the C# sources, and rebuilds. The patch
+touches two files:
+
+| file | change |
+|---|---|
+| `Obfuscation/VM/Generator.cs` | prepend `KYX_WATERMARK` to the Base85 output; subtract `KYX_SEED_ADJUST` from the cipher seed |
+| `Obfuscation/VM/VMTemplate.cs` | guard the first 9 raw bytes in `decodeAscii85Noise`; add the offset back in `decryptRollingCx` |
+
+Verified: rebuilt DLL produces products that run identically under Luau and
+Lua 5.1.5, while deleting the mark, swapping it for ASCII `KYX`, or changing any
+single character all end in exit 137 (silent OOM). 8 consecutive rebuilds, 16/16.
+
+Both reference the NuGet packages from the zip's own `bin/Release/net8.0` because
+nuget.org is unreachable; `System.Text.Encoding.CodePages` is dropped since no
+source file uses it and .NET 8 ships the provider in the shared framework.
+
+**(B) post-processing** — `tools/watermark.py` rewrites an existing `.lua`.
 
 ```bash
 python3 ironbrew1-linux/tools/watermark.py out.lua            # apply (backs up .orig)
