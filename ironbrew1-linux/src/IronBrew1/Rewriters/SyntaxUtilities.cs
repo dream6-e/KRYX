@@ -323,7 +323,10 @@ public static class SyntaxUtilities
                 subtract ? SyntaxKind.MinusToken : SyntaxKind.PlusToken,
                 IdentifierName(enumName)),
             SyntaxKind.PercentToken,
-            IntLit(4096));
+            // KYX: StateMod is a parameter of the generated wrapper (bound to 4096
+            // at the call site).  Spelling it once instead of 1400+ times saves
+            // about 3 bytes per site.
+            IdentifierName("StateMod"));
 
     public static StatementSyntax BuildTransitionStatement(
         string enumName,

@@ -3,7 +3,7 @@ namespace IronBrew1.Obfuscation.VM
     public static class VMTemplate
     {
         public static string HeaderTemplate = @"
-return (function(Floor, Abs, Sub, Byte, Char, Concat, Type_Fn, Select, Setmetatable, Rawget, Rawequal, Unpack, _rawPack, _rawGetfenv, bit32_lib, _next, _tostring, _tonumber, PCall_Fn, MOD32, HASH_MODULUS, ...)
+return (function(Floor, Abs, Sub, Byte, Char, Concat, Type_Fn, Select, Setmetatable, Rawget, Rawequal, Unpack, _rawPack, _rawGetfenv, bit32_lib, _next, _tostring, _tonumber, PCall_Fn, MOD32, HASH_MODULUS, StateMod, ...)
 local TablePack = _rawPack or function(...)
     return { ... };
 end;
@@ -1043,7 +1043,7 @@ ClosureFactory = newClosureFactory({
     InstantiateChunk,
 });
 return InstantiateChunk(MainHandle, nil, 0, GetFEnv())(...);
-end)(math.floor, math.abs, string.sub, string.byte, string.char, table.concat, type, select, setmetatable, rawget, rawequal, (unpack or table.unpack), (table.pack or false), (getfenv or false), (bit32 or bit or false), next, tostring, tonumber, pcall, 4294967296, 2147483647, ...);
+end)(math.floor, math.abs, string.sub, string.byte, string.char, table.concat, type, select, setmetatable, rawget, rawequal, (unpack or table.unpack), (table.pack or false), (getfenv or false), (bit32 or bit or false), next, tostring, tonumber, pcall, 4294967296, 2147483647, 4096, ...);
 ";
     }
 }
