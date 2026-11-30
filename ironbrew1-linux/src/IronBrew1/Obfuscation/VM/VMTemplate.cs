@@ -685,14 +685,31 @@ local function decodeChunkSealed(r, decryptFn, saltOffset)
     end;
 
     local instCount = readUInt32(r);
-    local colEnum = readColumn(r, instCount);
-    local colA = readColumn(r, instCount);
-    local colB = readColumn(r, instCount);
-    local colC = readColumn(r, instCount);
-    local colBx = readColumn(r, instCount);
-    local colE = readColumn(r, instCount);
-    local colF = readColumn(r, instCount);
-    local colData = readColumn(r, instCount);
+    -- KYX: the columns arrive in Perm order, not in semantic order.  Read them
+    -- into positional slots, then hand each one the name Perm gives it.  The
+    -- permutation is the same one this chunk already received to relabel
+    -- opcodes, so nothing extra is needed to undo it -- but an analyst who has
+    -- not recovered Perm cannot say which column is which.
+    local slotCols = {};
+    for slot = 1, 8 do
+        local col = readColumn(r, instCount);
+        slotCols[slot] = col;
+    end;
+    -- Perm[k] is the semantic index of the column that arrived in slot k, so the
+    -- column named k sits in the slot where Perm[slot] == k.
+    local colEnum, colA, colB, colC, colBx, colE, colF, colData;
+    local slotOf = {};
+    for slot = 1, 8 do
+        slotOf[Perm[slot]] = slot;
+    end;
+    colEnum = slotCols[slotOf[1]];
+    colA    = slotCols[slotOf[2]];
+    colB    = slotCols[slotOf[3]];
+    colC    = slotCols[slotOf[4]];
+    colBx   = slotCols[slotOf[5]];
+    colE    = slotCols[slotOf[6]];
+    colF    = slotCols[slotOf[7]];
+    colData = slotCols[slotOf[8]];
 
     local code = {
         [Perm[1]] = colEnum,

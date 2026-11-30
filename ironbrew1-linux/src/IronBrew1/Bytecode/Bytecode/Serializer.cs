@@ -616,14 +616,23 @@ namespace IronBrew1.Bytecode
 
             int count = chunk.Instructions.Count;
             WriteUInt32(ms, (uint)count);
-            WriteColumn(ms, prepared.EnumCol);
-            WriteColumn(ms, prepared.ACol);
-            WriteColumn(ms, prepared.BCol);
-            WriteColumn(ms, prepared.CCol);
-            WriteColumn(ms, prepared.BxCol);
-            WriteColumn(ms, prepared.ECol);
-            WriteColumn(ms, prepared.FCol);
-            WriteColumn(ms, prepared.DataCol);
+
+            // ---- KYX: the eight operand columns leave in a permuted order ----
+            // They used to go out fixed, so the first column after the count was
+            // always the opcode column, the next always operand A, and so on --
+            // enough to name every field by offset without recovering anything.
+            // The order is now Perm, the same eight-way permutation the product
+            // already carries to relabel opcodes, so the reader inverts it from
+            // data it already has.  PermMapping[k] names the column that goes out
+            // in slot k.
+            var cols = new[]
+            {
+                prepared.EnumCol, prepared.ACol, prepared.BCol, prepared.CCol,
+                prepared.BxCol, prepared.ECol, prepared.FCol, prepared.DataCol,
+            };
+            var perm = _context.PermMapping;
+            for (int slot = 0; slot < 8; slot++)
+                WriteColumn(ms, cols[perm[slot] - 1]);
 
             return ms.ToArray();
         }
