@@ -17,14 +17,16 @@ impl Generator {
         { let mut scan_reader = PayloadReader { data: payload, pos: 0 }; scan_used_opcodes(&mut scan_reader, &mut used_ops); }
 
         let mut setglobal_targets: HashSet<Vec<u8>> = HashSet::new();
-        let setglobal_op = self.ctx.opcode_map[7];
-        let getglobal_op = self.ctx.opcode_map[5];
-        let getglobalstr_op = self.ctx.opcode_map[56];
+        // opcode 编号解耦（IB1 §8）：不再靠「数组下标 = 真实编号」，一律查配对表。
+        let op_of = |real: u8| self.ctx.opcode_lookup.get(&real).copied().unwrap_or(real);
+        let setglobal_op = op_of(7);
+        let getglobal_op = op_of(5);
+        let getglobalstr_op = op_of(56);
         let mut inverse_opcode_map = [0u8; 90];
-        for i in 0..90 { inverse_opcode_map[self.ctx.opcode_map[i] as usize] = i as u8; }
+        for (real, fake) in &self.ctx.opcode_pairs { inverse_opcode_map[*fake as usize] = *real; }
         let builtin_slot_perm = Opcodes::builtins::slot_permutation(self.ctx.seed);
         { let mut sg_reader = PayloadReader { data: payload, pos: 0 }; scan_setglobal_targets(&mut sg_reader, &mut setglobal_targets, setglobal_op); }
-        let setglobalstr_op = self.ctx.opcode_map[57];
+        let setglobalstr_op = op_of(57);
         let mut global_refcounts: std::collections::HashMap<Vec<u8>, u32> = std::collections::HashMap::new();
         { let mut gr_reader = PayloadReader { data: payload, pos: 0 }; scan_global_refs(&mut gr_reader, &mut global_refcounts, [getglobal_op, getglobalstr_op, setglobal_op, setglobalstr_op]); }
         let mut global_ctx = GlobalSlotCtx { refcounts: global_refcounts, by_name: std::collections::HashMap::new(), used_slots: std::collections::HashSet::new(), getglobal_op, getglobalstr_op, setglobal_op, setglobalstr_op };
@@ -35,7 +37,7 @@ impl Generator {
             let mut map_rng = StdRng::seed_from_u64(self.ctx.seed);
             let mut used = std::collections::HashSet::new();
             for i in 0..90 {
-                let shuffled_val = self.ctx.opcode_map[i];
+                let shuffled_val = op_of(i as u8);
                 let count = if used_ops.contains(&shuffled_val) { map_rng.random_range(3..=6) } else { 1 };
                 for _ in 0..count {
                     loop {
@@ -65,7 +67,9 @@ impl Generator {
             scan_const_remap_all(&mut scan_reader, &mut scan_rng, &inverse_opcode_map)
         };
         let mut remap_cursor = 0usize;
-        rewrite_chunk(&mut reader, &mut rewritten_chunks, &mut strings, &mut numbers, &transpile_map, &mapped_opcodes, &setglobal_targets, &mut global_ctx, &inverse_opcode_map, &builtin_slot_perm, &mut rewrite_rng, &const_remaps, &mut remap_cursor);
+        // 每个 chunk 一份列序排列（IB1 §5），顺序与 dec_chunk 的递归遍历一致
+        let mut col_perms: Vec<[u8; 4]> = Vec::new();
+        rewrite_chunk(&mut reader, &mut rewritten_chunks, &mut strings, &mut numbers, &transpile_map, &mapped_opcodes, &setglobal_targets, &mut global_ctx, &inverse_opcode_map, &builtin_slot_perm, &mut rewrite_rng, &const_remaps, &mut remap_cursor, &mut col_perms);
 
         let mut builtin_pool_indices: Vec<usize> = Vec::with_capacity(Opcodes::builtins::BUILTIN_NAMES.len());
         for name in Opcodes::builtins::BUILTIN_NAMES.iter() {
@@ -513,8 +517,27 @@ impl Generator {
         let obf_s_debug = rng.format_num(s_debug);
         let obf_s_ret = rng.format_num(s_ret);
         
+        // 列序排列打包成十进制数（4 进制四位）：d_k 表示「第 k 个落盘段是哪一列」。
+        // 表本身进产物（这是 §5 的已知代价），但没有任何一列有固定偏移。
+        let perm_lits: Vec<String> = col_perms.iter().map(|pm| {
+            let packed = pm[0] as i64 + (pm[1] as i64) * 4 + (pm[2] as i64) * 16 + (pm[3] as i64) * 64;
+            rng.obfuscate_num(packed, 1, &keys)
+        }).collect();
+        let perm_table = perm_lits.join(",");
+        let var_perm_tbl = rng.name();
+        let var_perm_idx = rng.name();
+        let var_p0 = rng.name();
+        let var_p1 = rng.name();
+        let var_p2 = rng.name();
+        let var_p3 = rng.name();
+        let var_pt = rng.name();
+        let var_vop = rng.name();
+        let var_va = rng.name();
+        let var_vb = rng.name();
+        let var_vc = rng.name();
         let block_dec_chunk = format!(
-            "local function {fn_dec_chunk}() \
+            "local {var_perm_tbl}={{{perm_table}}}; local {var_perm_idx}={one_obf}; \
+             local function {fn_dec_chunk}() \
                 local {fn_c}, {t}, {var_state} = {{}}, nil, {obf_s_init}; \
                 while true do \
                     if {var_state} == {obf_s_init} then \
@@ -531,11 +554,23 @@ impl Generator {
                         {fn_c}.{kf_a_arr}={{}}; \
                         {fn_c}.{kf_b_arr}={{}}; \
                         {fn_c}.{kf_c_arr}={{}}; \
+                        local {var_pt}={var_perm_tbl}[{var_perm_idx}]; \
+                        {var_perm_idx}={var_perm_idx}+{one_obf}; \
+                        local {var_p0},{var_p1},{var_p2},{var_p3} \
+                            ={var_pt}%4, math_floor({var_pt}/4)%4, math_floor({var_pt}/16)%4, math_floor({var_pt}/64)%4; \
+                        local {var_vop}={{ {var_p0},{var_p1},{var_p2},{var_p3} }}; \
                         for _={one_obf},{fn_a5}() do \
-                            {fn_c}.{kf_opcodes}[_]={fn_a5}(); \
-                            {fn_c}.{kf_a_arr}[_]={fn_a3}(); \
-                            {fn_c}.{kf_b_arr}[_]={fn_a10}(); \
-                            {fn_c}.{kf_c_arr}[_]={fn_a10}(); \
+                            for {var_va}={one_obf},4 do \
+                                local {var_vc}={var_vop}[{var_va}]; \
+                                local {var_vb}; \
+                                if {var_vc}==0 then {var_vb}={fn_a5}() \
+                                elseif {var_vc}=={one_obf} then {var_vb}={fn_a3}() \
+                                else {var_vb}={fn_a10}() end; \
+                                if {var_vc}==0 then {fn_c}.{kf_opcodes}[_]={var_vb} \
+                                elseif {var_vc}=={one_obf} then {fn_c}.{kf_a_arr}[_]={var_vb} \
+                                elseif {var_vc}=={two_obf} then {fn_c}.{kf_b_arr}[_]={var_vb} \
+                                else {fn_c}.{kf_c_arr}[_]={var_vb} end; \
+                            end; \
                         end; \
                         {var_state} = {obf_s_consts}; \
                     elseif {var_state} == {obf_s_consts} then \
@@ -624,6 +659,18 @@ impl Generator {
             end; ",
             fn_dec_chunk = fn_decode_chunk,
             fn_c = fn_c,
+            perm_table = perm_table,
+            var_perm_tbl = var_perm_tbl,
+            var_perm_idx = var_perm_idx,
+            var_pt = var_pt,
+            var_p0 = var_p0,
+            var_p1 = var_p1,
+            var_p2 = var_p2,
+            var_p3 = var_p3,
+            var_vop = var_vop,
+            var_va = var_va,
+            var_vb = var_vb,
+            var_vc = var_vc,
             t = t,
             var_state = var_state,
             obf_s_init = obf_s_init,

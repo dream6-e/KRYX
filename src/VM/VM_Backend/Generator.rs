@@ -589,7 +589,47 @@ fn scan_const_remap_inner(r: &mut PayloadReader, rng: &mut StdRng, inverse_opcod
     for _ in 0..upv_count { r.read_string(); }
 }
 
-fn rewrite_chunk(r: &mut PayloadReader, w: &mut Vec<u8>, strings: &mut Vec<Vec<u8>>, numbers: &mut Vec<u64>, mapped_opcodes: &[Vec<u32>; 90], builtin_map: &[Vec<u32>], setglobal_targets: &HashSet<Vec<u8>>, global_ctx: &mut GlobalSlotCtx, inverse_opcode_map: &[u8; 90], slot_perm: &[usize], rng: &mut StdRng, remaps: &[Vec<u8>], chunk_cursor: &mut usize) {
+/// 列语义位置随机（IB1 §5）。
+///
+/// 指令的四段物理布局原本固定为 `op(4B) a(1B) b(4B) c(4B)`，
+/// 谁是哪一列一读便知。这里让**每个 chunk 各自**持有一个 4 元素排列 `perm`，
+/// `perm[k]` 表示「第 k 个落盘的段是语义上的哪一列」（0=op 1=a 2=b 3=c）。
+///
+/// perm 不写进产物：它体现在字节的**实际位置**上，由 `wrap_entry` 里
+/// 一段生成的解码逻辑按同一顺序切分。静态看产物只有一堆字节，
+/// 没有哪一列有固定偏移。
+#[derive(Clone, Copy)]
+struct ColPerm([u8; 4]);
+
+impl ColPerm {
+    /// 随机排列四个列。用 Fisher-Yates，全 24 种等概率。
+    fn random(rng: &mut StdRng) -> Self {
+        let mut p = [0u8, 1, 2, 3];
+        for i in (1..4).rev() {
+            p.swap(i, rng.random_range(0..=i));
+        }
+        // p[k] = 第 k 个落盘位置放哪一列；同时算出 inverse 供写入用
+        ColPerm(p)
+    }
+
+    /// 把 (op, a, b, c) 按 perm 顺序序列化成 13 字节。
+    fn pack(&self, op: u32, a: u8, b: u32, c: u32) -> [u8; 13] {
+        let mut out = [0u8; 13];
+        let mut at = 0usize;
+        for slot in 0..4 {
+            match self.0[slot] {
+                0 => { out[at..at + 4].copy_from_slice(&op.to_le_bytes()); at += 4; }
+                1 => { out[at] = a; at += 1; }
+                2 => { out[at..at + 4].copy_from_slice(&b.to_le_bytes()); at += 4; }
+                _ => { out[at..at + 4].copy_from_slice(&c.to_le_bytes()); at += 4; }
+            }
+        }
+        debug_assert_eq!(at, 13);
+        out
+    }
+}
+
+fn rewrite_chunk(r: &mut PayloadReader, w: &mut Vec<u8>, strings: &mut Vec<Vec<u8>>, numbers: &mut Vec<u64>, mapped_opcodes: &[Vec<u32>; 90], builtin_map: &[Vec<u32>], setglobal_targets: &HashSet<Vec<u8>>, global_ctx: &mut GlobalSlotCtx, inverse_opcode_map: &[u8; 90], slot_perm: &[usize], rng: &mut StdRng, remaps: &[Vec<u8>], chunk_cursor: &mut usize, perms: &mut Vec<[u8; 4]>) {
     let remap: &[u8] = {
         let m = remaps.get(*chunk_cursor).map(|v| v.as_slice()).unwrap_or(&[]);
         *chunk_cursor += 1;
@@ -598,6 +638,9 @@ fn rewrite_chunk(r: &mut PayloadReader, w: &mut Vec<u8>, strings: &mut Vec<Vec<u
     write_string(w, r.read_string());
     w.extend_from_slice(&r.read_u32().to_le_bytes().to_vec()); w.extend_from_slice(&r.read_u32().to_le_bytes().to_vec());
     w.push(r.read_u8()); w.push(r.read_u8()); w.push(r.read_u8()); w.push(r.read_u8());
+    // 本 chunk 的列序排列（IB1 §5）：每个 chunk 独立掷骰，解码侧按同一顺序切分。
+    let colperm = ColPerm::random(rng);
+    perms.push(colperm.0);
     let inst_count = r.read_u32();
     let mut raw_insts: Vec<(u8, u8, u32, u32)> = Vec::with_capacity(inst_count as usize);
     for _ in 0..inst_count {
@@ -692,8 +735,7 @@ fn rewrite_chunk(r: &mut PayloadReader, w: &mut Vec<u8>, strings: &mut Vec<Vec<u
                 let base = crate::VM::Opcodes::builtins::GLOBAL_SLOT_OP_BASE + if is_get { 0 } else { 1 };
                 let vals = builtin_map.get(base).map(|v| v.as_slice()).unwrap_or(&[]);
                 let selected_op = if !vals.is_empty() { vals[rng.random_range(0..vals.len())] } else { base as u32 };
-                w.extend_from_slice(&selected_op.to_le_bytes()); w.push(*a);
-                w.extend_from_slice(&new_idx.to_le_bytes()); w.extend_from_slice(&0u32.to_le_bytes());
+                w.extend_from_slice(&colperm.pack(selected_op, *a, new_idx, 0));
                 continue;
             }
         }
@@ -702,7 +744,7 @@ fn rewrite_chunk(r: &mut PayloadReader, w: &mut Vec<u8>, strings: &mut Vec<Vec<u
                 let op_index = crate::VM::Opcodes::builtins::BUILTIN_OP_BASE + slot_perm[*slot];
                 let mapped_vals = builtin_map.get(op_index).map(|v| v.as_slice()).unwrap_or(&[]);
                 let selected_op = if !mapped_vals.is_empty() { mapped_vals[rng.random_range(0..mapped_vals.len())] } else { op_index as u32 };
-                w.extend_from_slice(&selected_op.to_le_bytes()); w.push(*a); w.extend_from_slice(&0u32.to_le_bytes()); w.extend_from_slice(&0u32.to_le_bytes());
+                w.extend_from_slice(&colperm.pack(selected_op, *a, 0, 0));
                 continue;
             }
         }
@@ -718,7 +760,7 @@ fn rewrite_chunk(r: &mut PayloadReader, w: &mut Vec<u8>, strings: &mut Vec<Vec<u
                 b_out = remap[*b as usize] as u32;
             }
         }
-        w.extend_from_slice(&selected_op.to_le_bytes()); w.push(*a); w.extend_from_slice(&b_out.to_le_bytes()); w.extend_from_slice(&c.to_le_bytes());
+        w.extend_from_slice(&colperm.pack(selected_op, *a, b_out, *c));
     }
 
     // 常量表按 remap 重排：物理槽位 p 放的是「原始索引 = map 的逆[p]」那条常量。
@@ -816,7 +858,7 @@ fn rewrite_chunk(r: &mut PayloadReader, w: &mut Vec<u8>, strings: &mut Vec<Vec<u
 
     let p_count = r.read_u32();
     w.extend_from_slice(&p_count.to_le_bytes());
-    for _ in 0..p_count { rewrite_chunk(r, w, strings, numbers, mapped_opcodes, builtin_map, setglobal_targets, global_ctx, inverse_opcode_map, slot_perm, rng, remaps, chunk_cursor); }
+    for _ in 0..p_count { rewrite_chunk(r, w, strings, numbers, mapped_opcodes, builtin_map, setglobal_targets, global_ctx, inverse_opcode_map, slot_perm, rng, remaps, chunk_cursor, perms); }
     let l_count = r.read_u32();
     w.extend_from_slice(&l_count.to_le_bytes());
     r.read_bytes((l_count * 4) as usize);
