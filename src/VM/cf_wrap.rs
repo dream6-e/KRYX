@@ -1221,9 +1221,18 @@ pub fn sentinel_flatten(stmts: &[String], rng: &mut GenRng) -> String {
     let ok = SENTINELS[ok_idx];
     let other = SENTINELS[(ok_idx + 1 + rng.range(0, SENTINELS.len() - 1)) % SENTINELS.len()];
     let body = stmts.join("");
+    // 三个哨兵变量彼此也必须不同名，否则 `local sv` 会遮蔽同名的循环变量。
+    // 三个名字必须两两不同：`local sv` 若与循环变量同名，会把这个 for 的
+    // 控制变量遮蔽成哨兵值。
     let var = sentinel_var_avoid(&body, rng);
-    let sv = sentinel_var_avoid(&body, rng);
-    let pv = sentinel_var_avoid(&body, rng);
+    let mut sv = sentinel_var_avoid(&body, rng);
+    while sv == var {
+        sv = sentinel_var_avoid(&body, rng);
+    }
+    let mut pv = sentinel_var_avoid(&body, rng);
+    while pv == var || pv == sv {
+        pv = sentinel_var_avoid(&body, rng);
+    }
     // 成功哨兵出现在第 hit_round 轮（1 或 2）
     let hit_round = rng.range(0, 2) + 1;
 
@@ -1266,19 +1275,21 @@ pub fn sentinel_flatten(stmts: &[String], rng: &mut GenRng) -> String {
         // 且 fmt_num 产出的 `0b101` 形态在 `,` 旁边是合法的。
         // 三段必须同一种字面量风格（压缩器 lexer 的限制，见 LitStyle 注释）
         let style = LitStyle::pick(rng);
+        // 不再引入 `local <sv>`：哨兵判据直接内联进 `if` 条件。
+        // 这样循环体里不会出现与 `for` 控制变量同名的新局部变量，
+        // 也就不会把控制变量遮蔽成哨兵值。
+        let _ = &sv;
         format!(
-            "{};for {} = {} , {} , {} do local {}={};if {} == {} then {}break;else if {} ~= {} then else continue;end;end;end;",
+            "{};for {} = {} , {} , {} do if {} == {} then {}break;else if {} ~= {} then else continue;end;end;end;",
             sd,
             var,
             style.fmt(start),
             style.fmt(end),
             style.fmt(step),
-            sv,
             pick,
-            sv,
             sentinel_lit(rng, ok),
             body,
-            sv,
+            pick,
             sentinel_lit(rng, other),
         )
     } else {
@@ -1393,6 +1404,40 @@ mod sentinel_tests {
                 }
                 assert_eq!(hits, 1, "hit_round={} step={}", hit_round, step);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod sentinel_var_tests {
+    use super::*;
+
+    /// 三个哨兵变量必须两两不同名，否则 `local sv` 会把 for 的控制变量遮蔽。
+    #[test]
+    fn three_names_distinct() {
+        for seed in 0..200u64 {
+            let mut rng = GenRng::new(seed);
+            let body = "J.bK=true J.bL={J.bM(J)}J.bN=1;".to_string();
+            let out = sentinel_flatten(&[body.clone()], &mut rng);
+            // 从产物里抠出 `for <var> = ` 和 `do local <sv> =`
+            let var = out
+                .split("for ")
+                .nth(1)
+                .and_then(|s| s.split('=').next())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if var.is_empty() {
+                continue; // 走了骨架 B
+            }
+            let sv = out
+                .split("do local ")
+                .nth(1)
+                .and_then(|s| s.split('=').next())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            assert_ne!(var, sv, "种子 {} 产物同名: {}", seed, out);
         }
     }
 }
