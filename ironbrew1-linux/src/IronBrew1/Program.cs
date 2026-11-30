@@ -279,6 +279,8 @@ local Strings_Table = setmetatable({{}}, {{
                 var min2 = syntaxTree.Minify().GetRoot().ToFullString();
                 var rawOutput = "-- this file was generated using ironbrew1\n" + min2;
                 var finalOutput = StripSemicolons(rawOutput);
+                // ---- KYX: wrap some single-letter array reads in parentheses ----
+                finalOutput = ParenthesizeIndexReads(finalOutput, 0.60);
                 File.WriteAllText(path + "/out.lua", finalOutput);
 
                 error = "FINE";
@@ -321,6 +323,73 @@ local Strings_Table = setmetatable({{}}, {{
             }
             if (lastEnd < code.Length)
                 CleanCodeSegment(sb, code.Substring(lastEnd));
+            return sb.ToString();
+        }
+
+        // ---- KYX: (a)[12] instead of a[12] ----
+        // A readability change only: the parentheses are redundant in Lua, so the
+        // product behaves identically.  Two positions must be left alone:
+        //   * inside a string literal, where rewriting would corrupt the Base85 body
+        //   * right after a keyword (then/else/or/return/...), where "(x)[1]" would
+        //     parse as a call on the keyword
+        // A fraction is rewritten on each build so the shape is not uniform.
+        private static readonly Regex IndexReadRegex = new(
+            @"(?<![\w.])([A-Za-z_]\w*)\[(\d+)\]", RegexOptions.Compiled);
+
+        private static readonly Regex KeywordTailRegex = new(
+            @"(?:then|else|do|or|and|not|return|while|if|repeat|until|function|local|in|end|break)\s*$",
+            RegexOptions.Compiled);
+
+        // Literal characters where a preceding "(" would be safe: operator or opener.
+        private const string SafeLeaders = "=,([{+-*/%^<>~#";
+
+        public static string ParenthesizeIndexReads(string code, double fraction)
+        {
+            // 1. mark string/comment spans so they are never touched
+            var inString = new bool[code.Length];
+            foreach (Match m in StrPatRegex.Matches(code))
+                for (var k = m.Index; k < m.Index + m.Length; k++)
+                    inString[k] = true;
+
+            // 2. collect rewritable matches
+            var hits = new List<(int Start, int NameLen, string Name, string Digits)>();
+            foreach (Match m in IndexReadRegex.Matches(code))
+            {
+                if (inString[m.Index]) continue;
+
+                var p = m.Index - 1;
+                while (p >= 0 && char.IsWhiteSpace(code[p])) p--;
+
+                var ok = p < 0;
+                if (!ok && SafeLeaders.IndexOf(code[p]) >= 0)
+                    ok = true;
+                else if (!ok && !(char.IsLetterOrDigit(code[p]) || code[p] == '_'))
+                    ok = false;  // ')' ']' etc. -- be conservative
+                if (!ok) continue;
+
+                // a keyword immediately before disqualifies it
+                if (p >= 0 && KeywordTailRegex.IsMatch(code.Substring(Math.Max(0, p - 12), Math.Min(12, p + 1))))
+                    continue;
+
+                hits.Add((m.Index, m.Groups[1].Length, m.Groups[1].Value, m.Groups[2].Value));
+            }
+
+            if (hits.Count == 0) return code;
+
+            // 3. rewrite a random subset
+            var take = (int)Math.Round(hits.Count * fraction);
+            var chosen = hits.OrderBy(_ => Random.Shared.Next()).Take(take)
+                             .OrderBy(h => h.Start).ToList();
+
+            var sb = new StringBuilder(code.Length + chosen.Count * 2);
+            var last = 0;
+            foreach (var h in chosen)
+            {
+                sb.Append(code, last, h.Start - last);
+                sb.Append('(').Append(h.Name).Append(")[").Append(h.Digits).Append(']');
+                last = h.Start + h.NameLen + h.Digits.Length + 2;
+            }
+            sb.Append(code, last, code.Length - last);
             return sb.ToString();
         }
 
