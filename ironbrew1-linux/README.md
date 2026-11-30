@@ -83,6 +83,7 @@ ironbrew1-linux/
 ├── vendor/             darklua-wasm-0.1.0.tgz + CHECKSUMS.sha256
 ├── patches/            lopcodes.{h,c}, lvm.c (opcode patch) + lua-5.1.1.tar.gz
 ├── sample/test.lua     the Roblox demo from the zip
+├── samples/            small inputs + their obfuscated output + check.sh
 ├── build-native.sh     rebuild IronBrew1.dll from source with ＫＹＸ compiled in
 ├── patches/kyx/        the 2-file source patch that adds the watermark
 ├── tools/watermark.py  ＫＹＸ watermark, post-processing variant
