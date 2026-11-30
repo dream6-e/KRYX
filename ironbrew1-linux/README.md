@@ -84,9 +84,8 @@ ironbrew1-linux/
 ├── patches/            lopcodes.{h,c}, lvm.c (opcode patch) + lua-5.1.1.tar.gz
 ├── sample/test.lua     the Roblox demo from the zip
 ├── samples/            small inputs + their obfuscated output + check.sh
-├── build-native.sh     rebuild IronBrew1.dll from source with ＫＹＸ compiled in
-├── patches/kyx/        the 2-file source patch that adds the watermark
-├── tools/watermark.py  ＫＹＸ watermark, post-processing variant
+├── build-native.sh     build src/IronBrew1 with ＫＹＸ compiled in
+├── src/                the C# sources -- edit these directly
 ├── out/                LuaCompiler-O.so + out.lua / out_comp.lua / out_dyncomp.lua
 └── README.md
 ```
@@ -96,45 +95,32 @@ ironbrew1-linux/
 The mark is stamped into the Base85 stream **and the decoder requires it**. Delete
 or alter it and the product silently OOMs on IronBrew's own anti-tamper bomb.
 
-Two equivalent implementations:
-
 ```bash
-bash ironbrew1-linux/build-native.sh          # (A) rebuild IronBrew1.dll with the mark compiled in
-python3 ironbrew1-linux/tools/watermark.py out.lua   # (B) post-process an existing product
+bash ironbrew1-linux/build-native.sh     # rebuild IronBrew1 with the mark compiled in
 ```
 
-**(A) source-level** — `build-native.sh` unpacks the split .NET SDK from the repo
-root, applies `patches/kyx/*.patch` to the C# sources, and rebuilds. The patch
-touches two files:
+The C# sources live in [`src/`](src/) and are **edited in place** — there are no
+patch files. Change `Obfuscation/VM/Generator.cs` or `VMTemplate.cs` and re-run
+`build-native.sh`; that is the whole workflow. Two files carry the mark:
 
 | file | change |
 |---|---|
-| `Obfuscation/VM/Generator.cs` | prepend `KYX_WATERMARK` to the Base85 output; subtract `KYX_SEED_ADJUST` from the cipher seed |
+| `Obfuscation/VM/Generator.cs` | prepend `KYX_WATERMARK` to the Base85 output; subtract `KYX_SEED_ADJUST` from the cipher seed; pick the long-bracket level |
 | `Obfuscation/VM/VMTemplate.cs` | guard the first 9 raw bytes in `decodeAscii85Noise`; add the offset back in `decryptRollingCx` |
+
+Everything else in `src/IronBrew1` is upstream code copied verbatim from
+`Ironbrew 1.zip`. To tell the two apart, unzip the archive and `diff -r`; only
+those two files differ. [`src/REFRESH.md`](src/REFRESH.md) covers rebasing on a
+different upstream copy.
 
 Verified: rebuilt DLL produces products that run identically under Luau and
 Lua 5.1.5, while deleting the mark, swapping it for ASCII `KYX`, or changing any
-single character all end in exit 137 (silent OOM). 8 consecutive rebuilds, 16/16.
+single character all end in exit 137 (silent OOM).
 
-Both reference the NuGet packages from the zip's own `bin/Release/net8.0` because
-nuget.org is unreachable; `System.Text.Encoding.CodePages` is dropped since no
-source file uses it and .NET 8 ships the provider in the shared framework.
+The build borrows the NuGet packages from the zip's own `bin/Release/net8.0`
+because nuget.org is unreachable; `System.Text.Encoding.CodePages` is dropped
+since no source file uses it and .NET 8 ships the provider in the shared framework.
 
-**(B) post-processing** — `tools/watermark.py` rewrites an existing `.lua`.
-
-```bash
-python3 ironbrew1-linux/tools/watermark.py out.lua            # apply (backs up .orig)
-python3 ironbrew1-linux/tools/watermark.py out.lua --check    # inspect
-python3 ironbrew1-linux/tools/watermark.py out.lua --strip    # remove
-```
-
-Verified with the `环境.zip` toolchain — Luau and Lua 5.1.5 both produce byte-identical
-output to the unmarked product, while deleting the mark, swapping it for ASCII `KYX`,
-or changing any single character all end in exit 137 (silent OOM). Details and the
-mechanism: [`tools/README.md`](tools/README.md).
-
-Note: full-width `ＫＹＸ` is mandatory. ASCII `K`/`Y`/`X` are 75/89/88, all inside the
-Base85 digit range 33..117, so they would be consumed as digits and break the stream.
 
 ## Result
 

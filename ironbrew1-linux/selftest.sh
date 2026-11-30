@@ -109,53 +109,35 @@ done
 # The same product must behave identically under both interpreters, and the
 # post-processing variant must agree with the compiled-in one on the same input.
 # ---------------------------------------------------------------------------
-echo "== regression: seed buffer must come from the decoder's own parameter =="
-# The flattener names the Base85 decoder's parameter and the rolling-cipher
-# decoder's buffer independently; they coincide only ~90% of the time.
-# An earlier watermark.py reused the Base85 name for the seed rewrite, which
-# silently produced an infinite loop on the remaining ~10%.
-#
-# Samples must come from the *prebuilt* DLL: native products already carry the
-# mark, so watermark.py would (correctly) refuse to patch them.
-if [ -f "$HERE/../Ironbrew 1.zip" ] && command -v unzip >/dev/null; then
-  RW=$(mktemp -d /tmp/ib1-regress-XXXX)
-  unzip -q -o "$HERE/../Ironbrew 1.zip" \
-      'Ironbrew 1/IronBrew1 CLI/bin/Release/net8.0/*' -d "$RW" 2>/dev/null
-  RPRE="$RW/Ironbrew 1/IronBrew1 CLI/bin/Release/net8.0"
-  cp "$HERE/out/LuaCompiler-O.so" "$RPRE/" 2>/dev/null
-  ln -sf LuaCompiler-O.so "$RPRE/libLuaCompiler-O.so"
-  cp "$HERE/darklua.js" "$RPRE/darklua"; chmod +x "$RPRE/darklua"
-  mkdir -p "$RPRE/node_modules"
-  tar xzf "$HERE/vendor/darklua-wasm-0.1.0.tgz" -C "$RPRE/node_modules" 2>/dev/null
-  rm -rf "$RPRE/node_modules/darklua-wasm"
-  mv "$RPRE/node_modules/package" "$RPRE/node_modules/darklua-wasm" 2>/dev/null
+echo "== source-level checks =="
+# The watermark lives entirely in these two files.  Checking them here means a
+# bad edit is caught by name, not just as a mysterious product failure.
+GEN="$HERE/src/IronBrew1/Obfuscation/VM/Generator.cs"
+VMT="$HERE/src/IronBrew1/Obfuscation/VM/VMTemplate.cs"
 
-  for k in $(seq 1 12); do
-    mk_input 6 > /tmp/ib1seed_src.lua
-    ( cd "$RPRE" && "$SDK/dotnet" "IronBrew1 CLI.dll" /tmp/ib1seed_src.lua >/dev/null 2>&1 )
-    cp "$RPRE/out.lua" /tmp/ib1seed_$k.lua
-    if ! python3 "$HERE/tools/watermark.py" /tmp/ib1seed_$k.lua >/dev/null 2>&1; then
-      no "seed-regression build $k patch" "success" "failed"; continue
-    fi
-    got=$(timeout 20 "$LUA" /tmp/ib1seed_$k.lua 2>/dev/null | head -1)
-    chk "seed-regression build $k runs" "$(expected 6)" "$got"
-  done
+grep -q 'KYX_WATERMARK'    "$GEN" && ok || no "Generator.cs: KYX_WATERMARK"    "yes" "no"
+grep -q 'KYX_SEED_ADJUST'  "$GEN" && ok || no "Generator.cs: KYX_SEED_ADJUST"  "yes" "no"
+grep -q 'kyxBracket'       "$GEN" && ok || no "Generator.cs: bracket guard"    "yes" "no"
+grep -q 'Byte(str, 1) ~= 239' "$VMT" && ok || no "VMTemplate.cs: guard"         "yes" "no"
+grep -q 'raw\[1\] + 142'   "$VMT" && ok || no "VMTemplate.cs: seed fixup"     "yes" "no"
 
-  # the strip half of the same round-trip, on a fresh sample
-  ( cd "$RPRE" && "$SDK/dotnet" "IronBrew1 CLI.dll" /tmp/ib1seed_src.lua >/dev/null 2>&1 )
-  cp "$RPRE/out.lua" /tmp/ib1rt.lua
-  if python3 "$HERE/tools/watermark.py" /tmp/ib1rt.lua >/dev/null 2>&1 \
-     && python3 "$HERE/tools/watermark.py" /tmp/ib1rt.lua --strip >/dev/null 2>&1; then
-    ok
-    chk "post-proc round-trip runs"     "$(expected 6)" "$(timeout 20 "$LUA" /tmp/ib1rt.lua 2>/dev/null | head -1)"
-    chk "post-proc round-trip mark gone" "0" "$(grep -c 'ＫＹＸ' /tmp/ib1rt.lua || true)"
-  else
-    no "post-proc round-trip" "success" "failed"
-  fi
-  rm -rf "$RW"
+# The compiled DLL must be newer than both sources, or the build is stale.
+if [ "$OUT/IronBrew1.dll" -nt "$GEN" ] && [ "$OUT/IronBrew1.dll" -nt "$VMT" ]; then
+  ok
 else
-  printf '  \033[33mSKIP\033[0m seed regression (no Ironbrew 1.zip)\n'
+  no "IronBrew1.dll is newer than the sources" "fresh" "stale"
 fi
+
+# Whatever bracket level the build picked, both ends must agree and it must be
+# at least 3 (the generator raises it only if the body contains the delimiter).
+lvl=$(python3 - "$OUT/out.lua" <<'PY'
+import re, sys
+s = open(sys.argv[1], encoding='utf-8', errors='replace').read()
+m = re.search(r'\[(=+)\[', s)
+print(len(m.group(1)) if m else -1)
+PY
+)
+chk "product bracket level >= 3" "yes"     "$([ "${lvl:-0}" -ge 3 ] 2>/dev/null && echo yes || echo no)"
 
 echo "== cross-checks =="
 mk_input 3 > /tmp/ib1src.lua
