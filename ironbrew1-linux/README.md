@@ -5,13 +5,48 @@ as shipped (see *Why it breaks* below). This directory makes it **one command fr
 sandbox**, with every third-party input pinned.
 
 ```bash
-bash ironbrew1-linux/run.sh                 # sample input -> out/out*.lua   (~8 s cold)
-bash ironbrew1-linux/run.sh my_script.lua   # your input
-bash ironbrew1-linux/run.sh -w my_script.lua  # + stamp the ＫＹＸ watermark
+bash ironbrew1-linux/bootstrap.sh            # restore everything, then smoke-test
+bash ironbrew1-linux/bootstrap.sh --verify   # check the inputs, build nothing
+bash ironbrew1-linux/bootstrap.sh --test     # bootstrap + full verification suite
+bash ironbrew1-linux/bootstrap.sh --legacy   # prebuilt DLL, no .NET SDK needed
 ```
 
-Requires only what a stock sandbox already has: `git`, `unzip`, `gcc`, `node`, `curl`.
-Everything lands in `/tmp` (runtime, node_modules, staging); the repo stays small.
+`bootstrap.sh` is the entry point. From a clean clone it takes about 16 s cold and
+10 s on a re-run, and it aborts before building anything if any pinned input's
+sha256 does not match. What it does:
+
+| # | step | result |
+|---|---|---|
+| 0 | verify 5 inputs + the 9 SDK parts' combined digest | refuse on any mismatch |
+| 1 | join the 9 parts, unpack the .NET 8 SDK | `/tmp/sdk` |
+| 2 | `build-native.sh`: patch + compile IronBrew1 with ＫＹＸ | `/tmp/ib1-native` |
+| 3 | stage darklua + `LuaCompiler-O.so` beside the CLI | runnable obfuscator |
+| 4 | unpack the Luau / Lua 5.1.5 toolchain | `/tmp/envx` |
+| 5 | obfuscate, run, confirm the mark, confirm tampering dies | exit 0 or abort |
+| 6 | `selftest.sh` (only with `--test`) | 112 assertions |
+
+The smoke test in step 5 is not decorative: it fails the build if the watermark
+is missing from the product, or if a product with an altered mark still runs.
+
+Afterwards:
+
+```bash
+cd '/tmp/ib1-native/Ironbrew 1/IronBrew1 CLI/bin/Release/net8.0'
+/tmp/sdk/dotnet 'IronBrew1 CLI.dll' yourscript.lua     # -> out.lua
+```
+
+`run.sh` remains for the older prebuilt-DLL path, and `run.sh -w` still stamps
+the watermark after the fact:
+
+```bash
+bash ironbrew1-linux/run.sh                 # sample input -> out/out*.lua
+bash ironbrew1-linux/run.sh my_script.lua
+bash ironbrew1-linux/run.sh -w my_script.lua  # + stamp ＫＹＸ post hoc
+```
+
+Requires only what a stock sandbox already has: `unzip`, `gcc`, `node`, plus
+`python3` for the post-processing tool. `--legacy` and `run.sh` may also want
+`curl` for `fetch-dotnet.sh`. Everything lands in `/tmp`; the repo stays small.
 
 ## What is pinned
 
@@ -21,8 +56,13 @@ Everything lands in `/tmp` (runtime, node_modules, staging); the repo stays smal
 | darklua shim | `darklua-wasm@0.1.0` tarball, sha256 `5cc7383e…` | `vendor/` + `vendor/CHECKSUMS.sha256` |
 | Lua source | `lua-5.1.1.tar.gz`, sha256 `df4fedfa…` | `patches/` + `CHECKSUMS.sha256` |
 | IronBrew binary | shipped inside `Ironbrew 1.zip`, used untouched | repo root |
-| .NET 8 SDK | `dotnet-sdk-8.0.428-linux-x64.*.tar.gz`, split across 9 parts | repo root |
+| .NET 8 SDK | `dotnet-sdk-8.0.428-linux-x64.{1..9}.tar.gz`, 217266728 B total, combined sha256 `6f8b64ef…` | repo root (on this branch, not only `main`) |
 | dotnet.com / nuget.org / apt / GitHub release assets / docker | **unreachable from the sandbox** | — |
+
+The nine SDK parts matter: they live on this branch as well as `main`, so a
+single-branch `git clone` restores a working obfuscator with no network access
+at all. `verify-inputs.sh` checks the parts individually *and* the digest of
+their concatenation, so a truncated or reordered part cannot slip through.
 
 `run.sh` verifies the checksums first and aborts on mismatch. `fetch-dotnet.sh` re-runs are a
 no-op (`already present`). `LuaCompiler-O.so` is committed and byte-identical when rebuilt
@@ -32,7 +72,10 @@ no-op (`already present`). `LuaCompiler-O.so` is committed and byte-identical wh
 
 ```
 ironbrew1-linux/
-├── run.sh              fetch runtime -> build -> obfuscate   (entry point)
+├── bootstrap.sh        verify -> SDK -> build -> stage -> smoke   (entry point)
+├── verify-inputs.sh    sha256 gate over every pinned input
+├── selftest.sh         rebuild + verify loop (112 assertions)
+├── run.sh              fetch runtime -> build -> obfuscate   (prebuilt path)
 ├── fetch-dotnet.sh     pinned .NET 8 from GitHub            -> /tmp/ironbrew1-dotnet
 ├── build.sh            LuaCompiler-O.so + stage CLI + obfuscate
 ├── darklua.js          darklua CLI shim over darklua-wasm
