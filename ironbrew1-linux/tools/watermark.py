@@ -89,9 +89,11 @@ UPD_RE = re.compile(
 )
 SEED_READ_TMPL = r"(?P<st>{ST})=(?P<buf>\w+)\[1\]"
 
-# Base85 调用点 X=fn([=======[...]=======])
+# Base85 调用点 X=fn([===[...]===])
+# The long-bracket level is generated at 3, but raised automatically when the
+# Base85 body happens to contain the closing delimiter, so accept 1..9.
 CALL_RE = re.compile(
-    r"(?P<lhs>\b\w+)=(?P<fn>\w+)\(\[=======\[(?P<blob>.*?)\]=======\]\)", re.S
+    r"(?P<lhs>\b\w+)=(?P<fn>\w+)\(\[(?P<eq>={1,9})\[(?P<blob>.*?)\](?P=eq)\]\)", re.S
 )
 # 扫描循环 for cb=1,n do local l=d(l,cb)if ((l==33 or l>33)and l<=117)then
 # 实际形态（变量名随机、条件顺序也可能变）：
@@ -291,7 +293,7 @@ def _sites(src):
     """扫描全部 function 定义，挑出唯一同时具备四个特征的滚动密码解码器。"""
     call = CALL_RE.search(src)
     if not call:
-        raise PatchError("找不到 Base85 调用点  X=fn([=======[...]=======])")
+        raise PatchError("找不到 Base85 调用点  X=fn([===[...]===])")
 
     found = []
     for m in re.finditer(r"(\w+)=function\((\w+)\)", src):

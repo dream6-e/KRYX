@@ -28,3 +28,15 @@
      if st == 0 then
          st = CX_RESET;
      end;
+
+--- a/Obfuscation/VM/VMTemplate.cs
++++ b/Obfuscation/VM/VMTemplate.cs
+@@ -883,7 +883,7 @@
+     end;
+ end;
+ 
+-local rawDecoded = decodeAscii85Noise([=======[__IB1_BYTECODE__]=======]);
++local rawDecoded = decodeAscii85Noise(__IB1_BYTECODE__);
+ local verifiedContainer = decryptRollingCx(rawDecoded);
+ local verifiedPayload = verifyPayloadContainer(verifiedContainer, decodeIbpChunk);
+ if verifiedPayload == nil or verifiedPayload == '' then

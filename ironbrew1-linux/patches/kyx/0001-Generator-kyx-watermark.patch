@@ -28,3 +28,24 @@
  
              virtuals.Sort((x, y) => x.VIndex.CompareTo(y.VIndex));
              string dispatchTree = BuildDispatchTree(virtuals, 0, virtuals.Count - 1, _context);
+
+--- a/Obfuscation/VM/Generator.cs
++++ b/Obfuscation/VM/Generator.cs
+@@ -303,6 +303,17 @@
+             // product runnable; dropping the mark then desynchronises the seed.
+             rollingCipher[0] = (byte)((rollingCipher[0] - KYX_SEED_ADJUST) & 0xFF);
+             string encodedBytecode = KYX_WATERMARK + Base85.Encode(rollingCipher, 0, true);
++            // ---- KYX watermark: long-bracket level 7 -> 3 ----
++            // Base85 emits both '=' and ']', so a body containing the closing
++            // delimiter would end the literal early.  At level 3 that is about
++            // 1e-8 per build; probe for it and raise the level until clear.
++            int kyxBracket = 3;
++            while (encodedBytecode.Contains("]" + new string('=', kyxBracket) + "]"))
++                kyxBracket++;
++            encodedBytecode =
++                "[" + new string('=', kyxBracket) + "["
++                + encodedBytecode
++                + "]" + new string('=', kyxBracket) + "]";
+ 
+             virtuals.Sort((x, y) => x.VIndex.CompareTo(y.VIndex));
+             string dispatchTree = BuildDispatchTree(virtuals, 0, virtuals.Count - 1, _context);
