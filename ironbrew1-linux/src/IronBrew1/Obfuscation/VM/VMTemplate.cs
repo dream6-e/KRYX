@@ -415,9 +415,6 @@ local MAIN_BASE = __IB1_MAIN_BASE__;
 local CONST_BOX_MAGIC = __IB1_CONST_BOX_MAGIC__;
 local FNV_OFFSET = __IB1_FNV_OFFSET__;
 local FNV_PRIME = __IB1_FNV_PRIME__;
-local CX_MUL = __IB1_CX_MUL__;
-local CX_ADD = __IB1_CX_ADD__;
-local CX_RESET = __IB1_CX_RESET__;
 local Perm = __IB1_PERM_TABLE__;
 local Cache = {};
 local PersistentStacks = {};
@@ -581,10 +578,28 @@ local function decodeAscii85Noise(str)
     return out;
 end;
 
+-- KYX: the cipher coefficients are not stored in the product.  They are derived
+-- here from BUILD_SEED and the container length, mirroring
+-- ObfuscationContext.DeriveCxKeys bit for bit.  Deriving them from the
+-- ciphertext is not possible: the writer needs the key before it can produce any.
+local function deriveCxKeys(containerLength)
+    local h = BitXOR(BUILD_SEED, 2166136261);            -- 0x811C9DC5
+    h = mul32(BitXOR(h, containerLength % MOD32), 16777619);   -- 0x01000193
+    h = mul32(BitXOR(h, Floor(h / 8192)), 16777619);
+    h = mul32(BitXOR(h, Floor(h / 128)), 16777619);
+    local mul = (h % 52) * 2 + 1;
+    local add = Floor(h / 256) % 238 + 13;
+    local reset = Floor(h / 65536) % 150 + 101;
+    local initState = Floor(h / 16777216) % 255 + 1;
+    return mul, add, reset, initState;
+end;
+
 local function decryptRollingCx(raw)
     if #raw < 2 then
         return '';
     end;
+    local n = #raw - 1;
+    local CX_MUL, CX_ADD, CX_RESET, CX_INIT = deriveCxKeys(n);
     -- KYX watermark: the encoder subtracted KYX_SEED_ADJUST from the stored
     -- seed; adding it back recovers the original state.
     local st = (raw[1] + 142) % 256;
@@ -592,7 +607,6 @@ local function decryptRollingCx(raw)
         st = CX_RESET;
     end;
     local out = {};
-    local n = #raw - 1;
     for i = 1, n do
         if st == 0 then
             st = CX_RESET;

@@ -267,19 +267,26 @@ namespace IronBrew1.Obfuscation.VM
 
         public static byte[] ApplyRollingCipher(byte[] container, ObfuscationContext ctx)
         {
+            // KYX: the three coefficients come from DeriveCxKeys, not from the context.
+            // The reader recomputes them from BUILD_SEED and #raw - 1, which equals
+            // container.Length, so nothing about them is written into the product.
+            ObfuscationContext.DeriveCxKeys(
+                ctx.BuildSeed, container.Length,
+                out byte cxMul, out byte cxAdd, out byte cxReset, out byte initState);
+
             byte[] outBytes = new byte[container.Length + 1];
-            int st = ctx.CxInitState;
+            int st = initState;
             if (st == 0)
-                st = ctx.CxReset;
+                st = cxReset;
             outBytes[0] = (byte)st;
 
             for (int i = 0; i < container.Length; i++)
             {
                 if (st == 0)
-                    st = ctx.CxReset;
+                    st = cxReset;
                 byte cipher = (byte)((container[i] + st) & 0xFF);
                 outBytes[i + 1] = cipher;
-                st = (st * ctx.CxMul + ctx.CxAdd + cipher) & 0xFF;
+                st = (st * cxMul + cxAdd + cipher) & 0xFF;
             }
             return outBytes;
         }

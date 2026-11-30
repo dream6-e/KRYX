@@ -133,10 +133,16 @@ namespace IronBrew1.Obfuscation
             UnpackPath = new[] { k0, k1u, RandomNumberGenerator.GetInt32(15, 220), RandomNumberGenerator.GetInt32(15, 220) };
             TokenPath = new[] { k0, k1t, RandomNumberGenerator.GetInt32(15, 220) };
 
-            CxInitState = (byte)RandomNumberGenerator.GetInt32(1, 256);
-            CxMul = (byte)(RandomNumberGenerator.GetInt32(17, 120) * 2 + 1);
-            CxAdd = (byte)RandomNumberGenerator.GetInt32(13, 251);
-            CxReset = (byte)RandomNumberGenerator.GetInt32(101, 251);
+            // ---- KYX: cipher keys are derived, never stored ----
+            // Both ends compute them from BUILD_SEED and the container length: the
+            // writer knows the length before encrypting, the reader from #raw - 1.
+            // Deriving from the ciphertext instead would deadlock the writer, which
+            // needs the key before any ciphertext exists.  The real values are set
+            // per container in ApplyRollingCipher.
+            CxInitState = 0;
+            CxMul = 0;
+            CxAdd = 0;
+            CxReset = 0;
 
             var tagPool = new HashSet<int>();
             while (tagPool.Count < 5)
@@ -165,6 +171,26 @@ namespace IronBrew1.Obfuscation
         }
 
         public static uint NextOddU32() => NextU32() | 1u;
+
+        // ---- KYX: key derivation, mirrored in VMTemplate.decryptRollingCx ----
+        // Every input is something both ends know before decryption starts.
+        // Not the ciphertext: the writer cannot hash bytes it has not produced.
+        public static void DeriveCxKeys(uint buildSeed, int containerLength,
+            out byte mul, out byte add, out byte reset, out byte initState)
+        {
+            unchecked
+            {
+                uint h = buildSeed ^ 0x811C9DC5u;
+                h = ((h ^ (uint)containerLength) * 0x01000193u);
+                h = ((h ^ (h >> 13)) * 0x01000193u);
+                h = ((h ^ (h >> 7)) * 0x01000193u);
+
+                mul = (byte)((h % 52) * 2 + 1);          // odd: cipher must invert
+                add = (byte)((h >> 8) % 238 + 13);
+                reset = (byte)((h >> 16) % 150 + 101);   // never 0
+                initState = (byte)((h >> 24) % 255 + 1); // never 0
+            }
+        }
 
         private static int PickNot(int forbidden)
         {
