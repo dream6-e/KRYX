@@ -33,7 +33,7 @@ use std::collections::{HashMap, HashSet};
 
 pub(crate) mod Lexer;
 pub use Lexer::{Slots, Stats, KIND_NUM, KIND_STR, KIND_SYM, KIND_WORD, Tok};
-use Lexer::{is_keyword, key_lit, lex, need_space, render, stmt_bounds};
+use Lexer::{fresh_field, is_keyword, key_lit, lex, need_space, render, stmt_bounds};
 
 /// 定位 shell 体的 token 区间：
 /// 成品形如 `local L=...return({E=function(SHELL,...) <BODY> end,...}):J()(...)`
@@ -329,7 +329,7 @@ pub fn apply(full: &str, rng: &mut GenRng) -> (String, Stats) {
             continue;
         }
         for nm in &names {
-            let key = slots.key_for(nm, rng);
+            let key = slots.key_for(nm, rng, &mut used_fields);
             slot_names.insert(nm.clone(), key);
         }
     }
@@ -628,7 +628,7 @@ pub fn apply(full: &str, rng: &mut GenRng) -> (String, Stats) {
                         && ref_count.get(&fname).copied().unwrap_or(0) > 0
                         && !bare_ref_global(&fname, &body)
                     {
-                        let key = slots.key_for(&fname, rng);
+                        let key = slots.key_for(&fname, rng, &mut used_fields);
                         slot_names.insert(fname, key);
                     }
                 }
@@ -655,7 +655,7 @@ pub fn apply(full: &str, rng: &mut GenRng) -> (String, Stats) {
                 }
                 continue;
             }
-            let key = slots.key_for(&fname, rng);
+            let key = slots.key_for(&fname, rng, &mut used_fields);
             slot_names.insert(fname, key);
         }
     }
@@ -693,7 +693,7 @@ pub fn apply(full: &str, rng: &mut GenRng) -> (String, Stats) {
         let mut consumed = 1usize;
         if t.text == "local" {
             // `local a, b = ...` → `u[0x..],u[0x..]=...`（全部名字都在槽位表里才替换）
-            match local_slot_prefix(&body, i, &slot_names, &var_of) {
+            match local_slot_prefix(&body, i, &slot_names, &var_of, &self_name) {
                 Some((repl, used)) => {
                     replaced = Some(repl);
                     consumed = used;
@@ -715,8 +715,7 @@ pub fn apply(full: &str, rng: &mut GenRng) -> (String, Stats) {
             && !(i > 0 && (body[i - 1].text == "." || body[i - 1].text == ":"))
         {
             if let Some(key) = slot_names.get(&t.text) {
-                let idx = var_of.get(key).cloned().unwrap_or_else(|| key.clone());
-                replaced = Some(format!("u[{}]", idx));
+                replaced = Some(slot_ref(key, &var_of, &self_name));
             } else if let Some(k) = method_names.get(&t.text) {
                 if i + 1 < body.len() && body[i + 1].text == "(" {
                     let empty = i + 2 < body.len() && body[i + 2].text == ")";
@@ -803,20 +802,18 @@ pub fn apply(full: &str, rng: &mut GenRng) -> (String, Stats) {
     let prefix = render(&toks[..bstart]);
     let suffix = render(&toks[bend..]);
     let mut out = String::new();
-    // 槽号变量必须声明在**表字面量之外**：提升出去的方法定义在表里，
-    // 表构造时壳函数还没运行，声明若在壳体内它们就全是 nil。
-    // prefix 形如 `local X=...;return(`，声明插在 `return(` 之前。
-    if let Some(pos) = prefix.rfind("return(") {
-        out.push_str(&prefix[..pos]);
-        out.push_str(&slot_decl);
-        out.push_str(&prefix[pos..]);
-    } else {
-        out.push_str(&prefix);
-        out.push_str(&slot_decl);
-    }
+    // 槽号作为**壳表字段**（`k1=0x1F`），随下面的字段定义一起插进 `return({...})`。
+    // 这样表构造时槽号就已就位，提升出去的方法和主函数体都能通过 self 读到。
+    out.push_str(&prefix);
     // 注入 `u`（环境表）：放在 BODY 最前面
     if !slot_names.is_empty() || !method_names.is_empty() {
-        out.push_str("local u={};");
+        // 槽号作为环境表的字段，与表一起构造：`local u={k1=0x1F,k2=...};`
+        // 所有方法共享同一个 u，主函数体与提升方法都能读到，语义与原局部变量一致。
+        out.push_str("local u={");
+        if !slot_decl.trim().is_empty() {
+            out.push_str(slot_decl.trim());
+        }
+        out.push_str("};");
     }
     out.push_str(&new_body);
     // BODY 尾部与 `end`（suffix 首 token）之间必须留分隔，否则会粘成 `xxxend`
@@ -828,10 +825,15 @@ pub fn apply(full: &str, rng: &mut GenRng) -> (String, Stats) {
         }
     }
     out.push_str(&suffix);
-    // 把方法定义插到表里（倒数第二个字段之后），保持 `}):J()(...)` 收尾
+    // 把「槽号字段 + 方法定义」插到表里（倒数第二个字段之后），
+    // 保持 `}):J()(...)` 收尾。槽号字段放前面，方法体里引用它们时语义一致。
+    let mut insert_parts: Vec<String> = Vec::new();
     if !defs.is_empty() {
+        insert_parts.push(defs.join(","));
+    }
+    if !insert_parts.is_empty() {
         if let Some(pos) = out.rfind("}):") {
-            let insert = defs.join(",");
+            let insert = insert_parts.join(",");
             out.insert_str(pos, &format!(",{}", insert));
         }
     }
@@ -866,7 +868,7 @@ fn rewrite_slice(
         let mut consumed = 1usize;
         if t.kind == KIND_WORD && !(i > 0 && (toks[i - 1].text == "." || toks[i - 1].text == ":")) {
             if t.text == "local" {
-                match local_slot_prefix(toks, i, slot_names, var_of) {
+                match local_slot_prefix(toks, i, slot_names, var_of, self_name) {
                     Some((repl, used)) => {
                         replaced = Some(repl);
                         consumed = used;
@@ -882,8 +884,7 @@ fn rewrite_slice(
             }
             if replaced.is_none() {
                 if let Some(key) = slot_names.get(&t.text) {
-                    let idx = var_of.get(key).cloned().unwrap_or_else(|| key.clone());
-                    replaced = Some(format!("u[{}]", idx));
+                    replaced = Some(slot_ref(key, var_of, &self_name));
                 } else if let Some(k) = method_names.get(&t.text) {
                     if i + 1 < toks.len() && toks[i + 1].text == "(" {
                         let empty = i + 2 < toks.len() && toks[i + 2].text == ")";
@@ -921,7 +922,7 @@ fn rewrite_range(
         if t.kind == KIND_WORD && !(i > 0 && (toks[i - 1].text == "." || toks[i - 1].text == ":"))
         {
             if t.text == "local" {
-                match local_slot_prefix(toks, i, slot_names, var_of) {
+                match local_slot_prefix(toks, i, slot_names, var_of, self_name) {
                     Some((repl, used)) => {
                         out.push_str(&repl);
                         i += used;
@@ -941,8 +942,7 @@ fn rewrite_range(
                 }
             }
             if let Some(key) = slot_names.get(&t.text) {
-                let idx = var_of.get(key).cloned().unwrap_or_else(|| key.clone());
-                out.push_str(&format!("u[{}]", idx));
+                out.push_str(&slot_ref(key, var_of, self_name));
                 i += 1;
                 continue;
             }
@@ -1084,18 +1084,29 @@ fn names_in_params(n: &str, params: &[String]) -> bool {
 
 /// 把 `local a, b, c = ...`（或 `local a, b`）整段换成 `u[0x..],u[0x..]=...`。
 /// 只有「所有名字都已在槽位表里」时才替换，返回（替换文本，吃掉的 token 数）。
+/// 槽位的引用写法：槽号作为环境表 `u` 的字段，只在表构造时写一次，
+/// 之后一律写成 `u.<字段>`（压缩后即 `g[v.k]` 那种形态）。
+/// 极端情况（未登记）退回字面量下标。
+fn slot_ref(key: &str, var_of: &HashMap<String, String>, self_name: &str) -> String {
+    let _ = self_name;
+    match var_of.get(key) {
+        Some(f) => format!("u.{}", f),
+        None => format!("u[{}]", key),
+    }
+}
+
 fn local_slot_prefix(
     toks: &[Tok],
     i: usize,
     slot_names: &HashMap<String, String>,
     var_of: &HashMap<String, String>,
+    self_name: &str,
 ) -> Option<(String, usize)> {
     let n = toks.len();
     // `local function NAME(...)` → `u[0x..]=function(...)`
     if i + 2 < n && toks[i + 1].text == "function" && toks[i + 2].kind == KIND_WORD {
         if let Some(key) = slot_names.get(&toks[i + 2].text) {
-            let idx = var_of.get(key).cloned().unwrap_or_else(|| key.clone());
-            return Some((format!("u[{}]=function", idx), 3));
+            return Some((format!("{}=function", slot_ref(key, var_of, self_name)), 3));
         }
         return None;
     }
@@ -1106,8 +1117,7 @@ fn local_slot_prefix(
             break;
         }
         let key = slot_names.get(&toks[k].text)?;
-        let idx = var_of.get(key).cloned().unwrap_or_else(|| key.clone());
-        keys.push(format!("u[{}]", idx));
+        keys.push(slot_ref(key, var_of, self_name));
         k += 1;
         if k < n && toks[k].text == "," {
             k += 1;
@@ -1127,21 +1137,3 @@ fn local_slot_prefix(
     }
 }
 
-fn fresh_field(rng: &mut GenRng, used: &mut HashSet<String>) -> String {
-    const POOL: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789";
-    loop {
-        let len = if rng.range(0, 100) < 78 { 2 } else { 1 };
-        let mut s = String::new();
-        for idx in 0..len {
-            let c = if idx == 0 || s.is_empty() {
-                POOL[rng.range(0, 53)]
-            } else {
-                POOL[rng.range(0, POOL.len())]
-            };
-            s.push(c as char);
-        }
-        if !is_keyword(&s) && used.insert(s.clone()) {
-            return s;
-        }
-    }
-}
