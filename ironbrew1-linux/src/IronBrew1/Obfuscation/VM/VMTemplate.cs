@@ -1038,6 +1038,13 @@ local function InstantiateChunk(SealedHandle, Upvalues, UvBase, Env)
         });
     end;
 
+    -- KYX: pivot table for the dispatch tree.  Declared here, outside the
+    -- per-call function, so it is built once per chunk rather than per call and
+    -- so the minifier cannot fold its name into the same scope as the loop's own
+    -- locals -- an earlier version landed in that scope and got shadowed by the
+    -- vararg count, which read nil and sent every comparison down one branch.
+    __IB1_DISPATCH_TABLE__
+
     return function(...)
         local Lupvals = {};
         local Stk = {};

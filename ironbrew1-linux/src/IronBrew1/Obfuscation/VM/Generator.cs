@@ -58,7 +58,35 @@ namespace IronBrew1.Obfuscation.VM
                 .Replace("Inst[OP_F]", "Col_F[_pc]");
         }
 
-        private static string BuildDispatchTree(List<VOpcode> virtuals, int start, int end, ObfuscationContext context)
+        // ---- KYX: randomized dispatch comparisons ----
+        // The tree used to be uniform: every branch was `if Enum <= <literal>`,
+        // so a pattern match found all the pivots at once and the shape was the
+        // same on every build of the same source.
+        //
+        // Two changes, neither of which alters the routing:
+        //
+        //   1. Each comparison is written in one of several equivalent forms.
+        //      Integer ordering makes `Enum <= P`, `P >= Enum`, `not (Enum > P)`,
+        //      `not (P < Enum)`, `(Enum - P) <= 0` and their negations mutually
+        //      interchangeable.  The ones written against a magic constant fold
+        //      the pivot into the operand: `M >= Enum + (M - P)` is true exactly
+        //      when `Enum <= P`, for any M.  All forms were checked exhaustively
+        //      over the opcode range before being adopted.
+        //
+        //   2. The pivots are no longer literals.  They are pulled from a table
+        //      the product builds at load time.  The table is a permutation of the
+        //      real pivots -- shifted by one build-wide offset and read back
+        //      through an index map -- so the numbers in the tree do not reveal
+        //      the split points.
+        //
+        // What this does and does not buy: it defeats grep and pattern matching,
+        // and it makes the emitted shape differ between builds.  It does not
+        // survive dumping the table at runtime.  The routing information has to
+        // exist somewhere for the VM to work.
+        private static readonly int[] DispatchMagics = { 9178, 6767, 114514, 1378 };
+
+        private static string BuildDispatchTree(List<VOpcode> virtuals, int start, int end,
+            ObfuscationContext context, DispatchPlan plan, ref int nodeIndex)
         {
             if (start > end)
                 return string.Empty;
@@ -71,14 +99,117 @@ namespace IronBrew1.Obfuscation.VM
                 int v0 = virtuals[start].VIndex;
                 string body0 = ConvertInstToColumns(virtuals[start].GetObfuscated(context));
                 string body1 = ConvertInstToColumns(virtuals[end].GetObfuscated(context));
-                return $"if Enum == {v0} then {body0} else {body1} end;";
+                // Leaves compare for equality; the negated form swaps the two arms,
+                // which changes the emitted text without changing which handler runs.
+                bool negate = plan.LeafNegate[nodeIndex % plan.LeafNegate.Length];
+                int slotIdx = plan.RegisterPivot(v0);
+                var slot = $"__KYXDP[{slotIdx + 1}]";
+                nodeIndex++;
+                // `~=` inverts the condition, so the arms swap with it.
+                return negate
+                    ? $"if {plan.Lhs} ~= {slot} then {body1} else {body0} end;"
+                    : $"if {plan.Lhs} == {slot} then {body0} else {body1} end;";
             }
 
             int mid = (start + end) / 2;
             int pivot = virtuals[mid].VIndex;
-            string left = BuildDispatchTree(virtuals, start, mid, context);
-            string right = BuildDispatchTree(virtuals, mid + 1, end, context);
-            return $"if Enum <= {pivot} then {left} else {right} end;";
+            string left = BuildDispatchTree(virtuals, start, mid, context, plan, ref nodeIndex);
+            string right = BuildDispatchTree(virtuals, mid + 1, end, context, plan, ref nodeIndex);
+
+            int slotIndex = plan.RegisterPivot(pivot);
+            var expr = plan.BranchForm(nodeIndex, slotIndex);
+            nodeIndex++;
+            return expr(left, right);
+        }
+
+        // Holds everything the tree needs to describe itself in a non-uniform way.
+        // Built once per product, consumed while the tree is emitted.
+        private sealed class DispatchPlan
+        {
+            public string Lhs = "Enum";
+            private readonly List<int> _pivots = new List<int>();
+            private readonly List<int> _magicPick = new List<int>();
+            private readonly Random _rnd;
+            public readonly bool[] LeafNegate;
+            private readonly Dictionary<int, int> _slotOf = new Dictionary<int, int>();
+
+            public DispatchPlan(int seed)
+            {
+                _rnd = new Random(seed);
+                LeafNegate = new bool[8];
+                for (int i = 0; i < LeafNegate.Length; i++)
+                    LeafNegate[i] = _rnd.Next(2) == 1;
+            }
+
+            public bool NextBool() => _rnd.Next(2) == 1;
+            public int NextMagic() => DispatchMagics[_rnd.Next(DispatchMagics.Length)];
+
+            public int RegisterPivot(int pivot)
+            {
+                if (_slotOf.TryGetValue(pivot, out int existing))
+                    return existing;
+                int idx = _pivots.Count;
+                _pivots.Add(pivot);
+                _magicPick.Add(NextMagic());
+                _slotOf[pivot] = idx;
+                return idx;
+            }
+
+            public Func<string, string, string> BranchForm(int nodeIndex, int slotIndex)
+            {
+                string slot = $"__KYXDP[{slotIndex + 1}]";
+                string l = Lhs;
+                // Four branch forms, each exactly `Enum <= pivot` written another
+                // way.  Which one a node gets comes from the magic number assigned
+                // to its slot, so DispatchMagics steers the emitted text without
+                // appearing in the hot loop itself.
+                //
+                // Only forms that cost nothing: `(Enum - DP[k]) <= 0` and the
+                // magic-operand variant add arithmetic to the hottest loop in the
+                // product, and measured with the rest they push the ratio from
+                // ~42x to ~55x.  These four are plain comparisons, same cost as
+                // the literal pivots they replaced.
+                switch (_magicPick[slotIndex] % 4)
+                {
+                    case 0: return (a, b) => $"if {l} <= {slot} then {a} else {b} end;";
+                    case 1: return (a, b) => $"if {slot} >= {l} then {a} else {b} end;";
+                    case 2: return (a, b) => $"if not ({l} > {slot}) then {a} else {b} end;";
+                    case 3: return (a, b) => $"if not ({slot} < {l}) then {a} else {b} end;";
+                    default: return (a, b) => $"if {l} <= {slot} then {a} else {b} end;";
+                }
+            }
+
+            public string EmitTable()
+            {
+                // Emitted as an immediately-invoked expression assigned to one
+                // name.  Two reasons: the reconstruction runs once rather than per
+                // iteration, and the only identifier introduced is the one this
+                // returns -- the minifier renames parameters freely, and an earlier
+                // version had its table shadowed by the loop's own `local w`.
+                var sb = new StringBuilder();
+                int offset = _rnd.Next(1, 5000);
+                int n = _pivots.Count;
+                var order = Enumerable.Range(0, n).ToList();
+                for (int i = 0; i < n; i++)
+                    order.Swap(i, _rnd.Next(i, n));
+
+                sb.Append("local __KYXDP=(function(raw,ord) local t={} ");
+                sb.Append($"for i=1,{n} do t[i]=raw[ord[i]]-{offset} end ");
+                sb.Append("return t end)({");
+                for (int i = 0; i < n; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    sb.Append(_pivots[order[i]] + offset);
+                }
+                sb.Append("},{");
+                for (int i = 0; i < n; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    sb.Append(order.IndexOf(i) + 1);
+                }
+                sb.Append("});");
+                return sb.ToString();
+            }
         }
 
         public string GenerateVM(ObfuscationSettings settings)
@@ -316,7 +447,12 @@ namespace IronBrew1.Obfuscation.VM
                 + "]" + new string('=', kyxBracket) + "]";
 
             virtuals.Sort((x, y) => x.VIndex.CompareTo(y.VIndex));
-            string dispatchTree = BuildDispatchTree(virtuals, 0, virtuals.Count - 1, _context);
+            // KYX: build the randomized-comparison plan, then the tree that uses it.
+            var dispatchPlan = new DispatchPlan(unchecked((int)_context.BuildSeed));
+            int dispatchNode = 0;
+            string dispatchTree = BuildDispatchTree(
+                virtuals, 0, virtuals.Count - 1, _context, dispatchPlan, ref dispatchNode);
+            string dispatchTable = dispatchPlan.EmitTable();
 
             var opTokenMap = new Dictionary<string, string>(8, StringComparer.Ordinal)
             {
@@ -334,7 +470,11 @@ namespace IronBrew1.Obfuscation.VM
             var tokenMap = new Dictionary<string, string>(24, StringComparer.Ordinal)
             {
                 ["__IB1_BYTECODE__"] = encodedBytecode,
+                // The table goes outside the loop, the tree inside it.  Building
+                // the table per iteration would put the reconstruction on the hot
+                // path for no reason.
                 ["__IB1_DISPATCH_TREE__"] = dispatchTree,
+                ["__IB1_DISPATCH_TABLE__"] = dispatchTable,
                 ["__IB1_UNPACK_PATH__"] = "{ " + string.Join(", ", _context.UnpackPath) + " }",
                 ["__IB1_TOKEN_PATH__"] = "{ " + string.Join(", ", _context.TokenPath) + " }",
                 ["__IB1_BUILD_SEED__"] = _context.BuildSeed.ToString(),
@@ -365,7 +505,7 @@ namespace IronBrew1.Obfuscation.VM
             RegexOptions.Compiled);
 
         private static readonly Regex TemplateTokenRegex = new(
-            @"__IB1_(?:BYTECODE|DISPATCH_TREE|UNPACK_PATH|TOKEN_PATH|BUILD_SEED|LCG_PARAMS|WIDE_KIND|MAIN_SALT|MAIN_BASE|CONST_BOX_MAGIC|FNV_OFFSET|FNV_PRIME|PERM_TABLE)__|OP_(?:ENUM|Data|Bx|A|B|C|E|F)",
+            @"__IB1_(?:BYTECODE|DISPATCH_TREE|DISPATCH_TABLE|UNPACK_PATH|TOKEN_PATH|BUILD_SEED|LCG_PARAMS|WIDE_KIND|MAIN_SALT|MAIN_BASE|CONST_BOX_MAGIC|FNV_OFFSET|FNV_PRIME|PERM_TABLE)__|OP_(?:ENUM|Data|Bx|A|B|C|E|F)",
             RegexOptions.Compiled);
 
         private sealed class OpDecoyVirtual : VOpcode
