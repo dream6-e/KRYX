@@ -333,12 +333,21 @@ namespace IronBrew1.Obfuscation.VM
             return x;
         }
 
+        // KYX: carries the key stream from one constant to the next inside a
+        // chunk.  One instance per encoded chunk, in constant-index order, so the
+        // state a constant is encrypted with depends on every constant before it.
+        public sealed class ConstantChain
+        {
+            public uint State;
+        }
+
         public static (byte[] Cipher, uint Flags, uint ConstSeed) EncryptConstantString(
             byte[] plainBytes,
             int chunkId,
             int constIdx,
             uint buildSeed,
-            ObfuscationContext ctx)
+            ObfuscationContext ctx,
+            ConstantChain? chain = null)
         {
             uint modeBits = (uint)RandomNumberGenerator.GetInt32(0, 4);
             uint useSaltFlag = 1u;
@@ -353,6 +362,7 @@ namespace IronBrew1.Obfuscation.VM
             fnv = Mul32(fnv ^ flags, ctx.FnvPrime);
 
             uint state = (uint)(chunkId * 1103515245L + constIdx * 12345L + buildSeed + extraSalt) ^ fnv;
+            if (chain != null && chain.State != 0) state ^= Mul32(chain.State, 0x85EBCA6Bu);
             if (state == 0)
                 state = 1;
 
@@ -385,6 +395,11 @@ namespace IronBrew1.Obfuscation.VM
                 cipher[i] = (byte)(plainBytes[i] ^ keyByte);
             }
 
+            if (chain != null)
+            {
+                uint nx = Mul32(state ^ fnv, 0xC2B2AE35u);
+                chain.State = nx == 0 ? 1u : nx;
+            }
             return (cipher, flags, extraSalt);
         }
     }

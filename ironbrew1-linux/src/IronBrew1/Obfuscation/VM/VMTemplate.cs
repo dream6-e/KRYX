@@ -473,11 +473,14 @@ local function VMDecryptor(b32, ip, ma, rg, sm, st, tb, ty)
         return u32(x);
     end;
 
-    return function(chunkId, constIdx, cipher, flags, extraSalt)
+    return function(chunkId, constIdx, cipher, flags, extraSalt, kyxIn)
         local n = #cipher;
-        if n == 0 then
-            return '';
-        end;
+        -- KYX: an empty constant still moves the chain.  The writer advances
+        -- after the byte loop, and that loop is a no-op for an empty payload, so
+        -- its chain step survives; returning early here would desynchronise
+        -- every constant after the first empty one.  Falling through instead
+        -- reproduces the writer's step exactly: the loop body never runs, and the
+        -- closing hand-off below is computed from the same state.
         local modeBits = floorFn(flags / 32) % 4;
         local fnv = FNV_OFFSET;
         fnv = mul32(bxorFn(fnv, u32(chunkId)), FNV_PRIME);
@@ -488,6 +491,9 @@ local function VMDecryptor(b32, ip, ma, rg, sm, st, tb, ty)
 
         local baseState = u32(mul32(u32(chunkId), 1103515245) + mul32(u32(constIdx), 12345) + u32(BUILD_SEED) + u32(extraSalt));
         local state = bxorFn(baseState, fnv);
+        if kyxIn ~= nil and kyxIn ~= 0 then
+            state = bxorFn(state, mul32(kyxIn, 0x85EBCA6B));
+        end;
         if state == 0 then
             state = 1;
         end;
@@ -522,7 +528,9 @@ local function VMDecryptor(b32, ip, ma, rg, sm, st, tb, ty)
             parts[#parts + 1] = charFn(Unpack(out, pos, j));
             pos = j + 1;
         end;
-        return concatFn(parts);
+        local kyxOut = mul32(bxorFn(state, fnv), 0xC2B2AE35);
+        if kyxOut == 0 then kyxOut = 1; end;
+        return concatFn(parts), kyxOut;
     end;
 end;
 
@@ -658,6 +666,11 @@ local function decodeChunkSealed(r, decryptFn, saltOffset)
     local constData = readBytesStr(r, constDataLen);
     local cr = newReader(constData);
     local consts = {};
+    -- KYX: chain state for this chunk.  It is advanced by the tag-5 entries in
+    -- the order they appear, which is constIdx ascending, and only when there is
+    -- a decryptor.  A nil decryptor means the entries arrive boxed and the gate
+    -- sweep carries the chain instead, over the same order.
+    local kyxChain = 0;
     for i = 1, constCount do
         local tag = constTags[i];
         if tag == 1 then
@@ -675,7 +688,9 @@ local function decodeChunkSealed(r, decryptFn, saltOffset)
             local clen = readUInt32(cr);
             local cipher = readBytesStr(cr, clen);
             if decryptFn ~= nil then
-                consts[i] = decryptFn(cid, cidx, cipher, flags, salt);
+                local plain
+                plain, kyxChain = decryptFn(cid, cidx, cipher, flags, salt, kyxChain);
+                consts[i] = plain;
             else
                 consts[i] = { cipher, flags, salt, CONST_BOX_MAGIC, cid, cidx };
             end;

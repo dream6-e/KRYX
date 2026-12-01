@@ -995,10 +995,33 @@ do
     end
 
     if type(decryptFn) == ""function"" then
+        -- KYX: the constants of a chunk form one key stream, so they have to be
+        -- unwrapped in the order the writer encrypted them: constIdx ascending.
+        -- pairs() has no order, so collect the boxed entries first, rank them by
+        -- the constIdx they carry, then walk that ranking and hand each entry the
+        -- chain value the previous one produced.
+        local pend, np = {}, 0
         for idx, entry in pairs(constants_table) do
             if type(entry) == ""table"" and entry[4] == __IB1_CONST_MAGIC__ then
-                constants_table[idx] = decryptFn(entry[5], entry[6], entry[1], entry[2], entry[3])
+                np = np + 1; pend[np] = idx
             end
+        end
+        for a = 2, np do
+            local v = pend[a]
+            local key = constants_table[v][6]
+            local b = a - 1
+            while b >= 1 and constants_table[pend[b]][6] > key do
+                pend[b + 1] = pend[b]; b = b - 1
+            end
+            pend[b + 1] = v
+        end
+        local chain = 0
+        for a = 1, np do
+            local idx = pend[a]
+            local entry = constants_table[idx]
+            local plain
+            plain, chain = decryptFn(entry[5], entry[6], entry[1], entry[2], entry[3], chain)
+            constants_table[idx] = plain
         end
     end
 end

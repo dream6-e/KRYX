@@ -561,6 +561,7 @@ namespace IronBrew1.Bytecode
 
             var tags = new byte[constCount];
             using var dataMs = new MemoryStream();
+            var constChain = new IBPContainer.ConstantChain();
             for (int i = 0; i < constCount; i++)
             {
                 var c = chunk.Constants[i];
@@ -590,7 +591,7 @@ namespace IronBrew1.Bytecode
                         else
                         {
                             var (cipher, flags, extraSalt) = IBPContainer.EncryptConstantString(
-                                raw, prepared.ChunkId, i, _context.BuildSeed, _context);
+                                raw, prepared.ChunkId, i, _context.BuildSeed, _context, constChain);
                             tags[i] = 5;
                             WriteUInt32(dataMs, (uint)prepared.ChunkId);
                             WriteUInt32(dataMs, (uint)i);
