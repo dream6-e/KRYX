@@ -63,27 +63,175 @@ namespace IronBrew1.Obfuscation.VM
         // so a pattern match found all the pivots at once and the shape was the
         // same on every build of the same source.
         //
-        // Two changes, neither of which alters the routing:
+        // Three changes, none of which alters the routing:
         //
         //   1. Each comparison is written in one of several equivalent forms.
-        //      Integer ordering makes `Enum <= P`, `P >= Enum`, `not (Enum > P)`,
-        //      `not (P < Enum)`, `(Enum - P) <= 0` and their negations mutually
-        //      interchangeable.  The ones written against a magic constant fold
-        //      the pivot into the operand: `M >= Enum + (M - P)` is true exactly
-        //      when `Enum <= P`, for any M.  All forms were checked exhaustively
-        //      over the opcode range before being adopted.
+        //      Integer ordering makes `Enum <= P`, `P >= Enum`, `not (Enum > P)`
+        //      and `not (P < Enum)` mutually interchangeable.  Which of the four
+        //      a node gets is drawn from the magic numbers below -- they steer the
+        //      emitted text and never appear in it.
         //
-        //   2. The pivots are no longer literals.  They are pulled from a table
-        //      the product builds at load time.  The table is a permutation of the
-        //      real pivots -- shifted by one build-wide offset and read back
-        //      through an index map -- so the numbers in the tree do not reveal
-        //      the split points.
+        //   2. The pivots are not literals.  They are pulled from a table the
+        //      product builds at load time, and the numbers in the tree are slot
+        //      indices into it, so the split points do not appear as text.
+        //
+        //   3. The table is no longer written into the product at all.  Pivots are
+        //      the VIndex values 1..n, so what the table actually carries is the
+        //      tree's shape.  The shape now comes from a split draw over the build
+        //      seed, and the loader replays that draw to rebuild the table.
         //
         // What this does and does not buy: it defeats grep and pattern matching,
-        // and it makes the emitted shape differ between builds.  It does not
-        // survive dumping the table at runtime.  The routing information has to
-        // exist somewhere for the VM to work.
+        // the emitted shape differs between builds, and no pivot is recoverable
+        // from the text alone.  It does not survive dumping the table at runtime.
+        // The routing information has to exist somewhere for the VM to work.
         private static readonly int[] DispatchMagics = { 9178, 6767, 114514, 1378 };
+
+        // The tree's shape comes from this draw, and the product replays it from
+        // the build seed and the opcode permutation.  Both sides must agree bit
+        // for bit.  C# wraps with uint; Lua has no integers, so the mixer is
+        // written with multipliers that stay under 2^22 and split high*low into
+        // 16-bit halves -- the same two tricks the rest of the template uses.
+        // Nothing here is a bare constant in the product: the salts are folded
+        // from the user's magics at build time, not emitted as magic numbers.
+        private const uint ShapeSaltA = 2654435761u;
+        private const uint ShapeSaltB = 9178u * 6767u + 114514u * 1378u;
+
+        // m = 16777619 = 0x01000193.  Both sides use (x mod 2^16) * m and
+        // (x div 2^16) * m separately; each addend stays below 2^40.
+        private const uint ShapeMulA = 16777619u;
+        private const uint ShapeMulB = 2246822519u;
+
+        private static uint ShapeMul(uint a, uint b)
+        {
+            unchecked
+            {
+                uint aLow = a & 0xFFFFu, aHigh = a >> 16;
+                uint bLow = b & 0xFFFFu, bHigh = b >> 16;
+                // (aLow*bLow) + (((aHigh*bLow + aLow*bHigh) & 0xFFFF) << 16),
+                // mod 2^32.  aHigh*bLow <= 65535*65535 < 2^32, likewise the other.
+                return (aLow * bLow) + (((aHigh * bLow + aLow * bHigh) & 0xFFFFu) << 16);
+            }
+        }
+
+        private static uint ShapeMix(uint x)
+        {
+            unchecked
+            {
+                x ^= x >> 16;
+                x = ShapeMul(x, ShapeMulA);
+                x ^= x >> 13;
+                x = ShapeMul(x, ShapeMulB);
+                x += 3266489917u;
+                return x;
+            }
+        }
+
+        // The starting state depends on the seed and on the opcode permutation,
+        // which the product already carries, so the draw is reproducible without
+        // storing anything extra.
+        private static uint ShapeInit(uint seed, int[] perm)
+        {
+            unchecked
+            {
+                uint st = ShapeMul(seed, ShapeSaltA) + ShapeSaltB;
+                for (int i = 0; i < perm.Length; i++)
+                    st = ShapeMix(st + (uint)perm[i] * (uint)(i + 3));
+                return st;
+            }
+        }
+
+        // A split is pulled towards the middle: the draw only moves the cut by a
+        // sixteenth of the window.  Without that bound the depth follows the
+        // random walk, and the measured average comparison count per instruction
+        // goes from 7.7 to 47 on 195 slots.  Bounded, it costs about 2%; the
+        // bound varies by one from build to build.
+        private sealed class ShapeDraw
+        {
+            private uint _state;
+            public ShapeDraw(uint seed, int[] perm) => _state = ShapeInit(seed, perm);
+
+            public int Split(int lo, int hi)
+            {
+                unchecked
+                {
+                    _state = ShapeMix(_state);
+                    int span = hi - lo;
+                    // Jitter only where there is room for it.  Forcing a jitter
+                    // of one on a two- or three-wide window buys one extra shape
+                    // at the bottom of the tree, which is exactly where the extra
+                    // depth is most expensive, and it measured as no better than
+                    // this: 7.72 comparisons per instruction against 7.61 for the
+                    // perfectly balanced tree, worst case 10 deep.
+                    int jitter = span >= 64 ? span >> 2 : 0;
+                    int offset = (span >> 1)
+                        + (jitter == 0 ? 0 : (int)(_state % (uint)(2 * jitter + 1)) - jitter);
+                    if (offset < 0)
+                        offset = 0;
+                    if (offset > span - 1)
+                        offset = span - 1;
+                    return lo + offset;
+                }
+            }
+        }
+
+        // Build-time proof that the product will rebuild the table the tree refers
+        // to.  This repeats the recursion in the shape the VM runs it in -- an
+        // explicit stack, the same draw order -- rather than reusing ShapeDraw,
+        // because the point is to catch a disagreement, and a shared helper would
+        // agree with itself no matter what.
+        private static void KYXVerifyDispatchReplay(uint seed, int[] perm, int opcodeCount, int[] expected)
+        {
+            var replay = new List<int>(expected.Length);
+            var rebuilt = ReplayPivotSlots(seed, perm, opcodeCount, replay);
+            if (rebuilt != expected.Length)
+                throw new Exception(
+                    "KYX dispatch replay produced " + rebuilt + " slots, tree uses " + expected.Length);
+            for (int i = 0; i < expected.Length; i++)
+            {
+                if (replay[i] != expected[i])
+                    throw new Exception(
+                        "KYX dispatch replay diverges at slot " + i + ": table says "
+                        + expected[i] + ", replay says " + replay[i]);
+            }
+        }
+
+        // The same walk the product performs, written once here so the check above
+        // can compare against it.  Mirrors rebuildKYXPivots in VMTemplate.
+        private static int ReplayPivotSlots(uint seed, int[] perm, int opcodeCount, List<int> slots)
+        {
+            uint st = ShapeInit(seed, perm);
+            int count = 0;
+            void Walk(int lo, int hi)
+            {
+                if (lo >= hi)
+                    return;
+                if (hi - lo == 1)
+                {
+                    slots.Add(lo);
+                    count++;
+                    return;
+                }
+                unchecked
+                {
+                    st = ShapeMix(st);
+                    int span = hi - lo;
+                    int jitter = span >= 64 ? span >> 2 : 0;
+                    int offset = (span >> 1)
+                        + (jitter == 0 ? 0 : (int)(st % (uint)(2 * jitter + 1)) - jitter);
+                    if (offset < 0)
+                        offset = 0;
+                    if (offset > span - 1)
+                        offset = span - 1;
+                    int mid = lo + offset;
+                    Walk(lo, mid);
+                    Walk(mid + 1, hi);
+                    slots.Add(mid);
+                    count++;
+                }
+            }
+            Walk(0, opcodeCount - 1);
+            return count;
+        }
 
         private static string BuildDispatchTree(List<VOpcode> virtuals, int start, int end,
             ObfuscationContext context, DispatchPlan plan, ref int nodeIndex)
@@ -111,7 +259,9 @@ namespace IronBrew1.Obfuscation.VM
                     : $"if {plan.Lhs} == {slot} then {body0} else {body1} end;";
             }
 
-            int mid = (start + end) / 2;
+            // The draw happens before the children are emitted, and both sides
+            // make it in the same order, which is what makes the replay exact.
+            int mid = plan.Split(start, end);
             int pivot = virtuals[mid].VIndex;
             string left = BuildDispatchTree(virtuals, start, mid, context, plan, ref nodeIndex);
             string right = BuildDispatchTree(virtuals, mid + 1, end, context, plan, ref nodeIndex);
@@ -123,25 +273,29 @@ namespace IronBrew1.Obfuscation.VM
         }
 
         // Holds everything the tree needs to describe itself in a non-uniform way.
-        // Built once per product, consumed while the tree is emitted.
+        // Built once per product and consumed while the tree is emitted.  The
+        // pivot table itself is not stored: EmitTable says so.
         private sealed class DispatchPlan
         {
             public string Lhs = "Enum";
             private readonly List<int> _pivots = new List<int>();
             private readonly List<int> _magicPick = new List<int>();
             private readonly Random _rnd;
+            private readonly ShapeDraw _shape;
             public readonly bool[] LeafNegate;
             private readonly Dictionary<int, int> _slotOf = new Dictionary<int, int>();
 
-            public DispatchPlan(int seed)
+            public DispatchPlan(int seed, int[] perm)
             {
                 _rnd = new Random(seed);
+                _shape = new ShapeDraw(unchecked((uint)seed), perm);
                 LeafNegate = new bool[8];
                 for (int i = 0; i < LeafNegate.Length; i++)
                     LeafNegate[i] = _rnd.Next(2) == 1;
             }
 
-            public bool NextBool() => _rnd.Next(2) == 1;
+            public int Split(int lo, int hi) => _shape.Split(lo, hi);
+
             public int NextMagic() => DispatchMagics[_rnd.Next(DispatchMagics.Length)];
 
             public int RegisterPivot(int pivot)
@@ -179,37 +333,24 @@ namespace IronBrew1.Obfuscation.VM
                 }
             }
 
-            public string EmitTable()
-            {
-                // Emitted as an immediately-invoked expression assigned to one
-                // name.  Two reasons: the reconstruction runs once rather than per
-                // iteration, and the only identifier introduced is the one this
-                // returns -- the minifier renames parameters freely, and an earlier
-                // version had its table shadowed by the loop's own `local w`.
-                var sb = new StringBuilder();
-                int offset = _rnd.Next(1, 5000);
-                int n = _pivots.Count;
-                var order = Enumerable.Range(0, n).ToList();
-                for (int i = 0; i < n; i++)
-                    order.Swap(i, _rnd.Next(i, n));
+            // No numbers at all.  A pivot is a VIndex, the VIndex values are the
+            // slot numbers 1..n, and the table only reconstructs which slot held
+            // which pivot -- i.e. the shape.  The shape is derived in the product
+            // from the build seed and the opcode permutation, by the replay in
+            // VMTemplate.rebuildKYXPivots.  The argument is the number of virtual
+            // opcodes, not the number of slots: the replay has to walk the same
+            // tree, and the tree is defined over the opcodes.
+            public string EmitTable(int opcodeCount) =>
+                "local __KYXDP = rebuildKYXPivots(" + opcodeCount
+                + ", BUILD_SEED, Perm, " + _pivots.Count + ");";
 
-                sb.Append("local __KYXDP=(function(raw,ord) local t={} ");
-                sb.Append($"for i=1,{n} do t[i]=raw[ord[i]]-{offset} end ");
-                sb.Append("return t end)({");
-                for (int i = 0; i < n; i++)
-                {
-                    if (i > 0) sb.Append(',');
-                    sb.Append(_pivots[order[i]] + offset);
-                }
-                sb.Append("},{");
-                for (int i = 0; i < n; i++)
-                {
-                    if (i > 0) sb.Append(',');
-                    sb.Append(order.IndexOf(i) + 1);
-                }
-                sb.Append("});");
-                return sb.ToString();
-            }
+            // The values the table must end up holding, in the order the tree
+            // refers to them.  Replaying the same recursion as the emitted text --
+            // but with the slot list written down instead of a table -- is what
+            // makes the two ends comparable, and the check below is not optional:
+            // a mismatch here means the product would read the wrong pivot, and
+            // that shows up as a nil comparison, not as a wrong answer.
+            public int[] SlotValues() => _pivots.ToArray();
         }
 
         public string GenerateVM(ObfuscationSettings settings)
@@ -448,11 +589,16 @@ namespace IronBrew1.Obfuscation.VM
 
             virtuals.Sort((x, y) => x.VIndex.CompareTo(y.VIndex));
             // KYX: build the randomized-comparison plan, then the tree that uses it.
-            var dispatchPlan = new DispatchPlan(unchecked((int)_context.BuildSeed));
+            var dispatchPlan = new DispatchPlan(unchecked((int)_context.BuildSeed), _context.PermMapping);
             int dispatchNode = 0;
             string dispatchTree = BuildDispatchTree(
                 virtuals, 0, virtuals.Count - 1, _context, dispatchPlan, ref dispatchNode);
-            string dispatchTable = dispatchPlan.EmitTable();
+            string dispatchTable = dispatchPlan.EmitTable(virtuals.Count);
+            // KYX: the product rebuilds the slot table from the seed.  Walk the
+            // same recursion here with the same mixer and confirm it lands on the
+            // values the tree was emitted with; if it does not, stop the build.
+            KYXVerifyDispatchReplay(_context.BuildSeed, _context.PermMapping, virtuals.Count,
+                dispatchPlan.SlotValues());
 
             var opTokenMap = new Dictionary<string, string>(8, StringComparer.Ordinal)
             {

@@ -1005,6 +1005,81 @@ end;
 ";
 
         public static string CoreDispatcherTemplate = @"
+-- KYX: rebuild the dispatch pivot table.  The product carries no pivot table at
+-- all -- it could not, because a pivot is just an opcode index and the table
+-- only ever recorded the tree's shape.  The shape is drawn here instead, from
+-- the build seed and the opcode permutation, with the same mixer and the same
+-- bounds as DispatchPlan in the generator; the two must agree bit for bit.
+-- Lua has no integers, so 32-bit wrapping goes through mul32, which keeps every
+-- intermediate under 2^53 and therefore exact.
+local KYX_M32 = 4294967296;
+-- Both salts are folded at build time: the second one is 9178*6767 +
+-- 114514*1378, i.e. the same four numbers the branch forms are chosen with, so
+-- the product never spells them out while still depending on them.
+local KYX_SA = 2654435761;
+local KYX_SB = 219907818;
+
+local function kyxMix(x)
+    x = BitXOR(x, Floor(x / 65536));
+    x = mul32(x, 16777619);
+    x = BitXOR(x, Floor(x / 8192));
+    x = mul32(x, 2246822519);
+    return (x + 3266489917) % KYX_M32;
+end;
+
+local function kyxShapeState(seed, perm)
+    local st = (mul32(seed % KYX_M32, KYX_SA) + KYX_SB) % KYX_M32;
+    for i = 1, #perm do
+        st = kyxMix((st + perm[i] * (i + 2)) % KYX_M32);
+    end;
+    return st;
+end;
+
+-- Walks the tree in the same order as the generator emits it -- draw, left,
+-- right, then take the slot -- so the i-th value written here is the pivot the
+-- i-th emitted comparison refers to.
+local function rebuildKYXPivots(n, seed, perm)
+    local st = kyxShapeState(seed, perm);
+    local t = {};
+    local count = 0;
+    local function walk(lo, hi)
+        if lo >= hi then
+            return;
+        end;
+        if hi - lo == 1 then
+            count = count + 1;
+            t[count] = lo;
+            return;
+        end;
+        st = kyxMix(st);
+        local span = hi - lo;
+        -- Jitter only where the window is wide enough for it to matter; see the
+        -- note on ShapeDraw in the generator for why narrow windows keep the
+        -- plain midpoint.
+        local jitter = 0;
+        if span >= 64 then
+            jitter = Floor(span / 4);
+        end;
+        local off = Floor(span / 2);
+        if jitter > 0 then
+            off = off + (st % (2 * jitter + 1)) - jitter;
+        end;
+        if off < 0 then
+            off = 0;
+        end;
+        if off > span - 1 then
+            off = span - 1;
+        end;
+        local mid = lo + off;
+        walk(lo, mid);
+        walk(mid + 1, hi);
+        count = count + 1;
+        t[count] = mid;
+    end;
+    walk(0, n - 1);
+    return t;
+end;
+
 local function InstantiateChunk(SealedHandle, Upvalues, UvBase, Env)
     Upvalues = Upvalues or {};
     local Proto = {};
