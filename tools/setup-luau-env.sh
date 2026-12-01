@@ -153,13 +153,21 @@ done
 [[ $run_fail -eq 0 ]] || die "差分执行自检失败"
 say "执行面 OK（$run_count 个语料 luau 输出 == lua5.1 输出）"
 
-# ③-4 示例冒烟：自定义流加密示例自带 PASS/FAIL 断言，失败时以非零码退出
+# ③-4 示例冒烟：示例与密钥派发审计都自带 PASS/FAIL 断言，失败时以非零码退出
 if [[ -f $ROOT/examples/stream_cipher.lua ]]; then
     if "$LUAU" "$ROOT/examples/stream_cipher.lua" >"$tmp/cipher.out" 2>&1; then
         say "示例 OK（examples/stream_cipher.lua 六项断言全过）"
     else
         tail -20 "$tmp/cipher.out" >&2
         die "examples/stream_cipher.lua 自检失败"
+    fi
+fi
+if [[ -f $ROOT/examples/key_dispatch_audit.lua ]]; then
+    if (cd "$ROOT/examples" && "$LUAU" key_dispatch_audit.lua) >"$tmp/audit.out" 2>&1; then
+        say "审计 OK（熵源宽度 / 熵字敏感性 / 枚举代价 四项断言全过）"
+    else
+        tail -20 "$tmp/audit.out" >&2
+        die "examples/key_dispatch_audit.lua 自检失败"
     fi
 fi
 
