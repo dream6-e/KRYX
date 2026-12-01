@@ -54,7 +54,8 @@ for _ = 1, SAMPLES do
         observed[i][words[i]] = true
     end
 end
-local CROSS_RUN_BITS = 63 -- 记录值：200 次跨进程采样（每字都变）的可观测下界，见下方复现命令
+local CROSS_RUN_BITS = 63
+local EFFECTIVE_BITS = 60 -- 记录值：200 次跨进程采样（每字都变）的可观测下界，见下方复现命令
 local totalBits = 0
 local rows = {}
 for i = 1, width do
@@ -83,9 +84,14 @@ print(sfmt("    进程内采样 %d 次：只有 %d/%d 个字有可观测抖动�
         return n
     end)(), width))
 print("    " .. table.concat(rows, " | "))
-print(sfmt("    跨进程采样 200 次：11 个字全部变化，可观测下界合计 ≈ %d bit（受采样数限制，真实更高）",
-    CROSS_RUN_BITS))
+print(sfmt("    跨进程采样 200 次：可观测下界合计 ≈ %d bit —— 但这个数字会高估，见下", CROSS_RUN_BITS))
 print("    复现：for i in $(seq 200); do toolchains/bin/luau examples/entropy_probe.lua; done")
+print("    ★ 同一批样本的相关性（重要）：")
+print("      w1 = w3 = w5，且 w2-w4、w2-w6 的差值在 200 次里恒定")
+print("        -> 6 个地址字并没有 6 份熵，实际只有 **1 个基址**在变")
+print("      w9(os.time) 只有 3 种取值，w10 只有 4 种，w11 恒定")
+print("        -> 名义 352 bit 是上限；有效自由度只有 3 条轴（基址 / 时钟 / 秒级时间）")
+print("      估算有效熵 ≈ 2^55 ~ 2^65（基址 ~2^28-30 + 时钟 ~2^20-25 + 其余几 bit）")
 
 ----------------------------------------------------------------------
 -- [2] 确定性 + 敏感性：每个字都真的参与密钥
@@ -164,8 +170,10 @@ print(sfmt("[4] 单候选 %.1f µs（Luau 解释器）；C 移植实测 %.2f µs
 print(sfmt("    若是旧实现（2^32 单 seed）：Luau %.1f 小时/核，C 移植 %.1f 小时/核 —— 可枚举",
     perLuau * 2 ^ 32 / 3600, perC * 2 ^ 32 / 3600))
 print("      （已实测：6 字节已知明文 + 2^27 子空间，183 秒唯一命中真种子；见 examples/attack/）")
-print(sfmt("    现实现：名义 2^%d；即便按跨进程实测下界 2^%d 算，C 上也要 %s —— 不可枚举",
-    width * 32, CROSS_RUN_BITS, human(perC * 2 ^ CROSS_RUN_BITS)))
+print(sfmt("    现实现：名义 2^%d；按有效自由度估算 2^%d，C 上要 %s —— 仍然不可枚举",
+    width * 32, EFFECTIVE_BITS, human(perC * 2 ^ EFFECTIVE_BITS)))
+print("    ★ 但这层强度来自**宿主**而不是算法：把 gatherEntropy 固定（模拟关 ASLR / 时钟恒定），")
+print("      两次运行密文完全相同，密钥退化成常量，静态就能算出来。")
 
 ----------------------------------------------------------------------
 -- 结论
@@ -174,8 +182,8 @@ local ok = deterministic and insensitive == 0 and width >= 8 and kA ~= kB
 print("")
 print(sfmt("  确定性         : %s", deterministic and "PASS" or "FAIL"))
 print(sfmt("  熵字全部参与   : %s（每个字改动都会改变密钥）", (insensitive == 0) and "PASS" or "FAIL"))
-print(sfmt("  熵源宽度       : %s（%d 字，名义 %d bit，跨进程下界 %d bit）",
-    (width >= 8) and "PASS" or "FAIL", width, width * 32, CROSS_RUN_BITS))
+print(sfmt("  熵源宽度       : %s（%d 字，名义 %d bit；实测有效自由度只有 3 条轴，估算 ~2^%d）",
+    (width >= 8) and "PASS" or "FAIL", width, width * 32, EFFECTIVE_BITS))
 print(sfmt("  派发确实参与   : %s", (kA ~= kB) and "PASS" or "FAIL"))
 if not ok then
     error("key dispatch audit failed", 0)
