@@ -28,8 +28,9 @@ examples/
   key_dispatch_audit.lua     密钥派发强度审计（熵源宽度 / 敏感性 / 枚举代价）
   entropy_probe.lua          跨进程熵采样（配合审计脚本）
   attack/instrument_probe.lua 插桩面复核（同进程 9 条攻击，应全 BLOCKED）
+  attack/honeypot_demo.lua   诱饵与毒化（opt-in，6 条断言：抓消费、抓不到纯读）
   attack/keyderiv_bruteforce.c 审计用的 C 移植（枚举 32 位种子的历史攻击）
-  流加密示例.md              设计、参数、强度评估、插桩面复核（含实测数据）
+  流加密示例.md              设计、参数、强度评估、插桩面复核、诱饵与毒化（含实测数据）
 Luau环境部署.md          运行时版本、验收、踩过的坑
 ```
 
@@ -39,6 +40,7 @@ Luau环境部署.md          运行时版本、验收、踩过的坑
 toolchains/bin/luau examples/stream_cipher.lua         # 跑加密示例
 toolchains/bin/luau examples/key_dispatch_audit.lua    # 审计密钥派发
 toolchains/bin/luau examples/attack/instrument_probe.lua  # 插桩面复核（9 条应全 BLOCKED）
+toolchains/bin/luau examples/attack/honeypot_demo.lua     # 诱饵与毒化（6 条断言）
 toolchains/bin/luau-compile --null  some.lua           # 编译校验
 toolchains/bin/luau-compile --text  some.lua           # 字节码反汇编
 toolchains/bin/luau-compile --binary some.lua > x.bin  # 二进制字节码

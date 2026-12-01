@@ -31,6 +31,10 @@
    全 NO，见 examples/attack/instrument_probe.lua。注意这只挡 Luau 层插桩 —— 原生调试器
    （gdb 断点 / 内存 dump / 改解释器）不在防御范围内。
 
+7) 诱饵陷阱（opt-in）：`Cipher.new({ trap = true })` 会在流里铺一段假明文，正常路径只校验不使用；
+   校验读取故意走**唯一一处动态查表**，所以换过 `env.buffer` 的代理会经手它。诱饵被消费/清零
+   即**模块级毒化**，本进程后续解密全部乱码。能抓消费、抓不到纯读，详见 examples/attack/honeypot_demo.lua。
+
 重要说明（别误用）：
   * 这不是密码学意义上的安全加密，没有经过任何证明；它是**混淆/拖延型**设计，
     目标是“让静态复现与批量脚本解密变贵”，不是抗密码分析。
@@ -69,6 +73,27 @@ local loadstring_ = loadstring
 local table_create, table_concat = table.create, table.concat
 local buf_create, buf_writeu8, buf_readu8 = buffer.create, buffer.writeu8, buffer.readu8
 local buf_fill = buffer.fill
+
+-- [TRAP] 诱饵与毒化（opt-in，默认关闭）。
+-- 诱饵是一段固定的**假明文**，在 open 时直接铺进自家 buffer（不走解密，省掉构造期开销），
+-- 正常路径只校验、从不使用。
+-- 校验读取特意走**动态查表**（getfenv_(1).buffer.readu8）——这是全内核唯一保留的动态查表，
+-- 它的唯一作用就是绊线：谁把 env.buffer 换成了代理，谁的代码就会经手诱饵。
+-- 实测边界（examples/attack/honeypot_demo.lua）：
+--   * 纯读（记录后原样返回）—— 抓不到，readu8 没有副作用；
+--   * 偷读并擦除 / 整块清零 —— 抓得到，触发后本进程**后续所有解密全部乱码**（模块级，跨实例）。
+local getfenv_ = getfenv
+local TRAP_POISONED = false
+local DECOY_TEXT = "HONEY-KRYX-CANARY: bait plaintext. If you can read this, you took the hook."
+
+-- 只校验、不复用：奇数倍 + 常数，全程 < 2^34，浮点精确
+local function decoySum(readAt)
+    local h = 0x9E3779B9
+    for i = 0, #DECOY_TEXT - 1 do
+        h = band(h * 3 + readAt(i) + 0x9E37, 0xFFFFFFFF)
+    end
+    return h
+end
 
 local function u32(x)
     return x % M32
@@ -465,6 +490,8 @@ function Cipher.new(opts)
     local cap = opts.cap or 16               -- 池容量（只够放量子）
     local interval = opts.interval or 0.008  -- 两个量子之间的最小间隔
     local allowCodegen = opts.codegen ~= false
+    local trapOn = opts.trap == true       -- 诱饵陷阱（默认关）：见上面 [TRAP]
+    local trapSample = opts.trapSample or 1 -- 每 N 次 drain 校验一次诱饵（1 = 每次都查）
 
     -- 熵向量（每个 32 位字都参与密钥）；32 位 seed 只用来选派发排列
     local words = gatherEntropy()
@@ -508,6 +535,41 @@ function Cipher.new(opts)
         local feed, digestHex, digested = newDigest()
         local cursor, lastPump, finished = 0, -1e9, false
 
+        -- 布诱饵：一段假明文，正常路径只校验、不使用
+        local decoyBuf, decoyExpect
+        local trapChecks, trapMismatches = 0, 0
+        local poisoned = TRAP_POISONED       -- 模块级：一旦被钓到，本进程后续所有流都带毒
+        if trapOn then
+            decoyBuf = buf_create(#DECOY_TEXT)
+            for i = 0, #DECOY_TEXT - 1 do
+                buf_writeu8(decoyBuf, i, sbyte(DECOY_TEXT, i + 1))
+            end
+            decoyExpect = decoySum(function(i)
+                return buf_readu8(decoyBuf, i)
+            end)
+        end
+
+        -- 绊线读取：故意不捕获 buffer，走环境查表
+        local function readDecoyViaEnv(i)
+            return getfenv_(1).buffer.readu8(decoyBuf, i)
+        end
+
+        local function verifyDecoy()
+            if not trapOn then
+                return
+            end
+            trapChecks = trapChecks + 1
+            if (trapChecks - 1) % trapSample ~= 0 then
+                return
+            end
+            local ok, sum = pcall_(decoySum, readDecoyViaEnv)
+            if not ok or sum ~= decoyExpect then
+                trapMismatches = trapMismatches + 1
+                poisoned = true
+                TRAP_POISONED = true         -- 跨实例钉死：换个实例也洗不掉
+            end
+        end
+
         local methods = {}
 
         -- 推进一个量子：最多 x 字节，每字节 rounds 次子轮；绝不整段解密
@@ -533,7 +595,12 @@ function Cipher.new(opts)
                 end
                 local c = tonumber_(ssub(ctHex, cursor * 2 + 1, cursor * 2 + 2), 16) or 0
                 local ks = turn(st, sbox, key, roundsAt(cursor))
-                if not pool.stage(now, bxor(c, ks)) then
+                local out = bxor(c, ks)
+                if poisoned then
+                    -- 毒化：掺入确定性杂波，之后的字节再也还原不回原文
+                    out = band(bxor(out, 0x5A) + cursor * 17 + 0x9E, 0xFF)
+                end
+                if not pool.stage(now, out) then
                     break
                 end
                 cursor = cursor + 1
@@ -546,11 +613,24 @@ function Cipher.new(opts)
         end
 
         function methods.drain()
+            verifyDecoy()
             return pool.drain(os_clock(), feed)
         end
 
         function methods.digest()
             return digestHex()
+        end
+
+        -- 诱饵状态：只有计数与布尔，没有诱饵内容本身
+        function methods.trapStats()
+            return {
+                enabled = trapOn,
+                sample = trapSample,
+                checks = trapChecks,
+                mismatches = trapMismatches,
+                poisoned = poisoned,
+                decoyLen = trapOn and #DECOY_TEXT or 0,
+            }
         end
 
         function methods.stats()
@@ -588,6 +668,8 @@ function Cipher.new(opts)
         interval = interval,
         picks = picks,
         usedCodegen = usedCodegen,
+        trap = trapOn,
+        trapSample = trapSample,
         srcDigest = digestOfString(src),
         seedWords = #words,
         seedBits = #words * 32,
@@ -600,6 +682,12 @@ end
 --------------------------------------------------------------------------------
 return {
     Cipher = Cipher,
+    -- 诱饵毒化的模块级开关（生产上应换成告警回调，见文档 §10）
+    trap = {
+        poisoned = function() return TRAP_POISONED end,
+        reset = function() TRAP_POISONED = false end,
+        text = DECOY_TEXT,
+    },
     digestOfString = digestOfString,
     spin = spin,
     fmt = sfmt,
