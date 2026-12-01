@@ -128,7 +128,7 @@ while IFS= read -r -d '' f; do
         printf '[luau-env] 编译失败: %s\n' "${f#"$ROOT"/}" >&2
         compile_fail=$((compile_fail + 1))
     fi
-done < <(find "$ROOT/test" "$ROOT/process" "$ROOT/AI必读" -type f -name '*.lua' -print0 2>/dev/null)
+done < <(find "$ROOT/test" "$ROOT/process" "$ROOT/AI必读" "$ROOT/examples" -type f -name '*.lua' -print0 2>/dev/null)
 [[ $compile_fail -eq 0 ]] || die "$compile_fail/$compile_count 个 .lua 无法通过 luau-compile"
 say "编译面 OK（$compile_count 个 .lua 全部通过 luau-compile --null）"
 
@@ -152,6 +152,16 @@ for f in "${diff_cases[@]}"; do
 done
 [[ $run_fail -eq 0 ]] || die "差分执行自检失败"
 say "执行面 OK（$run_count 个语料 luau 输出 == lua5.1 输出）"
+
+# ③-4 示例冒烟：自定义流加密示例自带 PASS/FAIL 断言，失败时以非零码退出
+if [[ -f $ROOT/examples/stream_cipher.lua ]]; then
+    if "$LUAU" "$ROOT/examples/stream_cipher.lua" >"$tmp/cipher.out" 2>&1; then
+        say "示例 OK（examples/stream_cipher.lua 六项断言全过）"
+    else
+        tail -20 "$tmp/cipher.out" >&2
+        die "examples/stream_cipher.lua 自检失败"
+    fi
+fi
 
 printf '\n[luau-env] 部署完成。用法示例：\n'
 printf '  %s test/print.lua                 # 直接跑源码\n' "${LUAU#"$ROOT"/}"
