@@ -253,6 +253,21 @@ if [[ -f $ROOT/examples/attack/instrument_probe.lua ]]; then
     fi
 fi
 
+if [[ -f $ROOT/examples/portable_check.lua ]]; then
+    if (cd "$ROOT" && "$LUAU" examples/portable_check.lua) >"$tmp/portable.out" 2>&1; then
+        say "可移植面 OK（Luau 原生库：examples/portable_check.lua 六条断言全过）"
+    else
+        tail -20 "$tmp/portable.out" >&2
+        die "examples/portable_check.lua 在 Luau 下自检失败"
+    fi
+    if (cd "$ROOT" && "$LUA" examples/portable_check.lua) >"$tmp/portable51.out" 2>&1; then
+        say "可移植面 OK（Lua 5.1 全垫片：bit32 / table.create / buffer 缺失仍跑通）"
+    else
+        tail -20 "$tmp/portable51.out" >&2
+        die "examples/portable_check.lua 在 Lua 5.1 下自检失败"
+    fi
+fi
+
 if [[ -f $ROOT/examples/attack/honeypot_demo.lua ]]; then
     if (cd "$ROOT/examples/attack" && "$LUAU" honeypot_demo.lua) >"$tmp/honeypot.out" 2>&1; then
         say "诱饵面 OK（examples/attack/honeypot_demo.lua 六条断言全过）"
@@ -277,6 +292,7 @@ printf '  %s examples/stream_cipher.lua       # 跑加密示例\n' "${LUAU#"$ROO
 printf '  %s examples/key_dispatch_audit.lua  # 审计密钥派发强度\n' "${LUAU#"$ROOT"/}"
 printf '  %s examples/attack/instrument_probe.lua  # 插桩面复核（九条攻击应全 BLOCKED）\n' "${LUAU#"$ROOT"/}"
 printf '  %s examples/attack/honeypot_demo.lua     # 诱饵与毒化（六条断言）\n' "${LUAU#"$ROOT"/}"
+printf '  %s examples/portable_check.lua            # 受限运行时自检（也可用 lua5.1 跑）\n' "${LUAU#"$ROOT"/}"
 printf '  %s --null   some.lua                # 只做编译校验\n' "${LUAUC#"$ROOT"/}"
 printf '  %s --text   some.lua | head         # 看字节码反汇编\n' "${LUAUC#"$ROOT"/}"
 printf '  %s --binary some.lua > out.bin      # 出二进制字节码\n' "${LUAUC#"$ROOT"/}"

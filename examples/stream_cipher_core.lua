@@ -49,9 +49,71 @@
 ]]
 
 --------------------------------------------------------------------------------
--- 0. 位运算与数值工具
+-- 0. 可移植层：缺什么补什么（接其他混淆器/受限运行时用）
 --------------------------------------------------------------------------------
+-- 内核本身不依赖 Luau 专属语法，真正卡住移植的是三样**库**：
+--   bit32（Luau / Lua 5.2+ 才有）、table.create（Luau 才有）、buffer（Luau 才有）。
+-- 这里按能力探测：有就用原生的，没有就用纯算术垫片。垫片只求正确，不求快。
+-- 结果写进 CAPS，供 examples/portable_check.lua 打印与断言。
+local CAPS = { bit32 = type(bit32) == "table", table_create = type(table.create) == "function",
+    buffer = type(buffer) == "table", loadstring = type(loadstring) == "function",
+    getfenv = type(getfenv) == "function" }
+
 local bit32 = bit32
+if not bit32 then
+    -- 纯算术垫片：band/bxor 走 4 位查表（16×16），shift/rotate 走乘除。
+    -- 初始化一次，调用期不分配临时表 —— 比逐位循环快一个量级。
+    local BAND4, BXOR4 = {}, {}
+    for a = 0, 15 do
+        BAND4[a], BXOR4[a] = {}, {}
+        for b = 0, 15 do
+            local av, bv, band_v, bxor_v, bit = a, b, 0, 0, 1
+            while bit <= 8 do
+                local x, y = av % 2, bv % 2
+                if x == 1 and y == 1 then
+                    band_v = band_v + bit
+                end
+                if x ~= y then
+                    bxor_v = bxor_v + bit
+                end
+                av, bv, bit = (av - x) / 2, (bv - y) / 2, bit * 2
+            end
+            BAND4[a][b], BXOR4[a][b] = band_v, bxor_v
+        end
+    end
+    local function nibble(a, b, T)
+        a, b = a % 4294967296, b % 4294967296
+        local r, shift = 0, 1
+        for _ = 1, 8 do
+            local an, bn = a % 16, b % 16
+            r = r + T[an][bn] * shift
+            a, b, shift = (a - an) / 16, (b - bn) / 16, shift * 16
+        end
+        return r
+    end
+    bit32 = {
+        band = function(a, b) return nibble(a, b, BAND4) end,
+        bxor = function(a, b) return nibble(a, b, BXOR4) end,
+        lshift = function(a, n) return math.floor((a % 4294967296) * 2 ^ (n % 32)) % 4294967296 end,
+        rshift = function(a, n) return math.floor((a % 4294967296) / 2 ^ (n % 32)) end,
+        lrotate = function(a, n)
+            n = n % 32
+            local v = a % 4294967296
+            if n == 0 then return v end
+            return (math.floor(v * 2 ^ n) % 4294967296) + math.floor(v / 2 ^ (32 - n))
+        end,
+        rrotate = function(a, n)
+            n = n % 32
+            local v = a % 4294967296
+            if n == 0 then return v end
+            return math.floor(v / 2 ^ n) + math.floor(v * 2 ^ (32 - n)) % 4294967296
+        end,
+    }
+    CAPS.bit32_shim = true
+else
+    CAPS.bit32_shim = false
+end
+
 local band, bxor = bit32.band, bit32.bxor
 local lrot, rrot = bit32.lrotate, bit32.rrotate
 local lsh, rsh = bit32.lshift, bit32.rshift
@@ -70,7 +132,52 @@ local math_max = math.max
 local tonumber_, tostring_ = tonumber, tostring
 local type_, pcall_, error_, setmetatable_ = type, pcall, error, setmetatable
 local loadstring_ = loadstring
-local table_create, table_concat = table.create, table.concat
+local table_concat = table.concat
+
+-- table.create：Luau 才有。垫片返回空表（调用点都显式填，见 hex2bytes 的教训）
+local table_create = table.create
+if not table_create then
+    table_create = function(n, v)
+        local t = {}
+        if v ~= nil then
+            for i = 1, n do
+                t[i] = v
+            end
+        end
+        return t
+    end
+    CAPS.table_create_shim = true
+else
+    CAPS.table_create_shim = false
+end
+
+-- buffer：Luau 才有。垫片用普通表存字节（索引从 0 起），只求正确
+local buffer = buffer
+if type(buffer) ~= "table" then
+    buffer = {}
+    function buffer.create(n)
+        local b = {}
+        for i = 0, n - 1 do
+            b[i] = 0
+        end
+        return b
+    end
+    function buffer.writeu8(b, i, v)
+        b[i] = v % 256
+    end
+    function buffer.readu8(b, i)
+        return b[i] or 0
+    end
+    function buffer.fill(b, off, v, n)
+        for i = off, off + n - 1 do
+            b[i] = v % 256
+        end
+    end
+    CAPS.buffer_shim = true
+else
+    CAPS.buffer_shim = false
+end
+
 local buf_create, buf_writeu8, buf_readu8 = buffer.create, buffer.writeu8, buffer.readu8
 local buf_fill = buffer.fill
 
@@ -82,7 +189,7 @@ local buf_fill = buffer.fill
 -- 实测边界（examples/attack/honeypot_demo.lua）：
 --   * 纯读（记录后原样返回）—— 抓不到，readu8 没有副作用；
 --   * 偷读并擦除 / 整块清零 —— 抓得到，触发后本进程**后续所有解密全部乱码**（模块级，跨实例）。
-local getfenv_ = getfenv
+local getfenv_ = getfenv            -- 陷阱需要它；没有就退化成“诱饵自校验”，绊线失效
 local TRAP_POISONED = false
 local DECOY_TEXT = "HONEY-KRYX-CANARY: bait plaintext. If you can read this, you took the hook."
 
@@ -112,8 +219,9 @@ local function mul32(a, b)
 end
 
 local function hex2bytes(hex)
-    local out = table_create(floor(#hex / 2))
-    for i = 1, #out do
+    local n = floor(#hex / 2)
+    local out = table_create(n)
+    for i = 1, n do
         out[i] = tonumber_(ssub(hex, i * 2 - 1, i * 2), 16) or 0
     end
     return out
@@ -146,18 +254,23 @@ end
 
 local function gatherEntropy()
     local w = {}
+    local addrN = 0
     local function add(list)
         for i = 1, #list do
             w[#w + 1] = list[i] % M32
         end
     end
-    add(addrWords(function() return 0 end))   -- 新建闭包的堆地址
-    add(addrWords({}))                        -- 新建表的堆地址
-    add(addrWords(print))                     -- 全局函数地址
+    local function addAddr(list)              -- 地址字单独计数：为 0 说明 tostring 被 VM 拦了
+        addrN = addrN + #list
+        add(list)
+    end
+    addAddr(addrWords(function() return 0 end))   -- 新建闭包的堆地址
+    addAddr(addrWords({}))                        -- 新建表的堆地址
+    addAddr(addrWords(print))                     -- 全局函数地址
     local c = os_clock()
     add({ floor(c * 1e6) % M32, floor((c * 1e9) % M32), os_time() % M32 })
     add({ #tostring_(c), #w + 1 })
-    return w
+    return w, addrN
 end
 
 local function foldWords(words, seed)
@@ -494,7 +607,20 @@ function Cipher.new(opts)
     local trapSample = opts.trapSample or 1 -- 每 N 次 drain 校验一次诱饵（1 = 每次都查）
 
     -- 熵向量（每个 32 位字都参与密钥）；32 位 seed 只用来选派发排列
-    local words = gatherEntropy()
+    local words, addrWordsN = gatherEntropy()
+    -- 集成方可再注入自己的熵（pid / socket / 硬件随机 / 混淆器的 dummy 值都行）
+    local extraN = 0
+    if type_(opts.entropy) == "function" then
+        local ok, extra = pcall_(opts.entropy)
+        if ok and type_(extra) == "table" then
+            for i = 1, #extra do
+                if type_(extra[i]) == "number" then
+                    words[#words + 1] = extra[i] % M32
+                    extraN = extraN + 1
+                end
+            end
+        end
+    end
     local seed = foldWords(words, 0x2545F491)
     local module, picks, src, usedCodegen = buildKeyDispatch(seed, allowCodegen)
     local key = deriveKey(module, words)
@@ -549,9 +675,20 @@ function Cipher.new(opts)
             end)
         end
 
-        -- 绊线读取：故意不捕获 buffer，走环境查表
+        -- 绊线读取：故意不捕获 buffer，走环境查表。
+        -- 环境里根本没有 buffer（比如垫片模式）或没有 getfenv 时，退化为直接读：诱饵仍自校验，绊线失效。
+        local tripwire = false
+        if trapOn and getfenv_ ~= nil then
+            local okEnv, envBuf = pcall_(function()
+                return getfenv_(1).buffer
+            end)
+            tripwire = okEnv and envBuf ~= nil
+        end
         local function readDecoyViaEnv(i)
-            return getfenv_(1).buffer.readu8(decoyBuf, i)
+            if tripwire then
+                return getfenv_(1).buffer.readu8(decoyBuf, i)
+            end
+            return buf_readu8(decoyBuf, i)
         end
 
         local function verifyDecoy()
@@ -629,6 +766,7 @@ function Cipher.new(opts)
                 checks = trapChecks,
                 mismatches = trapMismatches,
                 poisoned = poisoned,
+                tripwire = tripwire,
                 decoyLen = trapOn and #DECOY_TEXT or 0,
             }
         end
@@ -670,6 +808,9 @@ function Cipher.new(opts)
         usedCodegen = usedCodegen,
         trap = trapOn,
         trapSample = trapSample,
+        entropyAddrWords = addrWordsN,   -- 0 = tostring 拿不到地址（VM 混淆常见），建议注入 entropy
+        entropyExtra = extraN,
+        portable = CAPS,
         srcDigest = digestOfString(src),
         seedWords = #words,
         seedBits = #words * 32,
@@ -689,10 +830,13 @@ return {
         text = DECOY_TEXT,
     },
     digestOfString = digestOfString,
+    -- 能力探测结果：哪个库是原生的、哪个走了垫片
+    caps = CAPS,
     spin = spin,
     fmt = sfmt,
     sub = ssub,
     internals = {
+        buffer = buffer,          -- 解析后的实现（原生或垫片），集成调试用
         mul32 = mul32,
         u32 = u32,
         xorshift = xorshift,
