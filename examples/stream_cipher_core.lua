@@ -4,7 +4,7 @@
  examples/stream_cipher_core.lua —— 自定义流加密内核（Luau 0.735，库形态）
 ================================================================================
 
-定位：**独立的参考示例**，不接入混淆器、不被 src/ 引用、不参与 cargo 构建。
+定位：**独立的参考示例**。本分支已移除混淆器，这里不被任何构建流程引用。
       本文件只是库（无副作用，可直接 require）；演示入口是 examples/stream_cipher.lua，
       审计脚本是 examples/key_dispatch_audit.lua。
       运行示例：toolchains/bin/luau examples/stream_cipher.lua

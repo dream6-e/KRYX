@@ -1,6 +1,6 @@
 // examples/attack/keyderiv_bruteforce.c
 // -----------------------------------------------------------------------------
-// 仅用于评估 examples/stream_cipher 的密钥空间，不参与 cargo/CMake 构建。
+// 仅用于评估 examples/stream_cipher 的密钥空间；本分支没有构建系统，手动 gcc 即可。
 //
 // 它把「修复前」的密钥派生（key = f(32 位 seed)）1:1 移植到 C：
 //   * 当时（commit 337bbcb）与 Luau 侧逐字节一致：种子 0xbeef / 12345 / 0xdeadbeef /
