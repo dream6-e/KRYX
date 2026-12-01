@@ -3,7 +3,8 @@
 本分支只保留两块内容，混淆器（Rust 工程 / CLI / 测试语料 / 样例）已整棵移除：
 
 1. **Luau 参考运行时** —— Luau 0.735 + Lua 5.1.5，含一键部署与自检脚本；
-2. **自定义流加密示例** —— 运行期派发密钥 + 分量子增量解密 + 定时清空池，纯参考实现。
+2. **自定义流加密示例** —— 运行期派发密钥 + 分量子增量解密 + 定时清空池 + 抗同进程插桩，
+   纯参考实现。
 
 ## 一键部署
 
@@ -26,8 +27,9 @@ examples/
   stream_cipher_core.lua     加密内核（库形态，可 require）
   key_dispatch_audit.lua     密钥派发强度审计（熵源宽度 / 敏感性 / 枚举代价）
   entropy_probe.lua          跨进程熵采样（配合审计脚本）
-  attack/                    审计用的 C 移植（枚举 32 位种子的历史攻击）
-  流加密示例.md              设计、参数、强度评估（含实测数据）
+  attack/instrument_probe.lua 插桩面复核（同进程 9 条攻击，应全 BLOCKED）
+  attack/keyderiv_bruteforce.c 审计用的 C 移植（枚举 32 位种子的历史攻击）
+  流加密示例.md              设计、参数、强度评估、插桩面复核（含实测数据）
 Luau环境部署.md          运行时版本、验收、踩过的坑
 ```
 
@@ -36,6 +38,7 @@ Luau环境部署.md          运行时版本、验收、踩过的坑
 ```bash
 toolchains/bin/luau examples/stream_cipher.lua         # 跑加密示例
 toolchains/bin/luau examples/key_dispatch_audit.lua    # 审计密钥派发
+toolchains/bin/luau examples/attack/instrument_probe.lua  # 插桩面复核（9 条应全 BLOCKED）
 toolchains/bin/luau-compile --null  some.lua           # 编译校验
 toolchains/bin/luau-compile --text  some.lua           # 字节码反汇编
 toolchains/bin/luau-compile --binary some.lua > x.bin  # 二进制字节码

@@ -26,6 +26,11 @@
    哪个闭包由熵驱动的排列决定。源码里没有密钥、没有 S 盒，静态读代码得到的只能是算法
    骨架；而“同一个明文，两次运行密文不同”正是密钥必须实际运行才能得到的直接证据。
 
+6) 抗插桩：构造期与解密期都**不查全局**（原语在 require 时钉成 local，派发源码用参数注入），
+   所以 `getfenv(任一对外方法).buffer = 记录型代理` 这类同进程插桩拿不到字节；实测 9 条攻击
+   全 NO，见 examples/attack/instrument_probe.lua。注意这只挡 Luau 层插桩 —— 原生调试器
+   （gdb 断点 / 内存 dump / 改解释器）不在防御范围内。
+
 重要说明（别误用）：
   * 这不是密码学意义上的安全加密，没有经过任何证明；它是**混淆/拖延型**设计，
     目标是“让静态复现与批量脚本解密变贵”，不是抗密码分析。
@@ -53,6 +58,18 @@ local smatch = string.match
 local sfmt = string.format
 local M32 = 4294967296
 
+-- [加固] 运行期原语在 require 时就钉成 local：构造期与解密期都不再查全局。
+-- 于是 getfenv(任一对外方法).buffer = 记录型代理 这类同进程插桩什么都截不到。
+-- 实测见 examples/attack/instrument_probe.lua（9 条攻击全 NO）。
+local os_clock, os_time = os.clock, os.time
+local math_max = math.max
+local tonumber_, tostring_ = tonumber, tostring
+local type_, pcall_, error_, setmetatable_ = type, pcall, error, setmetatable
+local loadstring_ = loadstring
+local table_create, table_concat = table.create, table.concat
+local buf_create, buf_writeu8, buf_readu8 = buffer.create, buffer.writeu8, buffer.readu8
+local buf_fill = buffer.fill
+
 local function u32(x)
     return x % M32
 end
@@ -70,19 +87,19 @@ local function mul32(a, b)
 end
 
 local function hex2bytes(hex)
-    local out = table.create(floor(#hex / 2))
+    local out = table_create(floor(#hex / 2))
     for i = 1, #out do
-        out[i] = tonumber(ssub(hex, i * 2 - 1, i * 2), 16) or 0
+        out[i] = tonumber_(ssub(hex, i * 2 - 1, i * 2), 16) or 0
     end
     return out
 end
 
 local function bytes2hex(str)
-    local out = table.create(#str)
+    local out = table_create(#str)
     for i = 1, #str do
         out[i] = sfmt("%02x", sbyte(str, i))
     end
-    return table.concat(out)
+    return table_concat(out)
 end
 
 --------------------------------------------------------------------------------
@@ -92,11 +109,11 @@ end
 -- 受 ASLR 影响，每次运行都不同；tostring(表) 同理。这两个值不可能被静态预知，
 -- 也不可能在另一个进程里复现。
 local function addrWords(v)
-    local h = smatch(tostring(v) or "", "0x(%x+)")
+    local h = smatch(tostring_(v) or "", "0x(%x+)")
     local out = {}
     if h then
         for i = 1, #h, 8 do
-            out[#out + 1] = tonumber(ssub(h, i, i + 7), 16) or 0
+            out[#out + 1] = tonumber_(ssub(h, i, i + 7), 16) or 0
         end
     end
     return out
@@ -112,9 +129,9 @@ local function gatherEntropy()
     add(addrWords(function() return 0 end))   -- 新建闭包的堆地址
     add(addrWords({}))                        -- 新建表的堆地址
     add(addrWords(print))                     -- 全局函数地址
-    local c = os.clock()
-    add({ floor(c * 1e6) % M32, floor((c * 1e9) % M32), os.time() % M32 })
-    add({ #tostring(c), #w + 1 })
+    local c = os_clock()
+    add({ floor(c * 1e6) % M32, floor((c * 1e9) % M32), os_time() % M32 })
+    add({ #tostring_(c), #w + 1 })
     return w
 end
 
@@ -169,39 +186,40 @@ local LOCAL_MIXERS = {
 
 local function buildKeyDispatch(seed, allowCodegen)
     local rnd = xorshift(bxor(seed, 0xA5A5A5A5))
-    local picks = table.create(#MIXERS)
+    local picks = table_create(#MIXERS)
     for i = 1, #MIXERS do
         picks[i] = (rnd() % #MIXERS) + 1
     end
 
     local module, src, usedCodegen = nil, nil, false
-    if allowCodegen and type(loadstring) == "function" then
-        local parts = table.create(#MIXERS)
+    if allowCodegen and type_(loadstring_) == "function" then
+        local parts = table_create(#MIXERS)
         for i = 1, #MIXERS do
             parts[i] = sfmt("function(s, i) return %s end", MIXERS[picks[i]])
         end
-        src = "local bit32 = bit32\n"
-            .. "return function(mul32)\n"
+        -- 注意：loadstring 出来的 chunk 绑的是线程环境（getfenv(0) 可写），
+        -- 所以不能在里面写 `local bit32 = bit32`；改成把已捕获的 bit32 作为参数注入。
+        src = "return function(mul32, bit32)\n"
             .. "return {\n"
-            .. table.concat(parts, ",\n")
+            .. table_concat(parts, ",\n")
             .. "\n}\nend"
-        local ok, factory = pcall(loadstring, src)
-        if ok and type(factory) == "function" then
-            local ok2, built = pcall(function()
-                return factory()(mul32)
+        local ok, factory = pcall_(loadstring_, src)
+        if ok and type_(factory) == "function" then
+            local ok2, built = pcall_(function()
+                return factory()(mul32, bit32)
             end)
-            if ok2 and type(built) == "table" and #built == #MIXERS then
+            if ok2 and type_(built) == "table" and #built == #MIXERS then
                 module, usedCodegen = built, true
             end
         end
     end
 
     if not module then
-        module = table.create(#MIXERS)
+        module = table_create(#MIXERS)
         for i = 1, #MIXERS do
             module[i] = LOCAL_MIXERS[picks[i]]
         end
-        src = src or "(本地闭包回退，无 loadstring)"
+        src = src or "(本地闭包回退，无 loadstring_)"
     end
     return module, picks, src, usedCodegen
 end
@@ -215,7 +233,7 @@ end
 local function deriveKey(module, words)
     local nw = #words
     local s = 0
-    local key = table.create(32)
+    local key = table_create(32)
     for pass = 0, 3 do
         for i = 1, 32 do
             local f = module[(i - 1) % #module + 1]
@@ -244,7 +262,7 @@ end
 --------------------------------------------------------------------------------
 local function newSbox(key)
     local rnd = xorshift(foldWords(key, 0x1B873593))
-    local sbox = table.create(256)
+    local sbox = table_create(256)
     for i = 0, 255 do
         sbox[i] = i
     end
@@ -293,9 +311,9 @@ end
 -- 槽位 = buffer 里的一字节 + 一个 TTL 截止时间。任何池操作先 sweep：过期的槽
 -- 立即写 0 并置空，之后谁也拿不回来。容量 cap 刻意只够一个量子。
 local function newPool(cap, ttl)
-    local buf = buffer.create(cap)
-    local expireAt = table.create(cap, 0)
-    local live = table.create(cap, false)
+    local buf = buf_create(cap)
+    local expireAt = table_create(cap, 0)
+    local live = table_create(cap, false)
     local head, tail = 0, 0
     local stagedN, consumedN, wipedN = 0, 0, 0
 
@@ -304,7 +322,7 @@ local function newPool(cap, ttl)
     function pool.sweep(now)
         for i = 0, cap - 1 do
             if live[i] and expireAt[i] <= now then
-                buffer.writeu8(buf, i, 0)
+                buf_writeu8(buf, i, 0)
                 live[i] = false
                 wipedN = wipedN + 1
             end
@@ -326,7 +344,7 @@ local function newPool(cap, ttl)
         if live[head] then
             return false -- 池满：必须先消费或等它过期
         end
-        buffer.writeu8(buf, head, byte)
+        buf_writeu8(buf, head, byte)
         expireAt[head] = now + ttl
         live[head] = true
         head = (head + 1) % cap
@@ -340,8 +358,8 @@ local function newPool(cap, ttl)
         local consumed = 0
         while tail ~= head do
             if live[tail] then
-                sink(buffer.readu8(buf, tail))
-                buffer.writeu8(buf, tail, 0)
+                sink(buf_readu8(buf, tail))
+                buf_writeu8(buf, tail, 0)
                 live[tail] = false
                 consumed = consumed + 1
             end
@@ -352,7 +370,7 @@ local function newPool(cap, ttl)
     end
 
     function pool.wipeAll()
-        buffer.fill(buf, 0, 0, cap)
+        buf_fill(buf, 0, 0, cap)
         for i = 0, cap - 1 do
             live[i] = false
         end
@@ -400,8 +418,8 @@ local function digestOfString(str)
 end
 
 local function spin(seconds)
-    local t0 = os.clock()
-    while os.clock() - t0 < seconds do
+    local t0 = os_clock()
+    while os_clock() - t0 < seconds do
         -- 忙等：Luau 单线程，这里就是“定时器”的驱动方式
     end
 end
@@ -418,16 +436,16 @@ local GUARD_TOSTRING = function(name, tag)
 end
 
 local function sealedObject(api, label, tag)
-    return setmetatable({}, {
+    return setmetatable_({}, {
         __index = function(_, k)
             local m = api[k]
             if m then
                 return m
             end
-            error(sfmt("%s: 字段 '%s' 不可访问（状态在闭包里）", label, tostring(k)), 2)
+            error_(sfmt("%s: 字段 '%s' 不可访问（状态在闭包里）", label, tostring_(k)), 2)
         end,
         __newindex = function()
-            error(label .. " 是只读的", 2)
+            error_(label .. " 是只读的", 2)
         end,
         __tostring = GUARD_TOSTRING(label, tag),
         __metatable = "locked",
@@ -475,12 +493,12 @@ function Cipher.new(opts)
 
     function api.encrypt(_, plain)
         local st = newState(key)
-        local out = table.create(#plain)
+        local out = table_create(#plain)
         for i = 1, #plain do
             local ks = turn(st, sbox, key, roundsAt(i - 1))
             out[i] = sfmt("%02x", bxor(sbyte(plain, i), ks))
         end
-        return table.concat(out)
+        return table_concat(out)
     end
 
     function api.open(_, ctHex)
@@ -497,14 +515,14 @@ function Cipher.new(opts)
             if finished then
                 return false, "E_DONE"
             end
-            local now = os.clock()
+            local now = os_clock()
             pool.sweep(now)
             if pool.pending() > 0 then
                 return false, "E_BACKLOG" -- 上一批还没被消费/擦除，不许往下推进
             end
             if now - lastPump < interval then
-                spin(math.max(0, interval - (now - lastPump)))
-                now = os.clock()
+                spin(math_max(0, interval - (now - lastPump)))
+                now = os_clock()
             end
             lastPump = now
 
@@ -513,7 +531,7 @@ function Cipher.new(opts)
                 if cursor >= total then
                     break
                 end
-                local c = tonumber(ssub(ctHex, cursor * 2 + 1, cursor * 2 + 2), 16) or 0
+                local c = tonumber_(ssub(ctHex, cursor * 2 + 1, cursor * 2 + 2), 16) or 0
                 local ks = turn(st, sbox, key, roundsAt(cursor))
                 if not pool.stage(now, bxor(c, ks)) then
                     break
@@ -528,7 +546,7 @@ function Cipher.new(opts)
         end
 
         function methods.drain()
-            return pool.drain(os.clock(), feed)
+            return pool.drain(os_clock(), feed)
         end
 
         function methods.digest()
@@ -536,6 +554,8 @@ function Cipher.new(opts)
         end
 
         function methods.stats()
+            -- 查看也是一次池访问：先 sweep，别让“看一眼”变成给明文续命
+            pool.sweep(os_clock())
             local s = pool.stats()
             s.total = total
             s.cursor = cursor

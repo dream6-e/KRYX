@@ -244,6 +244,15 @@ if [[ -f $ROOT/examples/key_dispatch_audit.lua ]]; then
     fi
 fi
 
+if [[ -f $ROOT/examples/attack/instrument_probe.lua ]]; then
+    if (cd "$ROOT/examples/attack" && "$LUAU" instrument_probe.lua) >"$tmp/probe.out" 2>&1; then
+        say "插桩面 OK（examples/attack/instrument_probe.lua 九条攻击全 BLOCKED）"
+    else
+        tail -20 "$tmp/probe.out" >&2
+        die "examples/attack/instrument_probe.lua 自检失败（有插桩路径读到了明文）"
+    fi
+fi
+
 # ③-5 审计用 C 工具有 gcc 时最多编一下，确认还能跑（不执行枚举）
 if [[ -f $ROOT/examples/attack/keyderiv_bruteforce.c ]] && command -v gcc >/dev/null; then
     if gcc -O2 -pthread -o "$tmp/attack" "$ROOT/examples/attack/keyderiv_bruteforce.c" 2>"$tmp/gcc.err"; then
@@ -257,6 +266,7 @@ fi
 printf '\n[luau-env] 部署完成。用法示例：\n'
 printf '  %s examples/stream_cipher.lua       # 跑加密示例\n' "${LUAU#"$ROOT"/}"
 printf '  %s examples/key_dispatch_audit.lua  # 审计密钥派发强度\n' "${LUAU#"$ROOT"/}"
+printf '  %s examples/attack/instrument_probe.lua  # 插桩面复核（九条攻击应全 BLOCKED）\n' "${LUAU#"$ROOT"/}"
 printf '  %s --null   some.lua                # 只做编译校验\n' "${LUAUC#"$ROOT"/}"
 printf '  %s --text   some.lua | head         # 看字节码反汇编\n' "${LUAUC#"$ROOT"/}"
 printf '  %s --binary some.lua > out.bin      # 出二进制字节码\n' "${LUAUC#"$ROOT"/}"
