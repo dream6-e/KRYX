@@ -6,3 +6,4 @@ pub mod Serializer;
 pub mod AntiTamper;
 pub mod kx1;
 pub mod Sandbox;
+pub mod side_vm;
