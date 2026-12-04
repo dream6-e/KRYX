@@ -364,3 +364,23 @@ pub fn build_deep_stream(depth: usize) -> Vec<u8> {
     }
     out
 }
+
+/// 最小 chunk：无指令、无常量、无子节点、无 debug。
+/// 用来单独验证「读字节链 + 字段解析」是否正确（把工作栈问题隔离开）。
+pub fn build_minimal_stream() -> Vec<u8> {
+    let mut out = Vec::new();
+    write_string(&mut out, b"abc");
+    out.extend_from_slice(&7u32.to_le_bytes());    // ld
+    out.extend_from_slice(&9u32.to_le_bytes());    // lld
+    out.push(2);                                    // nups
+    out.push(1);                                    // numparams
+    out.push(0);                                    // is_vararg
+    out.push(3);                                    // maxstack
+    out.extend_from_slice(&0u32.to_le_bytes());     // 指令 0 条
+    out.extend_from_slice(&0u32.to_le_bytes());     // 常量 0 条
+    out.extend_from_slice(&0u32.to_le_bytes());     // 子节点 0 个
+    out.extend_from_slice(&0u32.to_le_bytes());     // 行号 0
+    out.extend_from_slice(&0u32.to_le_bytes());     // 局部 0
+    out.extend_from_slice(&0u32.to_le_bytes());     // 上值 0
+    out
+}

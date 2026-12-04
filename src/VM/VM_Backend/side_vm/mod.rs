@@ -16,6 +16,7 @@
 //! - [`emit`] —— 把分派器 + 字节码编成产物可用的 Lua 段（方案 §6 阶段 1.1）
 
 pub mod chunk_oracle;
+pub mod dec_chunk_ir;
 pub mod emit;
 pub mod interp;
 pub mod iter_chunk;
