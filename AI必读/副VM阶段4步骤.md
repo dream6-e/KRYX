@@ -8,7 +8,7 @@
 
 ## 0. 先纠正两个事实（本轮核实，影响全部后续判断）
 
-### 0.1 `side_vm` 目前**完全没有接入产物**
+### 0.1 `side_vm` 接入前的状态（**已修复，见 §6**）
 
 ```
 $ grep -rn "side_vm" --include=*.rs src/ | grep -v "^src/VM/VM_Backend/side_vm/"
@@ -18,8 +18,9 @@ $ grep -c "build_side_vm|side_vm::" src/VM/VM_Backend/Generator/impl_generator.r
 0
 ```
 
-`side_vm` 只有一个 `pub mod` 声明。`impl_generator.rs` 里没有任何调用。
-所以阶段 0/1/2/3 的产出**全部只活在单元测试里**，混淆产物里没有一行副 VM 代码。
+`side_vm` 当时只有一个 `pub mod` 声明。`impl_generator.rs` 里没有任何调用，
+阶段 0/1/2/3 的产出全部只活在单元测试里。
+**2026-11-18 已补上阶段 1.1–1.3 接线，见 §6。**
 
 《副VM拆分方案》§6 阶段 1 写的是「**1.1** `impl_generator.rs` 新增
 `build_side_vm(...) -> String`」，这一步从未做过。阶段 1 的验收条件
@@ -136,3 +137,60 @@ $ grep -c "build_side_vm|side_vm::" src/VM/VM_Backend/Generator/impl_generator.r
    - (b) 直接上 KX1 解密链（省一步，但出错时难定位）
 3. **是否接受体积上限突破 2%？** 9415 条指令的 KX1 字节码本身约 1.5 KB，
    加上分派器与线格式，实测可能到 3–4 KB。
+
+
+---
+
+## 6. 接线结果（2026-11-18 已完成 1.1–1.3）
+
+### 6.1 做了什么
+
+新增 `side_vm/emit.rs`：
+
+- `opcodes(&OpMap) -> OpCodes` —— 把操作码映射摊平。这段以前在三个测试文件里
+  各写一份，产物侧必须与它们一致，否则分派分支整体错位。
+- `selfcheck_program(&OpMap) -> Vec<u8>` —— `PUSHI 42; RET`。
+- `build_selfcheck_block(rng, map, out_var) -> String` —— 分派器源码 +
+  hex 字节码 + 常量池 + io 表 + `pcall` 执行，结果写进 `out_var`。
+
+`impl_generator.rs` 的 `parts` 数组最前面插入这一段（此时壳表字段还没定义，
+分派器也不引用它们，顺序上是安全的）。
+
+**自检失败不 `error()`**：方案 §6 阶段 2.3 的约束是「错就是错，不写 error()」。
+自检只把值记进变量，后续不消费，因此接入本身不引入任何新的崩溃路径。
+
+### 6.2 验收
+
+| 项 | 结果 |
+|---|---|
+| 产物里真的跑出 42 | `print("SIDEVMDIAG", out)` 实测输出 **42**（诊断已移除） |
+| `examples/print.lua` 产物 vs 源 | 逐字节一致 |
+| `test/roblox.lua` 产物 vs 源 | 逐字节一致 |
+| `cargo test --all-targets --release` | **138 passed**（新增 emit 自检测试） |
+| `tools/test-obfuscation.sh --ignore-timing --rounds 2` | **21/21 PASS** |
+
+### 6.3 体积代价（实测，非估算）
+
+自检段 **3,731 字符**，`print.lua` 产物 116,455 字符 → **3.20%**。
+
+方案 §5.3 的预算是「< 2%」，**已超出**。原因：分派器 30 条分支 + 11 个纯算术
+位运算辅助函数（方案要求不用宿主 `bit32`，全部自己实现）本身就占大头，
+而 `PUSHI 42; RET` 的字节码只有 6 字节。
+
+这笔开销是**一次性**的：后续把 KX1（9415 条指令）搬进去时，分派器与辅助函数
+不用再写一遍，只增加字节码体积。
+
+### 6.4 接入后观察到的副作用（均无害，但需要知道）
+
+- `type` 被 `Reshape` 提升成壳表字段（产物里是 `V.H`）。分派器里所有
+  `local` 变量名也都进了 `Names::shrink_once` 的压缩范围。
+- 自检变量被提升成壳表字段（产物里是 `Jq`），不再留在 `local` 作用域。
+
+两者都不影响语义，但说明**分派器源码不是原样进产物的**，后续接入 KX1 时
+要假定名字会变、全局直取会被改写。
+
+### 6.5 下一步
+
+阶段 4（`dec_chunk` + protos 工作栈）现在可以开工了：接线已有，
+`parts` 里加一段即可。但要注意 6.3 的体积已超预算，
+923 条指令的 `dec_chunk` 会继续推高。

@@ -707,7 +707,21 @@ impl Generator {
             global_strings = global_strings
         );
 
+        // ── 副 VM 接入点（方案 §6 阶段 1.1）────────────────────────────────
+        // 只跑 `PUSHI 42; RET` 的自检程序，结果记进一个变量，后续不消费。
+        // 目的是先把「字节码 → 分派器 → 返回值」这条链路在真实产物里跑通；
+        // 自检失败不 error()（方案 §6 阶段 2.3），所以不会引入新的崩溃路径。
+        //
+        // 放在 parts 最前：此时壳表字段还没定义，分派器也不引用它们。
+        let v_side_vm_ok = rng.name();
+        let mut side_vm_map_rng = GenRng::new(self.ctx.seed);
+        let side_vm_map = crate::VM::VM_Backend::side_vm::isa::OpMap::random(&mut side_vm_map_rng);
+        let block_side_vm = crate::VM::VM_Backend::side_vm::emit::build_selfcheck_block(
+            &mut rng, &side_vm_map, &v_side_vm_ok,
+        );
+
         let mut parts = vec![
+            block_side_vm,
             block_p_def,
             block_vm_core,
             block_packer_vars,
