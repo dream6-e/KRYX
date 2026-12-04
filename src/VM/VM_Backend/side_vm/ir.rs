@@ -274,9 +274,13 @@ impl Builder {
             self.release(m);
             return keep;
         }
+        // 把结果搬到 mark 处，**并把水位设为 mark+1**，
+        // 让结果那个槽继续被占用。只 release 到 mark 的话，下一次 alloc()
+        // 会立刻拿到同一个槽把结果覆盖成别的值（本工程踩过：后续读到 nil）。
         self.use_(keep);
         self.emit(Op::Store(m.watermark));
         self.release(m);
+        self.next.set(m.watermark + 1);
         Val(m.watermark)
     }
 

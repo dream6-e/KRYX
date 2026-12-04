@@ -171,7 +171,7 @@ pub fn build_dispatcher(codes: &OpCodes, rng: &mut GenRng) -> (String, String) {
          local {v_ix},{v_i},{v_b}={{}},0,1;
          while {v_b}<=#{v_code} do {v_i}={v_i}+1 {v_ix}[{v_i}]={v_b}
            local {v_oc}=string.byte({v_code},{v_b}) {v_b}={v_b}+1
-           if {v_oc}=={c}[1] or {v_oc}=={c}[2] or {v_oc}=={c}[26] or {v_oc}=={c}[27] or {v_oc}=={c}[28] or {v_oc}=={c}[29] or {v_oc}=={c}[30] then
+           if {v_oc}=={c}[1] or {v_oc}=={c}[2] or {v_oc}=={c}[26] or {v_oc}=={c}[27] or {v_oc}=={c}[28] or {v_oc}=={c}[29] then
              while true do local q=string.byte({v_code},{v_b}) {v_b}={v_b}+1 if not q or q<128 then break end end
            end
          end;

@@ -45,7 +45,15 @@ const OUT: u32 = 15;
 const IN: u32 = 16;
 const R_SLOT1: u32 = 17;
 const R_SLOT2: u32 = 18;
-const PERSISTENT: u32 = 20;
+/// `w` 构造段用的两个持久槽。
+///
+/// **必须持久**：`mx` / `blk+1` 是整段 `w1..w8` 共享的中间值，中间夹着多次
+/// `b.stmt()`（每条 w 写完都会回收临时槽），用临时槽会在第二条 w 之后被覆盖。
+/// 第 1 块里 `blk+1 == 1`，任何错误乘数都不影响结果，所以单块测试掩盖了这个 bug
+/// （本工程踩过：`n=49` 起第 2 块的 `w2` 用了 `kxE[6]` 而不是 `kxE[3]`）。
+const MX_SLOT: u32 = 19;
+const BLK1_SLOT: u32 = 20;
+const PERSISTENT: u32 = 22;
 
 // ---- 常量池 ----
 const KST_KW: u32 = 0;
@@ -224,11 +232,10 @@ pub fn kxb_rounds(b: &mut Builder, rounds: u32) {
 /// 栈输入：`cipher`（宿主压入的字节表，按 1..len 索引）
 /// 栈输出：解出的明文字节串
 pub fn build_kx1_decrypt(map: &OpMap) -> Vec<u8> {
-    build_kx1_decrypt_ex(map, false)
+    build_builder().encode(map)
 }
 
-/// `diag_w1` 为真时，跑完第一轮 kxB 就地返回 w[1]（诊断用，不进产物）。
-pub fn build_kx1_decrypt_ex(map: &OpMap, diag_w1: bool) -> Vec<u8> {
+fn build_builder() -> Builder {
     let mut b = Builder::new(PERSISTENT);
 
     // 输入 cipher 表由常量池传入（宿主不会给 VM 留栈上值）
@@ -282,13 +289,19 @@ pub fn build_kx1_decrypt_ex(map: &OpMap, diag_w1: bool) -> Vec<u8> {
     b.patch(over, over_at);
 
     // ---- 构造 w[1..8]（直接写进状态槽）----
-    // mx = (blk-1) % 8
+    // mx = (blk-1) % 8，landing 到持久槽：整段 w1..w8 都要用，中间有 stmt()
     let one = b.imm(1);
     let blkm1 = b.bin(Op::Sub, b.get(BLK), one);
     let mx = b.bin(Op::Mod, blkm1, b.imm(8));
-    // blk+1
+    b.set(MX_SLOT, mx);
+    b.stmt();
+    let mx = b.get(MX_SLOT);
+    // blk+1 同理
     let one = b.imm(1);
     let blk1 = b.bin(Op::Add, b.get(BLK), one);
+    b.set(BLK1_SLOT, blk1);
+    b.stmt();
+    let blk1 = b.get(BLK1_SLOT);
 
     // w1 = bxor(c0, mul(blk+1, kxE[mx+1]))
     let et = b.kst(KST_E);
@@ -408,7 +421,7 @@ pub fn build_kx1_decrypt_ex(map: &OpMap, diag_w1: bool) -> Vec<u8> {
     let joined = b.concat(o);
     b.ret(joined);
 
-    b.encode(map)
+    b
 }
 
 
@@ -723,10 +736,8 @@ mod tests {
         let nonce: u32 = 0x1234_5678;
         let key: Vec<u8> = (1..=24u8).map(|i| i.wrapping_mul(7).wrapping_add(3)).collect();
         let kw: [u32; 16] = crate::VM::VM_Backend::kx1::keywords(&key);
-        // 长度取 32 的整数倍 ±1，覆盖「块中途结束」的越界分支
-        // 单块范围（含第二块前半）全部逐字节一致。
-        // n>=64（第二块的 w[5..8] 展开）仍有偏差，见文件末尾 TODO。
-        for n in [1usize, 31, 32, 33, 40, 48] {
+        // 长度覆盖：单块、块中途结束、多块整数倍、多块+1。
+        for n in [1usize, 7, 31, 32, 33, 40, 48, 49, 50, 52, 56, 63, 64, 65, 96, 100, 129, 255] {
             let cipher: Vec<u8> = (0..n).map(|i| (i * 7 + 13) as u8).collect();
             let expect = host_authoritative(&cipher, nonce, &key);
 
