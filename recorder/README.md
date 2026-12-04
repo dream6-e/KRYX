@@ -251,6 +251,10 @@ CALL  game.HttpGet(game, "hxxps://raw.githubusercontent[.]com/454244513/WindUIFi
 任何一位答错 → 解密密钥错位 → `table overflow`（Luau MAXSIZE 保护，自毁，deterministic）。
 探针全部答对 → 密钥流自洽，明文 URL 出现在 `game.HttpGet(...)` 的参数里。
 
+**远端载荷现状（2026-12-05 实测）**：`raw.githubusercontent.com` 出站 TLS 被中断（000/SSL_ERROR_SYSCALL）；
+`api.github.com`、`codeload.github.com`、`github.com 网页` 对 `454244513/WindUIFix` 一律 404
+（仓库已不存在 / 已下架），`gh` 与 GraphQL 同样 Not Found。**真实 main.lua 当前不可获取**。
+
 **`--http-response` 假请求实验（2026-12-04 新增能力）**：
 注入自写假载荷（stub GUI library）后，完整走完下载→loadstring→执行链路：
 
@@ -269,6 +273,31 @@ ENVLOG_DUMP=/tmp/dump.lua \
 `Section.Tab.Section` → `Paragraph` → `game.GetService(game, "Players")` →
 `….LocalPlayer.UserId` → 拼接 `"rbxthumb://type=AvatarHeadShot&id=<UserId>"`（本地玩家头像 URL，
 疑似 GUI 中展示头像/绑定账号）。
+
+**roblox 画像补全（2026-12-05 新增，Voltils 样本绕过实战）**：
+- `typeof(x)`：代理按路径推断 Roblox 类名（`GetMouseLocation`→Vector2、`Vector3/CFrame/Ray/…`），其余 userdata→`Instance`；
+- `task` 真实表：`wait(n)`（pump 帧事件后返回 n）、`spawn/defer/delay/cancel`（登记回调，收尾触发一次）；
+- **帧事件泵（PUMP）**：`task.wait` 时对已 `:Connect` 的 `RenderStepped/Heartbeat/Stepped` 闭包泉涌 deltaTime=0.016
+  （预算 48 次；`isFrameEvent` 按 owner 串匹配）——Voltils 用“帧是否推进”做环境判定；
+- `warn`（记录 WARN 事件）、`newcclosure`（返回本体）、`isexecutorclosure/islclosure` → true、
+  `iscclosure` → false、`is_synapse_function` → false、`getthreadidentity` → 2、`crypt.base64encode/decode`；
+- `ENVLOG_E_MISS=1`：诊断开关，只记录 `getfenv()` 快照缺失键（`E_MISS` 事件）并返回 nil，**不改变语义**（定位外部依赖缺口用）。
+
+**Voltils 样本实录（2026-12-05，用户确认源码 `print(67)`）**：stock 早退（GetService）；
+`--roblox` 依次死在 `game.HttpGet`（需 function 型）→ `RenderStepped` 未泵帧 → `MouseLocation is not Vector2`
+→ 三扇门逐一用上述能力+类型化 mock 推开，最终 **`PRINT print(67)`，DONE status=0，零外联/零 loadstring**，
+判定样本即为 `print(67)` 的混淆壳。
+
+**`--no-exec`（只报错不运行，2026-12-05 新增）**：`loadstring`/`load` 收到源码后只记录、
+`ENVLOG_DUMP` 落盘，然后按 stock 编译失败语义返回 `nil, err`（**不编译、不执行**）。
+配合 `--http-response` 即可“记录源码但绝不运行载荷”：
+
+```sh
+ENVLOG_DUMP=/tmp/dump.lua ./envlog --roblox --no-exec --http-response /path/to/payload.lua \
+  --mock 'game=objx:…' --mock 'Enum=objx:Material,Font,Tokens,FontStyle' out-1.lua
+# → HTTP_GET 事件记录明文 URL；ENVLOG_DUMP 文件与注入内容逐字节一致；载荷零执行（无 PRINT/GUI 事件）
+```
+（不带 `--no-exec` 时，`--http-response` 注入的内容会像旧流程一样被 loadstring **真实执行**。）
 
 **链路闭环（2026-12-05，match mock 之后）**：`HttpGet` → `loadstring` → `CreateWindow` → `EditOpenButton` → `Tag`
 → `Section`×2 → `Tab`×2 → `SelectTab(win, 1)` → `Paragraph` → `GetService("Players")` →

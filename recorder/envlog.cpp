@@ -32,6 +32,7 @@
 static FILE* g_jsonl = nullptr;
 static bool g_quiet = false;
 static bool g_verbose = false;
+static bool g_noExec = false;   // --no-exec：loadstring/load 只记录源码并报错，不编译不执行
 static bool g_callbacks = true;
 static long g_seq = 0;
 static int g_varCounter = 0;      // vN 临时变量计数
@@ -1042,6 +1043,130 @@ static int recGetEnvFn(lua_State* L) {
     lua_getref(L, g_envSnapshotRef);
     return 1;
 }
+// Roblox 执行器生态 executor API：getthreadidentity() → 2（本地脚本身份）
+static int recGetThreadIdentity(lua_State* L) {
+    lua_pushinteger(L, 2);
+    if (g_verbose) logEvent("CALL", "getthreadidentity() => 2");
+    return 1;
+}
+
+// Roblox 执行器生态 crypt 库：标准 base64 编解码（Voltils 常用 crypt.base64decode 解密字符串）
+static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static int recBase64Encode(lua_State* L) {
+    size_t n = 0;
+    const char* s = luaL_checklstring(L, 1, &n);
+    std::string out;
+    for (size_t i = 0; i < n; i += 3) {
+        unsigned v = ((unsigned char)s[i] << 16) | ((i + 1 < n ? (unsigned char)s[i + 1] : 0) << 8) | (i + 2 < n ? (unsigned char)s[i + 2] : 0);
+        out += kB64[(v >> 18) & 63];
+        out += kB64[(v >> 12) & 63];
+        out += (i + 1 < n) ? kB64[(v >> 6) & 63] : '=';
+        out += (i + 2 < n) ? kB64[v & 63] : '=';
+    }
+    lua_pushlstring(L, out.data(), out.size());
+    if (g_verbose) logEvent("CALL", "crypt.base64encode(...)");
+    return 1;
+}
+static int recBase64Decode(lua_State* L) {
+    size_t n = 0;
+    const char* s = luaL_checklstring(L, 1, &n);
+    std::string out;
+    int val = 0, bits = -8;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (c == '=' || c == '\n' || c == '\r' || c == ' ') continue;
+        const char* p = strchr(kB64, c);
+        if (!p) continue;
+        val = (val << 6) | (int)(p - kB64);
+        bits += 6;
+        if (bits >= 0) { out += (char)((val >> bits) & 0xFF); bits -= 8; }
+    }
+    lua_pushlstring(L, out.data(), out.size());
+    if (g_verbose) logEvent("CALL", "crypt.base64decode(...)");
+    return 1;
+}
+
+// 诊断：getfenv 快照（E）缺失键记录——ENVLOG_E_MISS=1 时只记录+返回 nil，不改变语义
+static int recSnapshotMiss(lua_State* L) {
+    const char* key = lua_tostring(L, 2);
+    if (getenv("ENVLOG_E_MISS")) logEvent("E_MISS", key ? std::string(key) : std::string("<non-string>"));
+    lua_pushnil(L);
+    return 1;
+}
+
+// Roblox 全局 warn(...)：记录并吞掉
+static int recWarn(lua_State* L) {
+    int n = lua_gettop(L);
+    std::string msg;
+    for (int i = 1; i <= n; i++) { if (i > 1) msg += "\t"; msg += renderValue(L, i); }
+    logEvent("WARN", msg);
+    return 0;
+}
+// Roblox 执行器 API newcclosure(fn)：返回本体函数（执行器语义≈但 identity 足够）
+static int recNewCClosure(lua_State* L) {
+    if (lua_type(L, 1) != LUA_TFUNCTION) luaL_error(L, "newcclosure: function expected");
+    lua_pushvalue(L, 1);
+    if (g_verbose) logEvent("CALL", "newcclosure(...) => function");
+    return 1;
+}
+
+// Roblox 专属全局 typeof：返回 Roblox 类型名（本记录器把全部代理近似为 Instance）
+static int recTypeOf(lua_State* L) {
+    int t = lua_type(L, 1);
+    const char* s;
+    switch (t) {
+        case LUA_TUSERDATA: {  // 按代理路径推断 Roblox 类名
+            std::string low = pathOfStack(L, 1);
+            toLowerStr(low);
+            static const std::pair<const char*, const char*> kMap[] = {
+                {"getmouselocation", "Vector2"}, {"mouselocation", "Vector2"},
+                {"vector3", "Vector3"}, {"vector2", "Vector2"},
+                {"cframe", "CFrame"},  {"raycast", "RaycastResult"},
+                {"ray", "Ray"},       {"numbersequence", "NumberSequence"},
+                {"numberrange", "NumberRange"}, {"colorsequence", "ColorSequence"},
+                {"color3", "Color3"}, {"udim2", "UDim2"}, {"udim", "UDim"},
+                {"brickcolor", "BrickColor"},   {"font", "Font"},
+                {"tweeninfo", "TweenInfo"},     {"region3", "Region3"},
+                {"rect", "Rect"},               {"instance", "Instance"},
+            };
+            s = "Instance";
+            for (const auto& kv : kMap) {
+                if (low.find(kv.first) != std::string::npos) { s = kv.second; break; }
+            }
+            break; }
+        case LUA_TFUNCTION:  s = "function"; break;
+        case LUA_TTABLE:     s = "table";    break;
+        case LUA_TNUMBER:    s = "number";   break;
+        case LUA_TSTRING:    s = "string";   break;
+        case LUA_TBOOLEAN:   s = "boolean";  break;
+        case LUA_TNIL:       s = "nil";      break;
+        case LUA_TTHREAD:    s = "thread";   break;
+        default:             s = lua_typename(L, t);
+    }
+    lua_pushstring(L, s);
+    if (g_verbose) logEvent("CALL", std::string("typeof(") + renderValue(L, 1) + ") => " + s);
+    return 1;
+}
+
+// 执行器闭包判断：isexecutorclosure/islclosure → true；iscclosure → false；is_synapse_function → false
+static int recIsExecClosure(lua_State* L) {
+    logEvent("CALL", "isexecutorclosure(" + renderArgs(L, 1, lua_gettop(L)) + ") => true");
+    lua_pushboolean(L, 1);
+    return 1;
+}
+static int recIsLuaClosure(lua_State* L) {
+    lua_pushboolean(L, 1);
+    return 1;
+}
+static int recIsCClosure(lua_State* L) {
+    lua_pushboolean(L, 0);
+    return 1;
+}
+static int recIsSynapseFn(lua_State* L) {
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
 // 已知外部世界根对象（Roblox / Exploit 生态）——自动实体化为通用代理
 static bool isKnownExternalRoot(const char* key) {
     static const char* roots[] = {
@@ -1245,6 +1370,86 @@ static void buildWrappedTable(lua_State* L, int origTableRef, const char* /*name
     lua_pop(L, 1);
 }
 
+// ==================== 事件泵（task.wait 触发帧事件） ====================
+// Roblox 每帧会调度 RenderStepped/Heartbeat/Stepped 回调；Voltils 用“帧是否推进”
+// 做环境判定。这里在 task.wait 时泵一次帧事件，模拟真实调度。
+static int g_pumpBudget = 48;
+
+static void pumpEventCallbacks(lua_State* L) {
+    if (g_pumpBudget <= 0) return;
+    regPushTable(L, kCallbacksKey);            // [.., callbacks]
+    int tbl = lua_gettop(L);
+    int n = (int)lua_objlen(L, tbl);
+    for (int i = 1; i <= n && g_pumpBudget > 0; i++) {
+        lua_rawgeti(L, tbl, i);                // [.., callbacks, fn]
+        if (!lua_isfunction(L, -1)) { lua_pop(L, 1); continue; }
+        int fn = lua_gettop(L);
+        regPushTable(L, kPathsKey);            // [.., callbacks, fn, paths]
+        lua_pushvalue(L, fn);
+        lua_rawget(L, -2);                     // [.., callbacks, fn, paths, owner]
+        size_t olen = 0;
+        const char* owner = lua_tolstring(L, -1, &olen);
+        std::string ownerStr = owner ? std::string(owner, olen) : std::string("");
+        lua_pop(L, 2);                         // 弹 owner 和 paths → [.., callbacks, fn]
+        std::string low = ownerStr;
+        toLowerStr(low);
+        bool isFrameEvent = low.find("renderstepped") != std::string::npos
+                         || low.find("heartbeat") != std::string::npos
+                         || low.find("stepped") != std::string::npos;
+        if (!isFrameEvent) { lua_pop(L, 1); continue; }
+        g_pumpBudget--;
+        logEvent("PUMP", ownerStr);
+        g_watchdog.startEpoch = nowSeconds();
+        g_watchdog.fired = false;
+        lua_pushnumber(L, 0.016);              // deltaTime（秒）
+        int status = lua_pcall(L, 1, 0, 0);
+        if (status != 0) {
+            std::string err = renderValue(L, -1);
+            logEvent("PUMP_ERROR", ownerStr + ": " + err);
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1);                             // 弹 callbacks
+}
+
+static int recTaskWait(lua_State* L) {
+    double t = lua_isnumber(L, 1) ? lua_tonumber(L, 1) : 0.03;
+    if (g_verbose) logEvent("CALL", "task.wait(" + std::to_string(t) + ")");
+    int pumps = (int)(t / 0.016) + 1;
+    if (pumps < 1) pumps = 1;
+    if (pumps > 4) pumps = 4;
+    for (int p = 0; p < pumps; p++) pumpEventCallbacks(L);
+    lua_pushnumber(L, t);                      // 返回等待的秒数（number）
+    return 1;
+}
+
+static int recTaskDelay(lua_State* L) {
+    double t = lua_isnumber(L, 1) ? lua_tonumber(L, 1) : 0.1;
+    std::string args = renderArgs(L, 2, lua_gettop(L));
+    logEvent("CALL", "task.delay(" + std::to_string(t) + ", " + args + ")");
+    registerCallbackArg(L, 2, "task.delay");   // 登记闭包，收尾时触发一次
+    return 0;
+}
+
+static int recTaskSpawn(lua_State* L) {
+    std::string args = renderArgs(L, 1, lua_gettop(L));
+    logEvent("CALL", "task.spawn(" + args + ")");
+    registerCallbackArg(L, 1, "task.spawn");
+    return 0;
+}
+
+static int recTaskDefer(lua_State* L) {
+    std::string args = renderArgs(L, 1, lua_gettop(L));
+    logEvent("CALL", "task.defer(" + args + ")");
+    registerCallbackArg(L, 1, "task.defer");
+    return 0;
+}
+
+static int recTaskCancel(lua_State* L) {
+    logEvent("CALL", "task.cancel(" + renderArgs(L, 1, lua_gettop(L)) + ")");
+    return 0;
+}
+
 // ==================== 回调自动触发 ====================
 static void fireCallbacks(lua_State* L) {
     if (g_callbackBudget <= 0) return;
@@ -1300,6 +1505,12 @@ static int recLoadString(lua_State* L) {
     if (!src) { luaL_error(L, "loadstring: string expected"); }
     std::string source(src, len);
     if (const char* dump = getenv("ENVLOG_DUMP")) { FILE* f = fopen(dump, "wb"); if (f) { fwrite(source.data(), 1, source.size(), f); fclose(f); } }
+    if (g_noExec) {  // 与 stock loadstring 编译失败语义一致：返回 nil + 错误信息（不抛错）
+        logEvent("LOADSTRING", "!blocked: 源码已记录（ENVLOG_DUMP 落盘），按 --no-exec 不编译不执行");
+        lua_pushnil(L);
+        lua_pushstring(L, "loadstring: execution blocked by --no-exec");
+        return 2;
+    }
     Luau::CompileOptions opts;
     opts.optimizationLevel = 1;
     opts.debugLevel = 1;
@@ -1326,6 +1537,13 @@ static int recLoad(lua_State* L) {
     std::string source(src, len);
     std::string bc;
     bool isBytecode = len >= 4 && (unsigned char)src[0] == 0x1B; // \27Luau / \27Lua 魔数
+    if (g_noExec) {
+        if (const char* dump = getenv("ENVLOG_DUMP")) { FILE* f = fopen(dump, "wb"); if (f) { fwrite(source.data(), 1, source.size(), f); fclose(f); } }
+        logEvent("LOAD", "!blocked: 源码已记录（ENVLOG_DUMP 落盘），按 --no-exec 不编译不执行");
+        lua_pushnil(L);
+        lua_pushstring(L, "load: execution blocked by --no-exec");
+        return 2;
+    }
     if (isBytecode) bc = source;
     else {
         Luau::CompileOptions opts;
@@ -1577,6 +1795,65 @@ static void setupEnvironment(lua_State* L) {
             lua_setfield(L, -2, name);
         }
     }
+    // task（Roblox 专属库）：仅 roblox/autovivify 画像注入真实 wait/delay/spawn/defer/cancel
+    if (g_persona >= 1) {
+        lua_pushvalue(L, E);
+        lua_newtable(L);
+        lua_pushcfunction(L, &recTaskWait, "task.wait");
+        lua_setfield(L, -2, "wait");
+        lua_pushcfunction(L, &recTaskDelay, "task.delay");
+        lua_setfield(L, -2, "delay");
+        lua_pushcfunction(L, &recTaskSpawn, "task.spawn");
+        lua_setfield(L, -2, "spawn");
+        lua_pushcfunction(L, &recTaskDefer, "task.defer");
+        lua_setfield(L, -2, "defer");
+        lua_pushcfunction(L, &recTaskCancel, "task.cancel");
+        lua_setfield(L, -2, "cancel");
+        lua_setfield(L, -2, "task");
+    }
+    // typeof（Roblox 专属全局）：仅 roblox/autovivify 画像注入
+    if (g_persona >= 1) {
+        lua_pushvalue(L, E);
+        lua_pushcfunction(L, &recTypeOf, "typeof");
+        lua_setfield(L, -2, "typeof");
+    }
+    // warn / newcclosure（Roblox 全局/执行器生态）：仅 roblox/autovivify 画像注入
+    if (g_persona >= 1) {
+        lua_pushvalue(L, E);
+        lua_pushcfunction(L, &recWarn, "warn");
+        lua_setfield(L, -2, "warn");
+        lua_pushvalue(L, E);
+        lua_pushcfunction(L, &recNewCClosure, "newcclosure");
+        lua_setfield(L, -2, "newcclosure");
+    }
+    // 执行器闭包判断（isexecutorclosure 等）：仅 roblox/autovivify 画像注入
+    if (g_persona >= 1) {
+        lua_pushvalue(L, E);
+        lua_pushcfunction(L, &recIsExecClosure, "isexecutorclosure");
+        lua_setfield(L, -2, "isexecutorclosure");
+        lua_pushvalue(L, E);
+        lua_pushcfunction(L, &recIsLuaClosure, "islclosure");
+        lua_setfield(L, -2, "islclosure");
+        lua_pushvalue(L, E);
+        lua_pushcfunction(L, &recIsCClosure, "iscclosure");
+        lua_setfield(L, -2, "iscclosure");
+        lua_pushvalue(L, E);
+        lua_pushcfunction(L, &recIsSynapseFn, "is_synapse_function");
+        lua_setfield(L, -2, "is_synapse_function");
+    }
+    // getthreadidentity / crypt（Roblox 执行器生态）：仅 roblox/autovivify 画像注入
+    if (g_persona >= 1) {
+        lua_pushvalue(L, E);
+        lua_pushcfunction(L, &recGetThreadIdentity, "getthreadidentity");
+        lua_setfield(L, -2, "getthreadidentity");
+        lua_pushvalue(L, E);
+        lua_newtable(L);
+        lua_pushcfunction(L, &recBase64Encode, "crypt.base64encode");
+        lua_setfield(L, -2, "base64encode");
+        lua_pushcfunction(L, &recBase64Decode, "crypt.base64decode");
+        lua_setfield(L, -2, "base64decode");
+        lua_setfield(L, -2, "crypt");
+    }
     // getgenv / getrenv（roblox 画像）：与 recIndex 返回同样的函数身份（记忆化）
     if (g_persona >= 1) {
         lua_pushvalue(L, E);
@@ -1611,6 +1888,14 @@ static void setupEnvironment(lua_State* L) {
     lua_pushvalue(L, E);
     lua_pushvalue(L, E);
     lua_setfield(L, -2, "_ENV");
+    if (getenv("ENVLOG_E_MISS")) {
+        lua_pushvalue(L, E);          // [.., E]
+        lua_newtable(L);              // [.., E, mt]
+        lua_pushcfunction(L, &recSnapshotMiss, "snapshot-miss");
+        lua_setfield(L, -2, "__index");
+        lua_setmetatable(L, -2);      // setmetatable(E, mt)（弹 mt）
+        lua_pop(L, 1);                // 弹掉 E 副本
+    }
     g_envSnapshotRef = lua_ref(L, E);
     lua_remove(L, E);                       // 移除 E
     lua_remove(L, origIdx);                 // 移除 orig
@@ -1641,7 +1926,7 @@ static void usage(const char* argv0) {
         "  --no-callbacks   不自动触发作为参数传入的闭包\n"
         "  --verbose        记录属性读取/算术等高噪音事件\n"
         "  --roblox         Roblox 画像：game/workspace/script 等实体化为代理，getgenv 生效\n"
-        "  --autovivify     所有未知全局都实体化为代理（信息最多，可能触发蜜罐）\n"
+        "  --autovivify     所有未知全局都实体化为代理（信息最多，可能触发蜜罐）\n"        "  --no-exec        loadstring/load 收到源码后只记录并 ENVLOG_DUMP 落盘，然后报错；不编译、不执行（只报错不运行）\n"
         "  --http-response PATH  伪造 HTTP(S) 请求：game:HttpGet 等返回该文件内容\n"
         "                   （样本随后 loadstring 该字符串，ENVLOG_DUMP 可落盘；注意转储的是注入的假内容）\n"
         "  --mock K=V       mock 一个全局（可多次）；V: nil|true|false|num:N|str:S|obj|obj:成员,...|objx:成员,...|fn:true|fn:false|fn:num:N\n"
@@ -1665,6 +1950,7 @@ int main(int argc, char** argv) {
         if (strcmp(a, "--no-jsonl") == 0) { jsonlPath = nullptr; continue; }
         if (strcmp(a, "--no-callbacks") == 0) { g_callbacks = false; continue; }
         if (strcmp(a, "--verbose") == 0) { g_verbose = true; continue; }
+        if (strcmp(a, "--no-exec") == 0) { g_noExec = true; continue; }
         if (strcmp(a, "--mock") == 0 && i + 1 < argc) { parseMockArg(argv[++i]); continue; }
         if (strcmp(a, "--autovivify") == 0) { g_persona = 2; continue; }
         if (strcmp(a, "--roblox") == 0) { g_persona = 1; continue; }
