@@ -176,6 +176,9 @@ fn main() {
 )
             };
 
+            // 风格通道（Luraph 样例模仿）：在压缩器/数字转换之后、写盘之前做纯文本语义保持变换
+            let final_code = kryvex_ob::VM::VM_Backend::StylePass::apply(&final_code);
+
             let mut file = match std::fs::File::create(&out_path) {
                 Ok(f) => f,
                 Err(e) => {

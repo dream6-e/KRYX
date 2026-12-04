@@ -22,7 +22,7 @@ fn convert_number_complex(num_str: &str, num_type: usize, rng: &mut StdRng) -> S
     }
 }
 
-fn find_string_and_comment_ranges(code: &str) -> Vec<(usize, usize)> {
+pub(crate) fn find_string_and_comment_ranges(code: &str) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let bytes = code.as_bytes();
     let len = bytes.len();
