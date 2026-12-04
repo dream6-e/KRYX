@@ -179,6 +179,7 @@ impl Generator {
         let var_a_arr = rng.name();
         let var_b_arr = rng.name();
         let var_c_arr = rng.name();
+        let var_recv = rng.name();
         let mut block_execute_def = String::new();
         block_execute_def.push_str(&format!("local function {}(chunk, env, upvals, ...) ", fn_execute));
         block_execute_def.push_str(&format!("local {} = function(...) return {}[{}]('#', ...) end; ", var_get_count, var_s, hex_select_idx));
@@ -187,13 +188,6 @@ impl Generator {
         block_execute_def.push_str(&format!("local {}, {}, {}, {}, {}, {}, {} = chunk.opcodes, chunk.a_arr, chunk.b_arr, chunk.c_arr, 1, {{}}, 0; ", var_opcodes, var_a_arr, var_b_arr, var_c_arr, var_pc, var_stk, var_top));
         block_execute_def.push_str(&format!("for _=1,chunk.numparams do {}[_-1] = {}[{}](_,...) end; ", var_stk, var_s, hex_select_idx));
         block_execute_def.push_str(&format!("local {} = {} - chunk.numparams; local {} = {{{}[{}](chunk.numparams + 1, ...)}}; ", var_varargs_len, var_L, var_varargs, var_s, hex_select_idx));
-        block_execute_def.push_str("while true do ");
-        block_execute_def.push_str(&format!("{} = true; ", var_state_flag));
-        block_execute_def.push_str(&format!("local op = {}[{}]; ", var_opcodes, var_pc));
-        block_execute_def.push_str(&format!("local inst_A = {}[{}]; ", var_a_arr, var_pc));
-        block_execute_def.push_str(&format!("local inst_B = {}[{}]; ", var_b_arr, var_pc));
-        block_execute_def.push_str(&format!("local inst_C = {}[{}]; ", var_c_arr, var_pc));
-        block_execute_def.push_str(&format!("{} = {} + 1; ", var_pc, var_pc));
         
         let cfg = OpcodeConfig { pc: var_pc.clone(), stk: var_stk.clone(), consts: "chunk.consts".to_string(), top: var_top.clone(), insts: var_insts.clone(), inst: var_inst.clone(), upvals: "upvals".to_string(), env: "env".to_string(), protos: "chunk.protos".to_string(), handlers: String::new(), varargs: var_varargs.clone(), varargs_len: var_varargs_len.clone(), virtual_closures: var_vc.clone(), builtin_reg: var_builtin_reg.clone() };
         let mut raw_handlers = Opcodes::generate_handlers(&mapped_opcodes, &cfg, self.ctx.seed).replace("execute(", &format!("{}(", fn_execute));
@@ -250,8 +244,70 @@ impl Generator {
         }
         handlers_list.sort_by_key(|h| h.0);
 
-        if !handlers_list.is_empty() { 
-            block_execute_def.push_str(&build_opcode_tree(&handlers_list, 0, handlers_list.len() - 1, "op", &keys, &mut rng)); 
+        // ---- Luraph 风格 handler 表化 ----
+        // 非 return 型 handler 移入状态表 {} 的字段函数（method），dispatch 叶子改用冒号调用；
+        // 方法体以闭包捕获 execute 的 pc/stk/top/chunk 等 upvalue，inst_A/B/C 作为形参传入。
+        // 含顶层 return 的 handler（RET/tailcall 等）保持内联，确保仍能直接退出 execute。
+        let mut handler_defs = String::new();
+        let mut method_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut dispatch_list: Vec<(u32, String)> = Vec::new();
+        // 多别名 opcode（实际使用 / builtin 槽）优先表化，方法数量设上限对齐样例 handler 表规模；
+        // 同一 body 的所有别名共享同一方法；含顶层 return 的 body 永不表化。
+        let mut multi_ops: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for grp in mapped_opcodes.iter() { if grp.len() > 1 { for &o in grp { multi_ops.insert(o); } } }
+        let mut uniq_codes: Vec<(u32, String, bool)> = Vec::new();
+        {
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for (op, code) in &handlers_list {
+                if seen.insert(code.clone()) { uniq_codes.push((*op, code.clone(), multi_ops.contains(op))); }
+            }
+            uniq_codes.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+        }
+        // 按别名总数累计选方法：累加到 METHOD_ALIAS_TARGET 为止（各文件 method_calls 归一化到样例区间）
+        let mut alias_cnt: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for (_op, code) in &handlers_list { *alias_cnt.entry(code.clone()).or_insert(0) += 1; }
+        const METHOD_ALIAS_TARGET: usize = 75;
+        let mut decide: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        let mut acc = 0usize;
+        for (op, code, multi) in &uniq_codes {
+            let _ = op;
+            if acc >= METHOD_ALIAS_TARGET { break; }
+            if *multi && !has_top_level_return(code) {
+                acc += alias_cnt.get(code).copied().unwrap_or(1);
+                decide.insert(code.clone(), true);
+            }
+        }
+        for (op, code) in &handlers_list {
+            if decide.get(code) == Some(&true) {
+                let mname = match method_names.get(code) {
+                    Some(n) => n.clone(),
+                    None => {
+                        let n = rng.name();
+                        handler_defs.push_str(&format!("{}.{n}=function(self,inst_A,inst_B,inst_C) local rk1, rk2; {code} end; ", var_recv, n = n, code = code));
+                        method_names.insert(code.clone(), n.clone());
+                        n
+                    }
+                };
+                let call = format!("{}:{m}(inst_A, inst_B, inst_C)", var_recv, m = mname);
+                // 少量叶子包进 repeat..until false 壳（break 立即退出，语义不变），对齐样例状态机形态
+                let leaf = if rng.range(0, 100) < 9 { format!("repeat {call} break; until false") } else { call };
+                dispatch_list.push((*op, leaf));
+            } else {
+                dispatch_list.push((*op, code.clone()));
+            }
+        }
+        block_execute_def.push_str(&format!("local {} = {{}}; ", var_recv));
+        block_execute_def.push_str(&handler_defs);
+        block_execute_def.push_str("while true do ");
+        block_execute_def.push_str(&format!("{} = true; ", var_state_flag));
+        block_execute_def.push_str(&format!("local op = {}[{}]; ", var_opcodes, var_pc));
+        block_execute_def.push_str(&format!("local inst_A = {}[{}]; ", var_a_arr, var_pc));
+        block_execute_def.push_str(&format!("local inst_B = {}[{}]; ", var_b_arr, var_pc));
+        block_execute_def.push_str(&format!("local inst_C = {}[{}]; ", var_c_arr, var_pc));
+        block_execute_def.push_str(&format!("{} = {} + 1; ", var_pc, var_pc));
+
+        if !dispatch_list.is_empty() {
+            block_execute_def.push_str(&build_opcode_tree(&dispatch_list, 0, dispatch_list.len() - 1, "op", &keys, &mut rng)); 
             block_execute_def.push_str(&format!(" end; {} = false; end; ", var_state_flag)); 
         } else { 
             let mut f = raw_handlers.replacen("elseif", "if", 1); 
@@ -530,4 +586,61 @@ impl Generator {
         out.push_str(&format!(" }}):{}()", fu));
         out
     }
+}
+
+/// 判断 handler 代码是否含"顶层 return"（即不属于任何嵌套 function 的 return）。
+/// 这类 handler 若被移入方法表，return 会退出方法而不是 execute，必须保持内联。
+/// 扫描时跳过字符串字面量与长字符串；用块栈跟踪 function/if/do/repeat 嵌套。
+fn has_top_level_return(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    let mut stack: Vec<u8> = Vec::new(); // 1=function 2=block(if/do) 3=repeat
+    let mut cur: Vec<u8> = Vec::new();
+    while i < bytes.len() {
+        let c = bytes[i];
+        // 跳过短字符串
+        if c == b'"' || c == b'\'' {
+            let q = c;
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' { i += 2; continue; }
+                if bytes[i] == q { i += 1; closed = true; break; }
+                i += 1;
+            }
+            if !closed { return true; } // 未闭合：保守视为含 return
+            continue;
+        }
+        // 跳过长字符串 [[ ... ]]
+        if c == b'[' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b']' && bytes[i + 1] == b']' { i += 2; closed = true; break; }
+                i += 1;
+            }
+            if !closed { return true; }
+            continue;
+        }
+        if c.is_ascii_alphanumeric() || c == b'_' {
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        if !cur.is_empty() {
+            let w = std::str::from_utf8(&cur).unwrap_or("");
+            match w {
+                "function" => stack.push(1),
+                "if" | "do" => stack.push(2),
+                "repeat" => stack.push(3),
+                "end" => { stack.pop(); }
+                "until" => { if stack.last() == Some(&3) { stack.pop(); } }
+                "return" => { if !stack.contains(&1) { return true; } }
+                _ => {}
+            }
+            cur.clear();
+        }
+        i += 1;
+    }
+    false
 }
