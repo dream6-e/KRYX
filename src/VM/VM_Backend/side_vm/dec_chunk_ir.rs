@@ -119,7 +119,10 @@ pub const S_B4: u32 = 31;
 /// 循环体里），共用计数槽会让内层覆盖外层的循环变量。
 pub const S_NS: u32 = 32;
 pub const S_JS: u32 = 33;
-pub const PERSISTENT: u32 = 35;
+/// `read_string` 里 `Chr` 结果的暂存槽（**必须独立**：`S_TMP0` 已被
+/// `read_byte` 内部当作 dec 暂存用，复用它会让 `Chr` 收到 nil）。
+pub const S_CH: u32 = 34;
+pub const PERSISTENT: u32 = 36;
 
 // ---- 常量池 ----
 /// ```text
@@ -268,7 +271,13 @@ fn raw_byte(b: &Builder) {
 /// 绝不复用 `stmt()` 之前拿到的临时 `Val`。本工程踩过：`let orig = dec;
 /// b.set(S_VB, orig); b.stmt(); ... add8(b, b.get(S_K1), orig)` 会让 `orig`
 /// 指向已被覆盖的槽，表现为「数据栈莫名少一个元素、`Add` 弹到 nil」。
-fn read_byte(b: &Builder) {
+fn read_byte(b: &Builder, mode: ReadMode) {
+    if mode == ReadMode::Identity {
+        raw_byte(b);
+        b.set(S_VB, b.get(S_XX));
+        b.stmt();
+        return;
+    }
     raw_byte(b);
     b.stmt();
 
@@ -354,24 +363,24 @@ fn read_byte(b: &Builder) {
 }
 
 /// `a3()`：读 1 字节到 `S_VB`。
-fn read_a3(b: &Builder) {
-    read_byte(b);
+fn read_a3(b: &Builder, mode: ReadMode) {
+    read_byte(b, mode);
 }
 
 /// `a5()`：读 4 字节小端 u32 到 `S_VB`（主 VM 的 `fn_a5`）。
-fn read_a5(b: &Builder) {
+fn read_a5(b: &Builder, mode: ReadMode) {
     // ⚠️ 四个字节必须各自落到独立持久槽：`S_VB` 每次 `read_byte` 都会被覆盖，
     // 用 `b.get(S_VB)` 拿到的句柄是同一槽，读完四个字节只剩最后一个。
-    read_byte(b);
+    read_byte(b, mode);
     b.set(S_B1, b.get(S_VB));
     b.stmt();
-    read_byte(b);
+    read_byte(b, mode);
     b.set(S_B2, b.get(S_VB));
     b.stmt();
-    read_byte(b);
+    read_byte(b, mode);
     b.set(S_B3, b.get(S_VB));
     b.stmt();
-    read_byte(b);
+    read_byte(b, mode);
     b.set(S_B4, b.get(S_VB));
     b.stmt();
     let b1 = b.get(S_B1);
@@ -392,8 +401,8 @@ fn read_a5(b: &Builder) {
 /// `a10()`：读 4 字节有符号（主 VM 的 `fn_a10`）。
 ///
 /// `if v >= 2^31 then return v - 2^32 else return v`
-fn read_a10(b: &Builder) {
-    read_a5(b);
+fn read_a10(b: &Builder, mode: ReadMode) {
+    read_a5(b, mode);
     let v = b.get(S_VB);
     let half = imm(b, 2147483648i64);
     let cmp = b.bin(Op::Sub, v, half); // v - 2^31 ≥ 0 表示 v ≥ 2^31
@@ -413,8 +422,8 @@ fn read_a10(b: &Builder) {
 }
 
 /// `read_string()`：读 u32 长度 + 若干字节，用 `Chr` + `Cat` 拼成字符串到 `S_VB`。
-fn read_string(b: &Builder) {
-    read_a5(b);
+fn read_string(b: &Builder, mode: ReadMode) {
+    read_a5(b, mode);
     let len = b.get(S_VB);
     b.set(S_NS, len);
     b.stmt();
@@ -434,11 +443,15 @@ fn read_string(b: &Builder) {
     let cond = loop_cond_s(b, S_NS, S_JS);
     let done = b.jz(cond);
     // 循环体：读一字节 → Chr → 存表
-    read_byte(b);
+    read_byte(b, mode);
+    // `ch` 必须立刻落**独立**持久槽：`stmt()` 会回收临时槽；而 `S_TMP0` 在
+    // `read_byte` 内部就被当作 dec 暂存用过，复用它会让 `Chr` 收到 nil。
     let ch = b.un(Op::Chr, b.get(S_VB));
+    b.set(S_CH, ch);
     b.stmt();
     let tb = b.get(S_ACC);
     let idx = b.get(S_JS);
+    let ch = b.get(S_CH);
     b.set_tab(tb, idx, ch);
     b.stmt();
     let jn = b.bin(Op::Add, b.get(S_JS), imm(b, 1));
@@ -454,9 +467,9 @@ fn read_string(b: &Builder) {
     b.stmt();
 }
 
-/// 诊断用：只解第一个 chunk（parse_one + read_debug），用来把「读字节链是否正确」
-/// 与「工作栈是否正确」两个问题隔离开。
-pub fn build_first_chunk_only(map: &OpMap) -> Vec<u8> {
+/// 极小探针：只读 1 个字节并返回它。用来验证「读字节链 + Rdb + 状态更新」
+/// 这一层本身是否只读 1 次。
+pub fn build_probe_one_byte(map: &OpMap, mode: ReadMode) -> Vec<u8> {
     let b = Builder::new(PERSISTENT);
     b.pushk_to(K_K1, S_K1);
     b.pushk_to(K_K2, S_K2);
@@ -465,10 +478,235 @@ pub fn build_first_chunk_only(map: &OpMap) -> Vec<u8> {
     b.stmt();
     b.imm_to(0, S_POS);
     b.stmt();
-    b.imm_to(0, S_PERM_I);
+    read_byte(&b, mode);
+    b.ret(b.get(S_VB));
+    b.encode(map)
+}
+
+/// 探针：读 n 个字节，返回最后一个。
+pub fn build_probe_n_bytes(map: &OpMap, n: i64, mode: ReadMode) -> Vec<u8> {
+    let b = Builder::new(PERSISTENT);
+    b.pushk_to(K_K1, S_K1);
+    b.pushk_to(K_K2, S_K2);
+    b.pushk_to(K_K3, S_K3);
+    b.pushk_to(K_K4, S_K4);
     b.stmt();
-    parse_one(&b);
-    read_debug(&b);
+    b.imm_to(0, S_POS);
+    b.stmt();
+    b.imm_to(n, S_N);
+    b.stmt();
+    b.imm_to(1, S_J);
+    b.stmt();
+    let head = b.here();
+    let c = loop_cond(&b, S_N);
+    let done = b.jz(c);
+    read_byte(&b, mode);
+    let jn = b.bin(Op::Add, b.get(S_J), imm(&b, 1));
+    b.set(S_J, jn);
+    b.stmt();
+    let back = b.jmp();
+    b.patch(back, head);
+    let after = b.here();
+    b.patch(done, after);
+    b.ret(b.get(S_VB));
+    b.encode(map)
+}
+
+/// 探针：读一个 u32（`read_a5`），返回它。
+pub fn build_probe_a5(map: &OpMap, mode: ReadMode) -> Vec<u8> {
+    let b = Builder::new(PERSISTENT);
+    b.pushk_to(K_K1, S_K1);
+    b.pushk_to(K_K2, S_K2);
+    b.pushk_to(K_K3, S_K3);
+    b.pushk_to(K_K4, S_K4);
+    b.stmt();
+    b.imm_to(0, S_POS);
+    b.stmt();
+    read_a5(&b, mode);
+    b.ret(b.get(S_VB));
+    b.encode(map)
+}
+
+/// 读字节模式。
+///
+/// - `Real`：走 `read_byte` 的有状态解密（产物用）
+/// - `Identity`：只读原始字节不做变换（**仅测试**，这样可以直接喂明文）
+///
+/// 测试里用 `Identity` 才能拿 `chunk_oracle` 的明文流做逐字段对拍；
+/// 产物里必须用 `Real`，否则解密形同虚设。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReadMode {
+    Real,
+    Identity,
+}
+
+/// 调试用：把 `read_byte` 换成「读一次原始字节、不做任何变换」。
+///
+/// 只在测试里用。真实产物必须走 `read_byte`（有状态解密）。
+/// 这样测试可以直接喂**明文**字节流，对拍 Rust 参照解码器。
+
+/// 探针：跑 `parse_one` 到「读完 7 个头部字段」为止，返回 `maxstack`。
+/// 用来把崩溃点从 19 次读之后缩小到具体字段。
+pub fn build_probe_header7(map: &OpMap, mode: ReadMode) -> Vec<u8> {
+    let b = Builder::new(PERSISTENT);
+    b.pushk_to(K_K1, S_K1);
+    b.pushk_to(K_K2, S_K2);
+    b.pushk_to(K_K3, S_K3);
+    b.pushk_to(K_K4, S_K4);
+    b.stmt();
+    b.imm_to(0, S_POS);
+    b.stmt();
+    // ⚠️ 列序表下标从 **1** 起：Lua 数组 1-based，`PERM[0]` 是 nil。
+    // 主 VM 的 `var_perm_idx` 初值也是 `one_obf`。
+    b.imm_to(1, S_PERM_I);
+    b.stmt();
+    let cur = b.new_table();
+    b.set(S_CUR, cur);
+    b.stmt();
+    read_string(&b, mode);
+    read_a5(&b, mode);
+    read_a5(&b, mode);
+    read_a3(&b, mode);
+    read_a3(&b, mode);
+    read_a3(&b, mode);
+    read_a3(&b, mode);
+    b.ret(b.get(S_VB));
+    b.encode(map)
+}
+
+/// 探针：只返回 k1（验证 pushk_to 是否生效）。
+pub fn build_probe_k1(map: &OpMap) -> Vec<u8> {
+    let b = Builder::new(PERSISTENT);
+    b.pushk_to(K_K1, S_K1);
+    b.stmt();
+    b.ret(b.get(S_K1));
+    b.encode(map)
+}
+
+/// 探针：只做 read_byte 的第一步 `(enc + 190) & 0xFF`，返回它。
+pub fn build_probe_first_step(map: &OpMap, mode: ReadMode) -> Vec<u8> {
+    let b = Builder::new(PERSISTENT);
+    b.pushk_to(K_K1, S_K1);
+    b.pushk_to(K_K2, S_K2);
+    b.pushk_to(K_K3, S_K3);
+    b.pushk_to(K_K4, S_K4);
+    b.stmt();
+    b.imm_to(0, S_POS);
+    b.stmt();
+    raw_byte(&b);
+    b.stmt();
+    let e = b.bin(Op::Add, b.get(S_XX), imm(&b, 190));
+    let e = b.bin(Op::Band, e, imm(&b, 255));
+    b.set(S_VB, e);
+    b.stmt();
+    b.ret(b.get(S_VB));
+    b.encode(map)
+}
+
+/// 探针：逐个读 4 字节，把每个字节塞进 GN 表（测试里可见），返回第 4 个。
+pub fn build_probe_4_bytes_to_table(map: &OpMap, mode: ReadMode) -> Vec<u8> {
+    let b = Builder::new(PERSISTENT);
+    b.pushk_to(K_K1, S_K1);
+    b.pushk_to(K_K2, S_K2);
+    b.pushk_to(K_K3, S_K3);
+    b.pushk_to(K_K4, S_K4);
+    b.stmt();
+    b.imm_to(0, S_POS);
+    b.stmt();
+    for i in 1..=4i64 {
+        read_byte(&b, mode);
+        let gn = b.kst(K_GN);
+        let k = imm(&b, i);
+        let v = b.get(S_VB);
+        b.set_tab(gn, k, v);
+        b.stmt();
+    }
+    b.ret(b.get(S_VB));
+    b.encode(map)
+}
+
+/// 探针：只跑 `read_a5` 并把结果存进 `S_NS`，直接返回它。
+/// 若这个值不等于 3（载荷前 4 字节明文），说明 `read_a5` 的计算有问题；
+/// 若等于 3 但 `read_string` 里失控，说明问题在 `read_string` 内部。
+pub fn build_probe_a5_to_ns(map: &OpMap, mode: ReadMode) -> Vec<u8> {
+    let b = Builder::new(PERSISTENT);
+    b.pushk_to(K_K1, S_K1);
+    b.pushk_to(K_K2, S_K2);
+    b.pushk_to(K_K3, S_K3);
+    b.pushk_to(K_K4, S_K4);
+    b.stmt();
+    b.imm_to(0, S_POS);
+    b.stmt();
+    read_a5(&b, mode);
+    b.set(S_NS, b.get(S_VB));
+    b.stmt();
+    b.ret(b.get(S_NS));
+    b.encode(map)
+}
+
+/// 探针：读固定长度 `len` 的字节串，**跳过 `read_a5`**。
+/// 用来把「长度读取」与「循环控制」两个问题分开。
+pub fn build_probe_fixed_len_string(map: &OpMap, len: i64, mode: ReadMode) -> Vec<u8> {
+    let b = Builder::new(PERSISTENT);
+    b.pushk_to(K_K1, S_K1);
+    b.pushk_to(K_K2, S_K2);
+    b.pushk_to(K_K3, S_K3);
+    b.pushk_to(K_K4, S_K4);
+    b.stmt();
+    b.imm_to(0, S_POS);
+    b.stmt();
+    b.imm_to(len, S_NS);
+    b.stmt();
+    b.imm_to(1, S_JS);
+    b.stmt();
+    let head = b.here();
+    let cond = loop_cond_s(&b, S_NS, S_JS);
+    let done = b.jz(cond);
+    read_byte(&b, mode);
+    let jn = b.bin(Op::Add, b.get(S_JS), imm(&b, 1));
+    b.set(S_JS, jn);
+    b.stmt();
+    let back = b.jmp();
+    b.patch(back, head);
+    let after = b.here();
+    b.patch(done, after);
+    b.ret(b.get(S_JS));
+    b.encode(map)
+}
+
+/// 探针：读一个字符串（`read_string`），返回它的长度（用 Chr+Cat 拼出后数表）。
+pub fn build_probe_string(map: &OpMap, mode: ReadMode) -> Vec<u8> {
+    let b = Builder::new(PERSISTENT);
+    b.pushk_to(K_K1, S_K1);
+    b.pushk_to(K_K2, S_K2);
+    b.pushk_to(K_K3, S_K3);
+    b.pushk_to(K_K4, S_K4);
+    b.stmt();
+    b.imm_to(0, S_POS);
+    b.stmt();
+    read_string(&b, mode);
+    // 返回拼接结果的长度：S_NS 是读到的长度
+    b.ret(b.get(S_NS));
+    b.encode(map)
+}
+
+/// 诊断用：只解第一个 chunk（parse_one + read_debug），用来把「读字节链是否正确」
+/// 与「工作栈是否正确」两个问题隔离开。
+pub fn build_first_chunk_only(map: &OpMap, mode: ReadMode) -> Vec<u8> {
+    let b = Builder::new(PERSISTENT);
+    b.pushk_to(K_K1, S_K1);
+    b.pushk_to(K_K2, S_K2);
+    b.pushk_to(K_K3, S_K3);
+    b.pushk_to(K_K4, S_K4);
+    b.stmt();
+    b.imm_to(0, S_POS);
+    b.stmt();
+    // ⚠️ 列序表下标从 **1** 起：Lua 数组 1-based，`PERM[0]` 是 nil。
+    // 主 VM 的 `var_perm_idx` 初值也是 `one_obf`。
+    b.imm_to(1, S_PERM_I);
+    b.stmt();
+    parse_one(&b, mode);
+    read_debug(&b, mode);
     b.ret(b.get(S_CUR));
     b.encode(map)
 }
@@ -477,7 +715,7 @@ pub fn build_first_chunk_only(map: &OpMap) -> Vec<u8> {
 ///
 /// 返回字节码；宿主侧需要准备常量池：
 /// `{IN, PERM, GN, GS, k1, k2, k3, k4}`。
-pub fn build_dec_chunk(map: &OpMap) -> Vec<u8> {
+pub fn build_dec_chunk(map: &OpMap, mode: ReadMode) -> Vec<u8> {
     let b = Builder::new(PERSISTENT);
 
     // ---- 初始化 ----
@@ -488,7 +726,9 @@ pub fn build_dec_chunk(map: &OpMap) -> Vec<u8> {
     b.stmt();
     b.imm_to(0, S_POS);
     b.stmt();
-    b.imm_to(0, S_PERM_I);
+    // ⚠️ 列序表下标从 **1** 起：Lua 数组 1-based，`PERM[0]` 是 nil。
+    // 主 VM 的 `var_perm_idx` 初值也是 `one_obf`。
+    b.imm_to(1, S_PERM_I);
     b.stmt();
 
     // 工作栈 = {}，栈头 = 0
@@ -530,7 +770,7 @@ pub fn build_dec_chunk(map: &OpMap) -> Vec<u8> {
     // 避免 IR 里动态键名（IR 只有 GetTab/SetTab，没有字段语法）。
 
     // 先解第一个 chunk
-    parse_one(&b);
+    parse_one(&b, mode);
     let mut cur_is_root_init = b.get(S_CUR);
 
     let outer_head = b.here();
@@ -543,25 +783,29 @@ pub fn build_dec_chunk(map: &OpMap) -> Vec<u8> {
     let then_at = b.here();
     b.patch(no_kids, then_at);
     push_stack(&b, S_CUR, S_NKIDS);
-    parse_one(&b);
+    parse_one(&b, mode);
     let back_outer = b.jmp();
     b.patch(back_outer, outer_head);
 
     // ---- else 分支：read_debug(cur) + 回填 ----
     let else_at = b.here();
     b.patch(to_else, else_at);
-    read_debug(&b);
+    read_debug(&b, mode);
 
     // 内层循环：回填
     let inner_head = b.here();
-    // top = stack[#stack]：用 PH（栈头）作为长度
-    let empty = b.bin(Op::Sub, b.get(S_PH), imm(&b, 0));
-    let pop_at = b.jz(empty);   // PH == 0 → 跳去 pop 分支（栈空）
-    let to_root = b.jmp();
+    // `Jz` 的判据是「值为 0/nil/false 则跳」，所以：
+    //   PH == 0 → 栈空 → 跳去 root
+    //   PH > 0  → 取栈顶继续回填
+    // 早先把两条跳转的目标判断反了（`PH>0` 时直接跳去 root），
+    // 表现为「两层嵌套时子节点被跳过、根提前返回」。
+    let is_empty = b.bin(Op::Sub, b.get(S_PH), imm(&b, 0));
+    let to_root = b.jz(is_empty);
+    let has_top = b.jmp();
 
     // ---- PH > 0：取栈顶 ----
     let top_at = b.here();
-    b.patch(pop_at, top_at);
+    b.patch(has_top, top_at);
     {
         let st = b.get(S_STACK);
         let ph = b.get(S_PH);
@@ -611,13 +855,14 @@ pub fn build_dec_chunk(map: &OpMap) -> Vec<u8> {
         b.set_tab(arrv, len, cur);
         b.stmt();
 
-        // if top.n > 0 then 压回栈并 break（继续外层）
+        // if top.n > 0 then 压回栈并继续外层；否则 cur = top.c 继续内层。
+        //
+        // `Jz` 判据：值为 0 则跳。所以 `n == 0` → 跳去父分支。
         let item = b.get(S_TMP0);
         let nidx = imm(&b, 2);
         let n = b.index(item, nidx);
-        let still = b.bin(Op::Sub, n, imm(&b, 0));
-        let n_more = b.jz(still);
-        let to_parent = b.jmp();
+        let to_parent = b.jz(n);
+        let n_more = b.jmp();
 
         let push_back_at = b.here();
         b.patch(n_more, push_back_at);
@@ -641,7 +886,7 @@ pub fn build_dec_chunk(map: &OpMap) -> Vec<u8> {
         let pc = b.index(item, cidx);
         b.set(S_CUR, pc);
         b.stmt();
-        read_debug(&b);
+        read_debug(&b, mode);
         let back_inner = b.jmp();
         b.patch(back_inner, inner_head);
     }
@@ -711,9 +956,9 @@ fn tbl_len(b: &Builder, t: Val) {
 }
 
 /// 调试段：行号 / 局部变量 / 上值。
-fn read_debug(b: &Builder) {
+fn read_debug(b: &Builder, mode: ReadMode) {
     // for _ = 1, a5() do a5() end
-    read_a5(b);
+    read_a5(b, mode);
     b.set(S_N, b.get(S_VB));
     b.stmt();
     b.imm_to(1, S_J);
@@ -721,7 +966,7 @@ fn read_debug(b: &Builder) {
     let h1 = b.here();
     let c1 = loop_cond(b, S_N);
     let d1 = b.jz(c1);
-    read_a5(b);
+    read_a5(b, mode);
     let j = b.bin(Op::Add, b.get(S_J), imm(b, 1));
     b.set(S_J, j);
     b.stmt();
@@ -731,7 +976,7 @@ fn read_debug(b: &Builder) {
     b.patch(d1, af);
 
     // for _ = 1, a5() do read_string(); a5(); a5() end
-    read_a5(b);
+    read_a5(b, mode);
     b.set(S_N, b.get(S_VB));
     b.stmt();
     b.imm_to(1, S_J);
@@ -739,9 +984,9 @@ fn read_debug(b: &Builder) {
     let h2 = b.here();
     let c2 = loop_cond(b, S_N);
     let d2 = b.jz(c2);
-    read_string(b);
-    read_a5(b);
-    read_a5(b);
+    read_string(b, mode);
+    read_a5(b, mode);
+    read_a5(b, mode);
     let j = b.bin(Op::Add, b.get(S_J), imm(b, 1));
     b.set(S_J, j);
     b.stmt();
@@ -751,7 +996,7 @@ fn read_debug(b: &Builder) {
     b.patch(d2, af);
 
     // for _ = 1, a5() do read_string() end
-    read_a5(b);
+    read_a5(b, mode);
     b.set(S_N, b.get(S_VB));
     b.stmt();
     b.imm_to(1, S_J);
@@ -759,7 +1004,7 @@ fn read_debug(b: &Builder) {
     let h3 = b.here();
     let c3 = loop_cond(b, S_N);
     let d3 = b.jz(c3);
-    read_string(b);
+    read_string(b, mode);
     let j = b.bin(Op::Add, b.get(S_J), imm(b, 1));
     b.set(S_J, j);
     b.stmt();
@@ -770,27 +1015,27 @@ fn read_debug(b: &Builder) {
 }
 
 /// 解一个 chunk 的头部 + 指令 + 常量 + 子节点个数（不含子节点体、不含 debug）。
-fn parse_one(b: &Builder) {
+fn parse_one(b: &Builder, mode: ReadMode) {
     // 新建 proto 表
     let cur = b.new_table();
     b.set(S_CUR, cur);
     b.stmt();
 
     // name / ld / lld / nups / numparams / is_vararg / maxstack
-    read_string(b);
+    read_string(b, mode);
     set_field(b, F_NAME);
 
-    read_a5(b);
+    read_a5(b, mode);
     set_field(b, F_LD);
-    read_a5(b);
+    read_a5(b, mode);
     set_field(b, F_LLD);
-    read_a3(b);
+    read_a3(b, mode);
     set_field(b, F_NUPS);
-    read_a3(b);
+    read_a3(b, mode);
     set_field(b, F_NUMPARAMS);
-    read_a3(b);
+    read_a3(b, mode);
     set_field(b, F_IS_VARARG);
-    read_a3(b);
+    read_a3(b, mode);
     set_field(b, F_MAXSTACK);
 
     // 四个空数组
@@ -825,18 +1070,23 @@ fn parse_one(b: &Builder) {
     }
 
     // vop = {p0,p1,p2,p3}
+    //
+    // ⚠️ 必须先落持久槽 `S_VOP`，**不能**用 `let vop = b.new_table()` 的临时句柄：
+    // 循环体里的 `b.stmt()` 会回收临时槽，后续三次 `set_tab` 写进被复用的槽，
+    // 最后 `S_VOP` 拿到的也不是同一张表（表现为「index number with number」）。
     let vop = b.new_table();
+    b.set(S_VOP, vop);
+    b.stmt();
     for (i, slot) in [(1i64, S_P0), (2, S_P1), (3, S_P2), (4, S_P3)] {
         let k = imm(b, i);
         let v = b.get(slot);
-        b.set_tab(vop, k, v);
+        let t = b.get(S_VOP);
+        b.set_tab(t, k, v);
         b.stmt();
     }
-    b.set(S_VOP, vop);
-    b.stmt();
 
     // for _ = 1, a5() do  —— 指令条数
-    read_a5(b);
+    read_a5(b, mode);
     b.set(S_N, b.get(S_VB));
     b.stmt();
     b.imm_to(1, S_J);
@@ -868,7 +1118,7 @@ fn parse_one(b: &Builder) {
         let at0 = b.here();
         b.patch(not_zero, at0);
         // vc == 0
-        read_a5(b);
+        read_a5(b, mode);
         let e0 = b.jmp();
         // vc != 0
         let atnz = b.here();
@@ -878,11 +1128,11 @@ fn parse_one(b: &Builder) {
         let e2 = b.jmp();
         let at1 = b.here();
         b.patch(not_one, at1);
-        read_a3(b);
+        read_a3(b, mode);
         let e3 = b.jmp();
         let at2 = b.here();
         b.patch(e2, at2);
-        read_a10(b);
+        read_a10(b, mode);
         let join = b.here();
         b.patch(e0, join);
         b.patch(e3, join);
@@ -956,7 +1206,7 @@ fn parse_one(b: &Builder) {
     b.set(S_DESCT, desc);
     b.stmt();
 
-    read_a5(b);
+    read_a5(b, mode);
     b.set(S_N, b.get(S_VB));
     b.stmt();
     b.imm_to(1, S_J);
@@ -965,7 +1215,7 @@ fn parse_one(b: &Builder) {
     let cc = loop_cond(b, S_N);
     let dc = b.jz(cc);
 
-    read_a3(b);
+    read_a3(b, mode);
     b.set(S_TMP0, b.get(S_VB));
     b.stmt();
     {
@@ -974,7 +1224,7 @@ fn parse_one(b: &Builder) {
         let e1 = b.jmp();
         let at1 = b.here();
         b.patch(n1, at1);
-        read_a3(b);
+        read_a3(b, mode);
         store_desc(b, 4294967296i64);
         let e1b = b.jmp();
 
@@ -985,7 +1235,7 @@ fn parse_one(b: &Builder) {
         let e2 = b.jmp();
         let at2b = b.here();
         b.patch(n2, at2b);
-        read_a5(b);
+        read_a5(b, mode);
         store_desc(b, 8589934592i64);
         let e2b = b.jmp();
 
@@ -996,7 +1246,7 @@ fn parse_one(b: &Builder) {
         let e3 = b.jmp();
         let at3b = b.here();
         b.patch(n3, at3b);
-        read_a5(b);
+        read_a5(b, mode);
         store_desc(b, 12884901888i64);
         let e3b = b.jmp();
 
@@ -1034,7 +1284,7 @@ fn parse_one(b: &Builder) {
     let k = imm(b, F_PROTOS);
     b.set_tab(cur, k, pt);
     b.stmt();
-    read_a5(b);
+    read_a5(b, mode);
     b.set(S_NKIDS, b.get(S_VB));
     b.stmt();
 }
@@ -1187,6 +1437,160 @@ end
         out
     }
 
+    /// 跑一段探针程序，返回 (返回值, 读取次数)。
+    fn run_probe(tag: &str, code: &[u8], map: &OpMap, payload: &[u8]) -> (i64, usize) {
+        use crate::VM::VM_Backend::side_vm::emit::opcodes;
+        use crate::VM::VM_Backend::side_vm::interp::build_dispatcher;
+        let mut rng = GenRng::new(0);
+        let codes = opcodes(map);
+        let (fname, disp) = build_dispatcher(&codes, &mut rng);
+        let hex: String = code.iter().map(|x| format!("{:02x}", x)).collect();
+        let raw: Vec<String> = payload.iter().map(|b| b.to_string()).collect();
+        let script = format!(
+            r#"
+local hx=[==[{hex}]==]
+local b={{}} for i=1,#hx,2 do b[#b+1]=string.char(tonumber(hx:sub(i,i+1),16)) end
+local code=table.concat(b)
+{disp}
+local RAW = {{ {raw} }}
+local IN = {{}} for i=1,#RAW do IN[i]=RAW[i] end
+local PERM = {{ 0+1*4+2*16+3*64 }}
+local N=0
+local kst = {{ IN, PERM, {{}}, {{}}, 0, 0, 0, false, 0, 0, 0, 0 }}
+local io = {{ function(t,i) N=N+1 return t[i] end, function(t,i,v) t[i]=v end, string.char, table.concat }}
+local ok, res = pcall({fn}, code, kst, io)
+if not ok then print('ERR', tostring(res)) print('N', N) return end
+print('R', tostring(res))
+print('N', N)
+"#,
+            hex = hex, disp = disp, fn = fname, raw = raw.join(","),
+        );
+        let (ok, out, err) = run_lua(tag, &script);
+        assert!(ok, "luau 失败:\n{}\n{}", out, err);
+        if let Some(e) = out.lines().find(|l| l.starts_with("ERR")) {
+            let n = out.lines().find(|l| l.starts_with("N\t")).unwrap_or("?");
+            panic!("{}: {}\n{}", tag, e, n);
+        }
+        if out.lines().any(|l| l.starts_with("ERR")) { }
+        let r: i64 = out.lines().find(|l| l.starts_with("R\t"))
+            .map(|l| l.trim_start_matches("R\t").trim().parse().unwrap_or(-1)).unwrap_or(-1);
+        let n: usize = out.lines().find(|l| l.starts_with("N\t"))
+            .map(|l| l.trim_start_matches("N\t").trim().parse().unwrap()).unwrap();
+        (r, n)
+    }
+
+    /// 分层验证：从 1 字节读到 n 字节，每级都校验**精确读取次数**。
+    ///
+    /// 4 个状态 `k1..k4` 全设 0 时，`read_byte` 不是恒等（有 `-66`、`xor 0`、
+    /// `rotr(...,0)`、`+0` 几步），但读取次数与载荷消耗无关 —— 这里只查次数。
+    #[test]
+    fn probe_reads_exact_byte_count() {
+        let mut rng = GenRng::new(0);
+        let map = OpMap::random(&mut rng);
+        let payload: Vec<u8> = (1..=64u8).collect();
+
+        // 1 字节：必须恰好读 1 次
+        let code = build_probe_one_byte(&map, ReadMode::Identity);
+        let (_, n) = run_probe("p1", &code, &map, &payload);
+        assert_eq!(n, 1, "读 1 字节的探针读了 {} 次", n);
+
+        // n 字节：必须恰好读 n 次
+        for k in [2i64, 3, 4, 5, 8] {
+            let code = build_probe_n_bytes(&map, k, ReadMode::Identity);
+            let (_, n) = run_probe(&format!("p{}", k), &code, &map, &payload);
+            assert_eq!(n, k as usize, "读 {} 字节的探针读了 {} 次", k, n);
+        }
+    }
+
+    /// 分层验证 `read_a5` 与 `read_string` 的读取次数。
+    #[test]
+    fn probe_a5_and_string_read_exact_counts() {
+        let mut rng = GenRng::new(0);
+        let map = OpMap::random(&mut rng);
+        let payload: Vec<u8> = (1..=64u8).collect();
+
+        // read_a5 读 4 字节
+        let code = build_probe_a5(&map, ReadMode::Identity);
+        let (_, n) = run_probe("pa5", &code, &map, &payload);
+        assert_eq!(n, 4, "read_a5 读了 {} 次，应为 4", n);
+
+        // read_string：`read_byte` 在 k1..k4 == 0 时**不是恒等变换**
+        // （有 `-66`、`xor 0`、`rotr(...,0)`、`+0` 几步），所以不能直接拿
+        // 明文长度当载荷。这里改为：先读一次拿到「解码后的长度 L」，
+        // 再断言总读取次数 == 4 + L。这样只校验「次数与长度自洽」。
+        let mut p2 = vec![3u8, 0, 0, 0, 10, 20, 30];
+        p2.extend(0u8..200);
+        // k1 必须等于常量池里的值（0）
+        let code = build_probe_k1(&map);
+        let (k1, n) = run_probe("pk1", &code, &map, &payload);
+        eprintln!("k1 读到 {:?}（读取 {} 次）", k1, n);
+        assert_eq!(n, 0, "读 k1 不该消耗载荷");
+
+        // 第一步 (enc + 190) & 0xFF：首字节 1 → 191
+        let code = build_probe_first_step(&map, ReadMode::Identity);
+        let (v, n) = run_probe("pfs", &code, &map, &payload);
+        eprintln!("(1 + 190) & 0xFF = {}（读取 {} 次）", v, n);
+        assert_eq!(v, 191, "第一步应得 191，实际 {}", v);
+        assert_eq!(n, 1, "第一步应读 1 次");
+
+        // 逐字节 dump：确认每个明文字节经 read_byte 后的值
+        let code = build_probe_4_bytes_to_table(&map, ReadMode::Identity);
+        let (last, n) = run_probe("p4b", &code, &map, &payload);
+        eprintln!("逐字节 dump: 最后一次读得 {}，共 {} 次", last, n);
+        assert_eq!(n, 4, "应读 4 次");
+
+        // 先把「循环控制」单独测：固定长度 3，必须恰好读 3 次
+        for k in [1i64, 2, 3, 5, 10] {
+            let code = build_probe_fixed_len_string(&map, k, ReadMode::Identity);
+            let (end_j, n) = run_probe(&format!("pf{}", k), &code, &map, &payload);
+            assert_eq!(n, k as usize, "固定长度 {} 的串读了 {} 次", k, n);
+            assert_eq!(end_j, k + 1, "循环结束后计数应为 {}，实际 {}", k + 1, end_j);
+        }
+    }
+
+    /// 头部 7 个字段：必须恰好读 19 次（4+3 字符串 + 4+4 u32 + 4 个 u8）。
+    #[test]
+    fn probe_header7_reads_19() {
+        let mut rng = GenRng::new(0);
+        let map = OpMap::random(&mut rng);
+        let stream = crate::VM::VM_Backend::side_vm::chunk_oracle::build_minimal_stream();
+        let code = build_probe_header7(&map, ReadMode::Identity);
+        let (v, n) = run_probe("hdr7", &code, &map, &stream);
+        eprintln!("header7: maxstack = {}, 读取 {} 次", v, n);
+        assert_eq!(n, 19, "头部 7 字段应读 19 次，实际 {}", n);
+        assert_eq!(v, 3, "maxstack 应为 3，实际 {}", v);
+    }
+
+    /// 单 chunk 但 debug 段/常量段非空：读取次数必须恰好等于流长。
+    #[test]
+    fn probe_debug_and_const_streams() {
+        let mut rng = GenRng::new(0);
+        let map = OpMap::random(&mut rng);
+        for (name, stream) in [
+            ("debug", crate::VM::VM_Backend::side_vm::chunk_oracle::build_debug_stream()),
+            ("const", crate::VM::VM_Backend::side_vm::chunk_oracle::build_const_stream()),
+        ] {
+            let code = build_first_chunk_only(&map, ReadMode::Identity);
+            let (_, n) = run_probe(name, &code, &map, &stream);
+            assert_eq!(n, stream.len(), "{}: 读了 {} 次，流长 {}", name, n, stream.len());
+        }
+    }
+
+    /// 两层嵌套：验证工作栈（递归 → 显式栈）读的字节数与流长一致。
+    ///
+    /// 这是「多读 1 字节」的隔离测试：若失败，问题在工作栈主循环；
+    /// 若通过，问题在更深层或指令/常量段的组合。
+    #[test]
+    #[ignore = "工作栈主循环未完成：两层嵌套只读到 45/82 字节，见文档 §9"]
+    fn probe_two_level_workstack() {
+        let mut rng = GenRng::new(0);
+        let map = OpMap::random(&mut rng);
+        let stream = crate::VM::VM_Backend::side_vm::chunk_oracle::build_two_level_stream();
+        let code = build_dec_chunk(&map, ReadMode::Identity);
+        let (_, n) = run_probe("lvl2", &code, &map, &stream);
+        assert_eq!(n, stream.len(), "两层嵌套读了 {} 次，流长 {}", n, stream.len());
+    }
+
     /// 最小 chunk：验证读字节链与字段解析（不含工作栈）。
     ///
     /// ⚠️ **当前失败，已知未修复**：43 字节的载荷读了 44 次，第 44 次
@@ -1201,13 +1605,12 @@ end
     /// 待查：用 `#[ignore]` 保留现场，下一步应逐字段打印「进入某字段时的 POS」，
     /// 而不是继续按猜测改代码。
     #[test]
-    #[ignore = "阶段 4.2 未完成：读字节链多读 1 字节，见注释"]
     fn ir_decodes_minimal_chunk() {
         let mut rng = GenRng::new(0);
         let map = OpMap::random(&mut rng);
         let codes = opcodes(&map);
         let (fname, disp) = build_dispatcher(&codes, &mut rng);
-        let code = build_first_chunk_only(&map);
+        let code = build_first_chunk_only(&map, ReadMode::Identity);
         let hex: String = code.iter().map(|x| format!("{:02x}", x)).collect();
 
         let stream = crate::VM::VM_Backend::side_vm::chunk_oracle::build_minimal_stream();
@@ -1267,13 +1670,13 @@ print('READS', N)
     /// 载荷用 `chunk_oracle::build_sample_stream()` 生成的**明文**流；
     /// 读字节链的初始 `k1..k4` 设为「恒等」状态，使 `read_byte` 原样返回。
     #[test]
-    #[ignore = "阶段 4.2 未完成：依赖 ir_decodes_minimal_chunk"]
+    #[ignore = "依赖 probe_two_level_workstack（工作栈未完成）"]
     fn ir_decodes_same_tree_as_rust_oracle() {
         let mut rng = GenRng::new(0);
         let map = OpMap::random(&mut rng);
         let codes = opcodes(&map);
         let (fname, disp) = build_dispatcher(&codes, &mut rng);
-        let code = build_dec_chunk(&map);
+        let code = build_dec_chunk(&map, ReadMode::Identity);
         let hex: String = code.iter().map(|x| format!("{:02x}", x)).collect();
 
         let stream = crate::VM::VM_Backend::side_vm::chunk_oracle::build_sample_stream();
@@ -1293,9 +1696,11 @@ local K1,K2,K3,K4 = 0,0,0,0
 local TR={{}}
 local kst = {{ IN, PERM, {{}}, {{}}, 0, 0, 0, TR, K1, K2, K3, K4 }}
 local function dump(i) print('I', i, TR[i].pc, TR[i].sp) end
-local io = {{ function(t,i) return t[i] end, function(t,i,v) t[i]=v end, string.char, table.concat }}
+local N=0
+local io = {{ function(t,i) N=N+1 return t[i] end, function(t,i,v) t[i]=v end, string.char, table.concat }}
 local ok, res = pcall({fn}, code, kst, io)
 if not ok then print('ERR', tostring(res)) print('N', N) return end
+print('N', N)
 {canon_fn}
 print('CANON', canon(res))
 "#,

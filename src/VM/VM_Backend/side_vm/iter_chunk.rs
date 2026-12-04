@@ -307,7 +307,7 @@ local function canon(c)
   for i = 1, 6 do
     cs[#cs+1] = tostring(c.consts[i])
   end
-  o[#o+1] = 'consts=[' .. table.concat(cs, ';') .. ']'
+  o[#o+1] = 'desc=[' .. table.concat(cs, ';') .. ']'
   for i = 1, #c.protos do
     o[#o+1] = 'P' .. i .. '{' .. canon(c.protos[i]) .. '}'
   end

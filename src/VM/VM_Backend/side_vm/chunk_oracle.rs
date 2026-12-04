@@ -155,6 +155,14 @@ pub fn canonical(stream: &[u8]) -> String {
     s
 }
 
+/// 常量段在规范化输出里的标签。
+///
+/// - 4.1 的递归版叫 `consts`（惰性解密后的值）
+/// - 4.2 的 IR 版只存 `desc`（未解密的描述，元表留主 VM）
+///
+/// 两侧都统一成 `desc=`，这样「读到的描述」可以直接逐项对比。
+const DESC_TAG: &str = "desc";
+
 fn canon_into(p: &Proto, o: &mut String) {
     let name = String::from_utf8_lossy(&p.name).to_string();
     o.push_str(&format!(
@@ -173,7 +181,7 @@ fn canon_into(p: &Proto, o: &mut String) {
         Const::Str(s) => String::from_utf8_lossy(s).to_string(),
     }).collect();
     while cs.len() < 6 { cs.push("nil".to_string()); }
-    o.push_str(&format!(",consts=[{}]", cs.join(";")));
+    o.push_str(&format!(",{}=[{}]", DESC_TAG, cs.join(";")));
     for (i, sub) in p.protos.iter().enumerate() {
         o.push_str(&format!(",P{}{{", i + 1));
         canon_into(sub, o);
@@ -365,6 +373,77 @@ pub fn build_deep_stream(depth: usize) -> Vec<u8> {
     out
 }
 
+/// 单 chunk，debug 段非空（1 个局部变量、1 个上值、2 个行号）。
+/// 用来隔离「debug 段的读取顺序/次数」是否正确。
+pub fn build_debug_stream() -> Vec<u8> {
+    let mut out = Vec::new();
+    write_string(&mut out, b"dbg");
+    out.extend_from_slice(&7u32.to_le_bytes());
+    out.extend_from_slice(&9u32.to_le_bytes());
+    out.push(2); out.push(1); out.push(0); out.push(3);
+    out.extend_from_slice(&0u32.to_le_bytes());     // 指令 0
+    out.extend_from_slice(&0u32.to_le_bytes());     // 常量 0
+    out.extend_from_slice(&0u32.to_le_bytes());     // 子节点 0
+    out.extend_from_slice(&2u32.to_le_bytes());     // 行号 2
+    out.extend_from_slice(&100u32.to_le_bytes());
+    out.extend_from_slice(&200u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());     // 局部 1
+    write_string(&mut out, b"loc1");
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());     // 上值 1
+    write_string(&mut out, b"up1");
+    out
+}
+
+/// 两层：根有 1 个子节点，孙节点为叶子。全部无指令/无常量。
+/// 用来隔离工作栈（递归 → 显式栈）的正确性。
+pub fn build_two_level_stream() -> Vec<u8> {
+    let mut out = Vec::new();
+    // 根
+    write_string(&mut out, b"r");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.push(0); out.push(0); out.push(0); out.push(2);
+    out.extend_from_slice(&0u32.to_le_bytes());     // 指令 0
+    out.extend_from_slice(&0u32.to_le_bytes());     // 常量 0
+    out.extend_from_slice(&1u32.to_le_bytes());     // 子节点 1
+    // 子节点（叶子）
+    write_string(&mut out, b"k");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.push(0); out.push(0); out.push(0); out.push(2);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());     // 子节点 0
+    // 子的 debug
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    // 根的 debug
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out
+}
+
+/// 单 chunk，1 个常量（字符串类型）。
+pub fn build_const_stream() -> Vec<u8> {
+    let mut out = Vec::new();
+    write_string(&mut out, b"cst");
+    out.extend_from_slice(&7u32.to_le_bytes());
+    out.extend_from_slice(&9u32.to_le_bytes());
+    out.push(0); out.push(0); out.push(0); out.push(2);
+    out.extend_from_slice(&0u32.to_le_bytes());     // 指令 0
+    out.extend_from_slice(&1u32.to_le_bytes());     // 常量 1
+    out.push(3); out.extend_from_slice(&5u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());     // 子节点 0
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out
+}
+
 /// 最小 chunk：无指令、无常量、无子节点、无 debug。
 /// 用来单独验证「读字节链 + 字段解析」是否正确（把工作栈问题隔离开）。
 pub fn build_minimal_stream() -> Vec<u8> {
@@ -383,4 +462,33 @@ pub fn build_minimal_stream() -> Vec<u8> {
     out.extend_from_slice(&0u32.to_le_bytes());     // 局部 0
     out.extend_from_slice(&0u32.to_le_bytes());     // 上值 0
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 参照解码器必须恰好读完整个字节流（不能多读也不能少读）。
+    ///
+    /// 这条测试保护的是**参照解码器自身**：如果 `build_sample_stream`
+    /// 少写了几个字节（本工程踩过：手算与代码不一致，导致副 VM 读越界），
+    /// 这里的 `p == d.len()` 会失败。
+    #[test]
+    fn oracle_consumes_entire_stream() {
+        for (name, stream) in [
+            ("minimal", build_minimal_stream()),
+            ("debug", build_debug_stream()),
+            ("const", build_const_stream()),
+            ("two_level", build_two_level_stream()),
+            ("sample", build_sample_stream()),
+            ("deep300", build_deep_stream(300)),
+        ] {
+            let perms: [[u8; 4]; 3] = [[0, 1, 2, 3], [1, 0, 3, 2], [2, 3, 0, 1]];
+            let mut r = Rd::new(&stream);
+            let mut pi = 0usize;
+            let _ = decode_chunk(&mut r, &perms, &mut pi);
+            assert_eq!(r.p, stream.len(), "{}: 参照解码器读了 {} 字节，流长 {}",
+                name, r.p, stream.len());
+        }
+    }
 }

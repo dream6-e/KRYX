@@ -295,3 +295,56 @@ $ grep -c "build_side_vm|side_vm::" src/VM/VM_Backend/Generator/impl_generator.r
 | 无比较 | `a < b` | `a - b` 后取符号位 |
 | 无 `#` | 表长度 | 线性扫描到值为 `0` 为止 |
 | 无 nil 字面量 | 表里表示「空」 | 用数字 `0`（`Jz` 把 `0` 当假） |
+
+---
+
+## 9. 阶段 4.2 第二轮：分层排查的成果
+
+### 9.1 已修复的真 bug（都是「能跑但结果错」型）
+
+| # | bug | 现象 | 修法 |
+|---|---|---|---|
+| 1 | **列序表下标从 0 起** | `PERM[0]` 是 nil，导致 `pt` 为 nil、列序全错 | 初值改 1（Lua 数组 1-based，主 VM 的 `var_perm_idx` 初值也是 `one_obf`） |
+| 2 | **`vop` / `ch` 用临时槽跨语句** | `new_table()` / `un()` 返回临时 `Val`，`stmt()` 后失效，写进被复用的槽 | 立刻落持久槽（`S_VOP` / `S_CH`）再 `stmt()` |
+| 3 | **工作栈两处 `Jz` 判断反了** | `PH>0` 时直接跳去 root、`n>0` 时跳过压回栈 | `Jz` 判据是「值 == 0 则跳」，两处目标对调 |
+| 4 | **`S_CH` 与 `S_TMP0` 冲突** | `read_byte` 内部用 `S_TMP0` 存 dec | `read_string` 的 `Chr` 结果改用独立槽 `S_CH` |
+
+### 9.2 现在确定正确的部分
+
+以下测试**全部通过**，每一步都验证了精确的字节读取次数：
+
+| 测试 | 验证内容 |
+|---|---|
+| `probe_reads_exact_byte_count` | 读 1/2/3/4/5/8 字节，次数精确 |
+| `probe_header7_reads_19` | 头部 7 字段读 19 次，`maxstack` 值正确 |
+| `probe_a5_and_string_read_exact_counts` | `read_a5` 读 4 次；固定长度串 1/2/3/5/10 次精确 |
+| `probe_debug_and_const_streams` | debug 段 / 常量段非空时，次数 == 流长 |
+| `ir_decodes_minimal_chunk` | **最小 chunk 逐字段与 Rust 参照一致** |
+
+`ir_decodes_minimal_chunk` 的输出：
+
+```
+IR:   n=abc,ld=7,lld=9,nups=2,np=1,va=0,ms=3,insts=[],desc=[nil;nil;nil;nil;nil;nil]
+Rust: n=abc,ld=7,lld=9,nups=2,np=1,va=0,ms=3,insts=[],desc=[nil;nil;nil;nil;nil;nil]
+```
+
+### 9.3 仍未完成：工作栈主循环
+
+`probe_two_level_workstack`（**`#[ignore]`**）：两层嵌套（根 + 1 个子节点，流长 82 字节）只读了 **45 字节**就返回。
+
+- 45 = 根的 29 字节 + 子节点的前 16 字节
+- 说明 `parse_one` 解子节点时中途退出，或外层循环提前离开
+- 三个 `Jz` 判断已核对过两轮，仍未定位
+
+**下一步**：把 `S_NKIDS` / `S_N` / `S_TMP0` / `S_TMP1` 在 `parse_one` 与主循环之间的复用逐个打印，确认哪个槽被覆盖。不要继续按猜测改跳转。
+
+### 9.4 重要认知：测试载荷必须区分「明文」与「密文」
+
+`read_byte` 是有状态解密链，**喂明文流会让 `read_a5` 读出的长度完全不对**（本工程踩过：把 `[3,0,0,0]` 当明文长度，实际解出 2602581185，于是循环读了 208 次直到越界）。
+
+为此引入 `ReadMode`：
+
+- `ReadMode::Real` —— 产物用，走完整解密链
+- `ReadMode::Identity` —— **仅测试**，`read_byte` 只读原始字节，这样可以拿 `chunk_oracle` 的明文流做逐字段对拍
+
+第一轮「多读 1 字节」的排查之所以走了很多弯路，一半原因就是没有区分这两者。
