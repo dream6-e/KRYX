@@ -70,6 +70,12 @@ make            # 输出 ./envlog，需要 Environment/vendor/luau-0.735 完整�
 ```
 --fuel SEC      看门狗时限（默认 15）；超时抛 `envlog: execution budget exceeded`
                 （疑似死循环反调试），每个自动触发的回调独立计时
+--http-response FILE
+                伪造 HTTP(S) 响应：`game:HttpGet` / `HttpPost` 等（以线程路径 `.httpget/.httppost` 结尾判定）
+                返回该文件内容而不是代理——样本随后把“远程脚本”交给 loadstring/load，
+                记录器完整记录 LOADSTRING 并可用 ENVLOG_DUMP=path 落盘完整“源码”。
+                注意：落盘的是**注入的假内容**，真实远端载荷离线无法获得（也不应执行）。
+                命中时记录 HTTP_GET 事件；配合 --verbose 可看完整 URL
 --verbose       记录属性读取/算术等高噪音事件；表参数浅展开（≤6 键，如 SendNotification 的配置表）
 --jsonl PATH    JSONL 事件日志（默认 ./envlog.jsonl；--no-jsonl 关闭）
 --no-callbacks  不自动触发作为参数传入的闭包（Connect/spawn 风格回调）
@@ -85,7 +91,7 @@ ENVLOG_NOWRAP=1 同 --no-wrap
 `GET_GLOBAL / SET_GLOBAL / CALL / PROXYCALL / NAMECALL / CALLBACK_FIRE / CALLBACK_ERROR /
 PCALL / XPALL / PRINT / WARN / ERROR / RET / MOCK / LOADSTRING / LOAD / REQUIRE / GETFENV /
 SETFENV / GETMETATABLE / SETMETATABLE / RAWOP / OS / COLLECTGARBAGE / FUEL_EXCEEDED / DONE /
-ASSIGN / GLB_GET`
+ASSIGN / GLB_GET / HTTP_GET`
 （仅 `--verbose`：`GET_PROP / LEN / ARITH / ARITH_ERR / CONCAT / CONCAT_ERR / EQ / TOSTRING /
 ITERATE / ITERATE_ERR`）
 
@@ -206,6 +212,29 @@ CALL  game.HttpGet(game, "hxxps://raw.githubusercontent[.]com/454244513/WindUIFi
 
 任何一位答错 → 解密密钥错位 → `table overflow`（Luau MAXSIZE 保护，自毁，deterministic）。
 探针全部答对 → 密钥流自洽，明文 URL 出现在 `game.HttpGet(...)` 的参数里。
+
+**`--http-response` 假请求实验（2026-12-04 新增能力）**：
+注入自写假载荷（stub GUI library）后，完整走完下载→loadstring→执行链路：
+
+```sh
+ENVLOG_DUMP=/tmp/dump.lua \
+  ./envlog --roblox --http-response /path/to/fake_payload.lua \
+  --mock 'game=objx:fn:GetService,fn:HttpGet,HttpGet,Workspace' \
+  --mock 'Enum=objx:Material,Font,Tokens,FontStyle' \
+  out-1.lua
+# HTTP_GET 事件记录明文 URL；loadstring 收到注入正文；ENVLOG_DUMP 落盘（与注入文件逐字节一致）；
+# 假载荷被真实执行（PRINT/SET_GLOBAL 事件可见）
+```
+
+**捕获到的样本行为链（fake 环境下）**：`payload.CreateWindow(config{…})` →
+`EditOpenButton` → `Tag` → `Section`×2 → `Section.Tab`×2 → `SelectTab(win, 1)` →
+`Section.Tab.Section` → `Paragraph` → `game.GetService(game, "Players")` →
+`….LocalPlayer.UserId` → 拼接 `"rbxthumb://type=AvatarHeadShot&id=<UserId>"`（本地玩家头像 URL，
+疑似 GUI 中展示头像/绑定账号）。
+
+**当前中断点**：`table.concat` 遇到 userdata（`playload` 侧期望 `LocalPlayer.UserId` 为 number，
+我们的 vivify 代理为 userdata）。要继续推进需要“嵌套 mock 返回类型化值”的特性
+（如 `fn:GetService` 返回可指定成员类型的子 mock）——尚未实现。
 
 **各配置结果对照**：
 

@@ -402,6 +402,31 @@ static int proxyNewIndex(lua_State* L) {
     return 0;
 }
 
+// ===== 伪造 HTTP 响应（--http-response） =====
+// 目标：样本调用 game:HttpGet(url)（或 HttpService:HttpGet/HttpPost）时，
+// 返回注入的本地假响应字符串而不是代理——样本因此把“远程脚本”交给 loadstring/load，
+// 记录器正常记录并 ENVLOG_DUMP 落盘完整“源码”。注意：落盘的是注入的假内容，
+// 真实远端载荷无法在离线环境取得，也不应被获取/执行。
+static std::string g_httpResponseBody;      // 假响应正文（--http-response 指定的文件内容）
+static bool g_httpResponseSet = false;
+static bool isHttpSink(const std::string& path) {
+    std::string p = path;
+    for (char& c : p) c = (char)tolower((unsigned char)c);
+    static const char* sinks[] = { ".httpget", ".httppost" };
+    for (const char* s : sinks) {
+        size_t n = strlen(s);
+        if (p.size() >= n && p.compare(p.size() - n, n, s) == 0) return true;
+    }
+    return false;
+}
+// 命中 HTTP sink 且设置了 --http-response：记录 HTTP_GET 事件并压入假响应字符串；返回 true
+static bool injectHttpResponse(lua_State* L, const std::string& expr) {
+    if (!g_httpResponseSet) return false;
+    logEvent("HTTP_GET", expr + " => <fake " + std::to_string(g_httpResponseBody.size()) + " bytes>");
+    lua_pushlstring(L, g_httpResponseBody.data(), g_httpResponseBody.size());
+    return true;
+}
+
 // 通用：为「调用」生成表达式并登记闭包参数
 static int finishCall(lua_State* L, int baseArg, const std::string& expr) {
     for (int i = baseArg, n = lua_gettop(L); i <= n; i++) registerCallbackArg(L, i, expr);
@@ -414,6 +439,7 @@ static int proxyCall(lua_State* L) {
     std::string self = pathOfStack(L, 1);
     std::string expr = self + "(" + renderArgs(L, 2, n) + ")";
     if (g_verbose) logEvent("PROXYCALL", expr);
+    if (isHttpSink(self) && injectHttpResponse(L, expr)) return 1;   // 假响应
     return finishCall(L, 2, expr);
 }
 
@@ -425,6 +451,7 @@ static int proxyNamecall(lua_State* L) {
     std::string args = renderArgs(L, 2, n);
     std::string expr = self + ":" + (method ? method : "?") + "(" + args + ")";
     if (g_verbose) logEvent("NAMECALL", expr);
+    if (isHttpSink(self + "." + (method ? method : "")) && injectHttpResponse(L, expr)) return 1;
     return finishCall(L, 2, expr);
 }
 
@@ -500,6 +527,7 @@ static int objMethodFn(lua_State* L) {
     std::string args = renderArgs(L, 1, lua_gettop(L));
     std::string expr = (child ? *child : std::string("?")) + "(" + args + ")";
     logEvent("CALL", expr);
+    if (child && isHttpSink(*child) && injectHttpResponse(L, expr)) return 1;
     return makeResultHandle(L, expr);
 }
 
@@ -1414,6 +1442,8 @@ static void usage(const char* argv0) {
         "  --verbose        记录属性读取/算术等高噪音事件\n"
         "  --roblox         Roblox 画像：game/workspace/script 等实体化为代理，getgenv 生效\n"
         "  --autovivify     所有未知全局都实体化为代理（信息最多，可能触发蜜罐）\n"
+        "  --http-response PATH  伪造 HTTP(S) 请求：game:HttpGet 等返回该文件内容\n"
+        "                   （样本随后 loadstring 该字符串，ENVLOG_DUMP 可落盘；注意转储的是注入的假内容）\n"
         "  --mock K=V       mock 一个全局（可多次）；V: nil|true|false|num:N|str:S|obj|obj:成员,...|objx:成员,...|fn:true|fn:false|fn:num:N\n"
         "                   obj=可索引真值子代理（auto-vivify）；obj:a,b=白名单外成员返回 nil；objx:a,b=白名单外成员报错；fn: 前缀=该成员返回 function\n"
         "                   obj=真值可索引但不可裸调用的对象代理（模拟 Enum/game 等 Roblox 对象）\n"
@@ -1438,6 +1468,11 @@ int main(int argc, char** argv) {
         if (strcmp(a, "--mock") == 0 && i + 1 < argc) { parseMockArg(argv[++i]); continue; }
         if (strcmp(a, "--autovivify") == 0) { g_persona = 2; continue; }
         if (strcmp(a, "--roblox") == 0) { g_persona = 1; continue; }
+        if (strcmp(a, "--http-response") == 0 && i + 1 < argc) {
+            bool ok = false; std::string body = readFileAll(argv[++i], &ok);
+            if (!ok) { fprintf(stderr, "envlog: 无法读取 --http-response 文件: %s\n", argv[i]); return 2; }
+            g_httpResponseBody = std::move(body); g_httpResponseSet = true; continue;
+        }
         if (strcmp(a, "--quiet") == 0) { g_quiet = true; continue; }
         if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) { usage(argv[0]); return 0; }
         if (a[0] == '-') { fprintf(stderr, "未知选项: %s\n", a); usage(argv[0]); return 2; }
