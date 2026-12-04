@@ -69,6 +69,8 @@ pub fn build_dispatcher(codes: &OpCodes, rng: &mut GenRng) -> (String, String) {
     let v_i = rng.name();
     let v_b = rng.name();
     let v_bx = rng.name();
+    // 仅测试用的执行追踪（产物里不会启用，见 build_dispatcher 文档）
+    let v_dbg = rng.name();
 
     // 位运算辅助（纯算术，不依赖宿主 bit32）
     let f_band = rng.name();
@@ -147,8 +149,8 @@ pub fn build_dispatcher(codes: &OpCodes, rng: &mut GenRng) -> (String, String) {
          local function {f_bxor}({h_a},{h_b}) local {h_r},{h_p}=0,1 while {h_a}>0 or {h_b}>0 do \
          local {h_ra},{h_rb}={h_a}%2,{h_b}%2 if {h_ra}~={h_rb} then {h_r}={h_r}+{h_p} end \
          {h_a},{h_b},{h_p}=({h_a}-{h_ra})/2,({h_b}-{h_rb})/2,{h_p}*2 end return {h_r} end;\n\
-         local function {f_shl}({h_a},{h_b}) return ({h_a}*2^{h_b})%4294967296 end;\n\
-         local function {f_shr}({h_a},{h_b}) local {h_k}=2^{h_b} return ({h_a}-{h_a}%{h_k})/{h_k} end;\n\
+         local function {f_shl}({h_a},{h_b}) if {h_b}>=32 then return 0 end {h_a}={h_a}%4294967296 if {h_b}==0 then return {h_a} end return ({h_a}*2^{h_b})%4294967296 end;\n\
+         local function {f_shr}({h_a},{h_b}) if {h_b}>=32 then return 0 end {h_a}={h_a}%4294967296 if {h_b}==0 then return {h_a} end local {h_k}=2^{h_b} return ({h_a}-{h_a}%{h_k})/{h_k} end;\n\
          local function {f_bnot}({g_v}) return 4294967295-({g_v}%4294967296) end;\n\
          local function {f_lrot}({g_v},{g_n}) {g_n}={g_n}%32 if {g_n}==0 then return {g_v}%4294967296 end \
          local {g_h}=({g_v}-{g_v}%65536)/65536 local {g_l}={g_v}-{g_h}*65536 \
@@ -174,6 +176,7 @@ pub fn build_dispatcher(codes: &OpCodes, rng: &mut GenRng) -> (String, String) {
            end
          end;
          {v_ix}[{v_i}+1]={v_b};\n\
+         local {v_dbg}={v_kst}[8];
          local {f_push}=function(x) {v_sp}={v_sp}+1 {v_st}[{v_sp}]=x end;\n\
          local {f_pop}=function() local x={v_st}[{v_sp}] {v_st}[{v_sp}]=nil {v_sp}={v_sp}-1 return x end;\n\
          local {f_rd}=function() local {r_b}=string.byte({v_code},{v_pc}) if not {r_b} then return -1 end {v_pc}={v_pc}+1 return {r_b} end;\n\
@@ -183,6 +186,7 @@ pub fn build_dispatcher(codes: &OpCodes, rng: &mut GenRng) -> (String, String) {
          if {r_z}%2==1 then return -({r_h}+1) end return {r_h} end;\n\
          while true do\n\
          local {v_op}={f_rd}()\n\
+         if {v_dbg} then {v_dbg}[#{v_dbg}+1]={{op={v_op},pc={v_pc},sp={v_sp}}} end\n\
          if {v_op}=={c}[1] then {f_push}({v_kst}[{f_var}()+1])\n\
          elseif {v_op}=={c}[2] then {f_push}({f_svar}())\n\
          elseif {v_op}=={c}[3] then {f_pop}()\n\
@@ -231,6 +235,7 @@ pub fn build_dispatcher(codes: &OpCodes, rng: &mut GenRng) -> (String, String) {
         v_oc = v_oc,
         v_i = v_i,
         v_b = v_b,
+        v_dbg = v_dbg,
         f_band = f_band,
         f_bor = f_bor,
         f_bxor = f_bxor,

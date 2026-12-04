@@ -12,10 +12,12 @@
 //! - [`interp`] —— 分派器源码生成（方案 §5/§6 阶段 1）
 //! - [`probe`] —— 环境绑定探针与 key 字节码（方案 §6 阶段 2）
 //! - [`ir`] —— IR 构建器：构建期寄存器风格，产物仍是纯栈字节码
+//! - [`kx1_ir`] —— KX1 解密链的 IR 程序（方案 §6 阶段 3）
 
 pub mod interp;
 pub mod ir;
 pub mod isa;
+pub mod kx1_ir;
 pub mod lua_wire;
 pub mod probe;
 pub mod wire;

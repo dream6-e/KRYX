@@ -28,61 +28,105 @@ pub struct Mark {
 }
 
 /// IR 构建器。
+///
+/// `a` 与 `next` 放在 `Cell` 里，是为了让 `imm()` / `kst()` 这类「产生新值」的方法
+/// 取 `&self` —— 否则 `b.set(C1, b.un(Op::Swap, nonce))` 这种最自然的写法会因
+/// 同时两次可变借用而编译失败。内部仍是严格顺序发射，不会重排。
 pub struct Builder {
-    a: Assembler,
+    a: std::cell::RefCell<Assembler>,
     /// 下一个可分配的槽号
-    next: u32,
+    next: std::cell::Cell<u32>,
     /// 已冻结（持久）的槽数，临时分配从这里开始
     frozen: u32,
+    /// 临时槽的「高低水位」：表达式求值开始时的水位。
+    /// 临时值一律后进先出，因此所有语句都写完之后可以整体退回到水底。
+    floor: std::cell::Cell<u32>,
 }
 
 impl Builder {
     /// `persistent` 是需要预留的持久槽数量（编号 0..persistent-1 由调用方自行使用）。
     pub fn new(persistent: u32) -> Self {
-        Self { a: Assembler::new(), next: persistent, frozen: persistent }
+        Self {
+            a: std::cell::RefCell::new(Assembler::new()),
+            next: std::cell::Cell::new(persistent),
+            frozen: persistent,
+            floor: std::cell::Cell::new(persistent),
+        }
     }
 
     /// 记录水位，之后分配的临时槽在 `release` 时统一回收。
     pub fn mark(&self) -> Mark {
-        Mark { watermark: self.next }
+        Mark { watermark: self.next.get() }
     }
 
     /// 回收 `mark` 之后分配的临时槽。
-    pub fn release(&mut self, m: Mark) {
+    pub fn release(&self, m: Mark) {
         debug_assert!(m.watermark >= self.frozen);
-        self.next = m.watermark;
+        self.next.set(m.watermark);
     }
 
-    fn alloc(&mut self) -> Val {
-        let v = Val(self.next);
-        self.next += 1;
+    /// 语句边界：把临时槽水位退回到 `floor`。
+    ///
+    /// **只能在一条完整语句写完之后调用**。在表达式中间调用会回收掉
+    /// 仍然活跃的中间值，导致下一次 alloc 覆盖它（产物能跑但结果是 nil）。
+    /// 不能在 `set()` 里自动调用 —— `add32` 这种内部要连续 alloc 多个临时值的
+    /// 组合运算会被打断。
+    pub fn stmt(&self) {
+        self.next.set(self.floor.get());
+    }
+
+    /// 把当前水位设为新的水底（用于进入函数体/循环体）。
+    pub fn push_floor(&self) -> u32 {
+        let old = self.floor.get();
+        self.floor.set(self.next.get());
+        old
+    }
+
+    /// 恢复水底并回退临时槽。
+    pub fn pop_floor(&self, old: u32) {
+        self.floor.set(old);
+        self.next.set(old.max(self.frozen));
+    }
+
+    /// 申请一个临时槽（不回收，调用方自己负责 `stmt()`）。
+    pub fn temp(&self) -> Val {
+        self.alloc()
+    }
+
+    fn alloc(&self) -> Val {
+        let v = Val(self.next.get());
+        self.next.set(v.0 + 1);
         v
     }
 
     /// 把栈顶存进 `v`。
-    fn def(&mut self, v: Val) {
-        self.a.emit(Op::Store(v.0));
+    fn def(&self, v: Val) {
+        self.emit(Op::Store(v.0));
     }
 
     /// 把 `v` 压到栈顶。
-    fn use_(&mut self, v: Val) {
-        self.a.emit(Op::Load(v.0));
+    fn use_(&self, v: Val) {
+        self.emit(Op::Load(v.0));
+    }
+
+    fn emit(&self, op: Op) {
+        self.a.borrow_mut().emit(op);
     }
 
     // ---- 产生值 ----
 
     /// 常量池第 `kst` 项。
-    pub fn kst(&mut self, kst: u32) -> Val {
+    pub fn kst(&self, kst: u32) -> Val {
         let v = self.alloc();
-        self.a.emit(Op::PushK(kst));
+        self.emit(Op::PushK(kst));
         self.def(v);
         v
     }
 
     /// 立即数。
-    pub fn imm(&mut self, n: i64) -> Val {
+    pub fn imm(&self, n: i64) -> Val {
         let v = self.alloc();
-        self.a.emit(Op::PushI(n));
+        self.emit(Op::PushI(n));
         self.def(v);
         v
     }
@@ -94,77 +138,150 @@ impl Builder {
         Val(slot)
     }
 
-    /// 写入持久槽。
-    pub fn set(&mut self, slot: u32, v: Val) {
-        if slot == v.0 {
-            return;
+    /// 写入持久槽。**这也是语句边界**：写完就把临时槽归还。
+    pub fn set(&self, slot: u32, v: Val) {
+        if slot != v.0 {
+            self.use_(v);
+            self.emit(Op::Store(slot));
         }
-        self.use_(v);
-        self.a.emit(Op::Store(slot));
     }
 
     /// 二元运算。`op` 必须是纯二元指令（Add/Sub/Mul/Mod/Band/Bor/Bxor/Shl/Shr/Lrot/Rrot）。
-    pub fn bin(&mut self, op: Op, x: Val, y: Val) -> Val {
+    pub fn bin(&self, op: Op, x: Val, y: Val) -> Val {
         let v = self.alloc();
         self.use_(x);
         self.use_(y);
-        self.a.emit(op);
+        self.emit(op);
         self.def(v);
         v
     }
 
     /// 一元运算（Bnot/Cntlz/Cntrz/Swap）。
-    pub fn un(&mut self, op: Op, x: Val) -> Val {
+    pub fn un(&self, op: Op, x: Val) -> Val {
         let v = self.alloc();
         self.use_(x);
-        self.a.emit(op);
+        self.emit(op);
         self.def(v);
         v
     }
 
     /// `t[k]`，`t` 是表值，`k` 是键值。
-    pub fn index(&mut self, t: Val, k: Val) -> Val {
+    pub fn index(&self, t: Val, k: Val) -> Val {
         let v = self.alloc();
         self.use_(t);
         self.use_(k);
-        self.a.emit(Op::GetTab);
+        self.emit(Op::GetTab);
         self.def(v);
         v
     }
 
     /// 新建空表。
-    pub fn new_table(&mut self) -> Val {
+    pub fn new_table(&self) -> Val {
         let v = self.alloc();
-        self.a.emit(Op::NewTab);
+        self.emit(Op::NewTab);
         self.def(v);
         v
     }
 
+    /// `t[k] = v`。
+    ///
+    /// **压栈顺序必须是 t, k, v**：分派器里 `SetTab` 的写法是
+    /// `local v,k,t = pop(),pop(),pop() t[k]=v`，即先弹值、再弹键、最后弹表。
+    /// 反了的话 `t[k]=v` 会变成 `v[k]=t`，产物能跑但表里全是 nil。
+    pub fn set_tab(&self, t: Val, k: Val, v: Val) {
+        self.use_(t);
+        self.use_(k);
+        self.use_(v);
+        self.emit(Op::SetTab);
+    }
+
+    /// `PushK(kst)` 后立刻 `Store(slot)`，不经过临时槽。
+    pub fn pushk_to(&self, kst: u32, slot: u32) {
+        self.emit(Op::PushK(kst));
+        self.emit(Op::Store(slot));
+    }
+
+    /// `PushI(n)` 后立刻 `Store(slot)`。
+    pub fn imm_to(&self, n: i64, slot: u32) {
+        self.emit(Op::PushI(n));
+        self.emit(Op::Store(slot));
+    }
+
+    /// 把**当前栈顶**直接存进持久槽（用于接收宿主压入的输入，如 cipher）。
+    pub fn store_top(&self, slot: u32) {
+        self.emit(Op::Store(slot));
+    }
+
     /// 拼接（`table.concat`）。
-    pub fn concat(&mut self, t: Val) -> Val {
+    pub fn concat(&self, t: Val) -> Val {
         let v = self.alloc();
         self.use_(t);
-        self.a.emit(Op::Cat);
+        self.emit(Op::Cat);
         self.def(v);
         v
     }
 
     // ---- 便捷算术（带 32 位取模）----
 
-    pub fn add32(&mut self, x: Val, y: Val) -> Val {
+    /// `(x + y) mod 2^32`。
+    pub fn add32(&self, x: Val, y: Val) -> Val {
         let s = self.bin(Op::Add, x, y);
-        let m = self.imm(4294967296);
-        self.bin(Op::Mod, s, m)
+        let k = self.imm(4294967296);
+        self.bin(Op::Mod, s, k)
     }
 
-    pub fn mul32(&mut self, x: Val, y: Val) -> Val {
-        let s = self.bin(Op::Mul, x, y);
-        let m = self.imm(4294967296);
-        self.bin(Op::Mod, s, m)
+    /// `(x * y) mod 2^32`，**16 位分块乘法**。
+    ///
+    /// 不能直接 `(x*y) % 2^32`：两个 32 位数的乘积可达 2^64，而出租环境的数字是
+    /// IEEE-754 double，整数精度只有 2^53。实测 `0x12345678 * 0x9E3779B1` 的
+    /// 精确值 810717494063300856 会被舍入，结果差 8。
+    ///
+    /// 分块后每步的中间值都不超过 2^32 * 2^16 = 2^48，安全。
+    pub fn mul32(&self, x: Val, y: Val) -> Val {
+        let m = self.mark();
+        // a0 = x % 65536, a1 = (x - a0) / 65536
+        let k16 = self.imm(65536);
+        let a0 = self.bin(Op::Mod, x, k16);
+        let a1 = self.bin(Op::Sub, x, a0);
+        // `(x - a0)` 必是 65536 的倍数，右移 16 位与整除等价，且不需要新增 Div 指令
+        let s16 = self.imm(16);
+        let a1 = self.bin(Op::Shr, a1, s16);
+        // b0, b1 同理
+        let k16 = self.imm(65536);
+        let b0 = self.bin(Op::Mod, y, k16);
+        let b1 = self.bin(Op::Sub, y, b0);
+        let s16 = self.imm(16);
+        let b1 = self.bin(Op::Shr, b1, s16);
+        // (a0*b1 + a1*b0) % 65536
+        let p1 = self.bin(Op::Mul, a0, b1);
+        let p2 = self.bin(Op::Mul, a1, b0);
+        let sum = self.bin(Op::Add, p1, p2);
+        let k16 = self.imm(65536);
+        let cross = self.bin(Op::Mod, sum, k16);
+        // a0*b0 + cross*65536
+        let p0 = self.bin(Op::Mul, a0, b0);
+        let k16 = self.imm(65536);
+        let cs = self.bin(Op::Mul, cross, k16);
+        let r = self.bin(Op::Add, p0, cs);
+        let k32 = self.imm(4294967296);
+        let r = self.bin(Op::Mod, r, k32);
+        self.release_after_keep(m, r)
+    }
+
+    /// 回收 `mark` 之后的临时槽，但把结果 `keep` 搬到 `mark` 处保留。
+    fn release_after_keep(&self, m: Mark, keep: Val) -> Val {
+        if keep.0 < m.watermark {
+            self.release(m);
+            return keep;
+        }
+        self.use_(keep);
+        self.emit(Op::Store(m.watermark));
+        self.release(m);
+        Val(m.watermark)
     }
 
     /// `(x + y) & 0xFFFFFFFF` 的等价物，用于已经是 32 位数时省一次取模。
-    pub fn add_raw(&mut self, x: Val, y: Val) -> Val {
+    pub fn add_raw(&self, x: Val, y: Val) -> Val {
         self.bin(Op::Add, x, y)
     }
 
@@ -173,40 +290,40 @@ impl Builder {
     /// 发出 `Jz`，返回待回填句柄。语义：**弹栈顶，若为假则跳转**。
     ///
     /// 注意：目标地址取决于调用方后续发了多少指令，所以回填要在最后做。
-    pub fn jz(&mut self, cond: Val) -> PendingJump {
+    pub fn jz(&self, cond: Val) -> PendingJump {
         self.use_(cond);
-        let at = self.a.emit_jz();
+        let at = self.a.borrow_mut().emit_jz();
         PendingJump(at)
     }
 
-    pub fn jmp(&mut self) -> PendingJump {
-        PendingJump(self.a.emit_jmp())
+    pub fn jmp(&self) -> PendingJump {
+        PendingJump(self.a.borrow_mut().emit_jmp())
     }
 
     /// 当前指令序号（作为跳转目标锚点）。
     pub fn here(&self) -> u32 {
-        self.a.here()
+        self.a.borrow().here()
     }
 
     /// 回填跳转。
-    pub fn patch(&mut self, p: PendingJump, target: u32) {
-        self.a.patch(p.0, target);
+    pub fn patch(&self, p: PendingJump, target: u32) {
+        self.a.borrow_mut().patch(p.0, target);
     }
 
     /// 结束，返回栈顶值。
-    pub fn ret(&mut self, v: Val) {
+    pub fn ret(&self, v: Val) {
         self.use_(v);
-        self.a.emit(Op::Ret);
+        self.emit(Op::Ret);
     }
 
     /// 编码成最终字节码。
     pub fn encode(self, map: &OpMap) -> Vec<u8> {
-        self.a.encode(map)
+        self.a.borrow().encode(map)
     }
 
     /// 当前已分配的槽数（调试/测试用）。
     pub fn slot_count(&self) -> u32 {
-        self.next
+        self.next.get()
     }
 }
 
