@@ -47,22 +47,12 @@ pub fn generate(m: &[Vec<u32>], cfg: &OpcodeConfig, rng: &mut OpcodesRng) -> Str
 
     let mut tailcall = OpcodeBuilder::new(m[29].clone(), cfg, rng);
     let tc_a = tailcall.raw_inst(2); let tc_b = tailcall.raw_inst(3);
-    let tc_ret = if cfg.protocol {
-        format!("for j=1,res.n do {{STK}}[{}+j-1]=res[j] end; return true, {}, res.n", tc_a, tc_a)
-    } else {
-        "return unpack(res, 1, res.n)".to_string()
-    };
-    let tc_lua = format!("if {{STK}}.open_ups then for reg, uv_obj in pairs({{STK}}.open_ups) do uv_obj[1] = {{uv_obj[1][uv_obj[2]]}}; uv_obj[2] = 1; end; {{STK}}.open_ups = nil; end; local limit = {}>0 and {}-1 or {{TOP}}-{}; local res=zm({{STK}}[{}](unpack({{STK}}, {}+1, {}+limit))); {}", tc_b, tc_b, tc_a, tc_a, tc_a, tc_a, tc_ret);
+    let tc_lua = format!("if {{STK}}.open_ups then for reg, uv_obj in pairs({{STK}}.open_ups) do uv_obj[1] = {{uv_obj[1][uv_obj[2]]}}; uv_obj[2] = 1; end; {{STK}}.open_ups = nil; end; local limit = {}>0 and {}-1 or {{TOP}}-{}; local res=zm({{STK}}[{}](unpack({{STK}}, {}+1, {}+limit))); return unpack(res, 1, res.n)", tc_b, tc_b, tc_a, tc_a, tc_a, tc_a);
     out.push_str(&tailcall.build(&tc_lua));
 
     let mut ret = OpcodeBuilder::new(m[30].clone(), cfg, rng);
     let r_a = ret.raw_inst(2); let r_b = ret.raw_inst(3);
-    let ret_exit = if cfg.protocol {
-        format!("return true, {}, limit", r_a)
-    } else {
-        format!("return unpack({{STK}}, {}, {}+limit-1)", r_a, r_a)
-    };
-    let ret_lua = format!("if {{STK}}.open_ups then for reg, uv_obj in pairs({{STK}}.open_ups) do uv_obj[1] = {{uv_obj[1][uv_obj[2]]}}; uv_obj[2] = 1; end; {{STK}}.open_ups = nil; end; local limit = {}>0 and {}-1 or {{TOP}}-{}+1; {}", r_b, r_b, r_a, ret_exit);
+    let ret_lua = format!("if {{STK}}.open_ups then for reg, uv_obj in pairs({{STK}}.open_ups) do uv_obj[1] = {{uv_obj[1][uv_obj[2]]}}; uv_obj[2] = 1; end; {{STK}}.open_ups = nil; end; local limit = {}>0 and {}-1 or {{TOP}}-{}+1; return unpack({{STK}}, {}, {}+limit-1)", r_b, r_b, r_a, r_a, r_a);
     out.push_str(&ret.build(&ret_lua));
 
     let mut tforcall = OpcodeBuilder::new(m[47].clone(), cfg, rng);
@@ -96,18 +86,15 @@ pub fn generate(m: &[Vec<u32>], cfg: &OpcodeConfig, rng: &mut OpcodesRng) -> Str
     let close_ups_stmt = "if {STK}.open_ups then for reg, uv_obj in pairs({STK}.open_ups) do uv_obj[1] = {uv_obj[1][uv_obj[2]]}; uv_obj[2] = 1; end; {STK}.open_ups = nil; end; ";
 
     let mut ret0 = OpcodeBuilder::new(m[85].clone(), cfg, rng);
-    let ret0_exit = if cfg.protocol { "return true, 0, 0" } else { "return" };
-    out.push_str(&ret0.build(&format!("{}{}", close_ups_stmt, ret0_exit)));
+    out.push_str(&ret0.build(&format!("{}return", close_ups_stmt)));
 
     let mut ret1 = OpcodeBuilder::new(m[86].clone(), cfg, rng);
     let r1_a = ret1.raw_inst(2);
-    let ret1_exit = if cfg.protocol { format!("return true, {}, 1", r1_a) } else { format!("return {{STK}}[{}]", r1_a) };
-    out.push_str(&ret1.build(&format!("{}{}", close_ups_stmt, ret1_exit)));
+    out.push_str(&ret1.build(&format!("{}return {{STK}}[{}]", close_ups_stmt, r1_a)));
 
     let mut ret2 = OpcodeBuilder::new(m[87].clone(), cfg, rng);
     let r2_a = ret2.raw_inst(2);
-    let ret2_exit = if cfg.protocol { format!("return true, {}, 2", r2_a) } else { format!("return {{STK}}[{}], {{STK}}[{}+1]", r2_a, r2_a) };
-    out.push_str(&ret2.build(&format!("{}{}", close_ups_stmt, ret2_exit)));
+    out.push_str(&ret2.build(&format!("{}return {{STK}}[{}], {{STK}}[{}+1]", close_ups_stmt, r2_a, r2_a)));
 
     out
 }

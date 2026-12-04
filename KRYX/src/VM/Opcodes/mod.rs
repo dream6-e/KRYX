@@ -49,9 +49,6 @@ pub struct OpcodeConfig {
     pub varargs_len: String,
     pub virtual_closures: String,
     pub builtin_reg: String,
-    /// 返回协议模式（Luraph 风格后端）：Return/TailCall 出口改为 (true,start,count) 协议，
-    /// 由解释器 pcall 外层统一分发；旧管线为 false，行为不变。
-    pub protocol: bool,
 }
 
 pub struct OpcodeBuilder<'a> {

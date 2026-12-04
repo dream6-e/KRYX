@@ -78,15 +78,9 @@ pub fn generate(m: &[Vec<u32>], cfg: &OpcodeConfig, rng: &mut OpcodesRng) -> Str
     all_checks.extend(m88_checks);
     let check_str = all_checks.join(" or ");
 
-    // 协议模式（Luraph 风格后端）：递归调用直接传运行表 u；旧管线保持 env 透传
-    let cl_call = if cfg.protocol {
-        "p, u, uv, ...".to_string()
-    } else {
-        "p, getfenv and getfenv(1) or env, uv, ...".to_string()
-    };
     out.push_str(&closure.build(&format!(
-        "local p = {{PROTOS}}[{}+1]; local uv = {{}}; {{STK}}.open_ups = {{STK}}.open_ups or {{}}; for j = 1, p.nups do local uv_inst = {{INSTS}}[{{PC}}]; {{PC}} = {{PC}} + 1; if {} then local reg = uv_inst[3]; if not {{STK}}.open_ups[reg] then {{STK}}.open_ups[reg] = {{{{STK}}, reg}} end; uv[j] = {{STK}}.open_ups[reg] else uv[j] = {{UPVALS}}[uv_inst[3]+1] end end; {{STK}}[{}] = function(...) return execute({}) end",
-        cl_b, check_str, cl_a, cl_call
+        "local p = {{PROTOS}}[{}+1]; local uv = {{}}; {{STK}}.open_ups = {{STK}}.open_ups or {{}}; for j = 1, p.nups do local uv_inst = {{INSTS}}[{{PC}}]; {{PC}} = {{PC}} + 1; if {} then local reg = uv_inst[3]; if not {{STK}}.open_ups[reg] then {{STK}}.open_ups[reg] = {{{{STK}}, reg}} end; uv[j] = {{STK}}.open_ups[reg] else uv[j] = {{UPVALS}}[uv_inst[3]+1] end end; {{STK}}[{}] = function(...) return execute(p, getfenv and getfenv(1) or env, uv, ...) end",
+        cl_b, check_str, cl_a
     )));
 
     let mut vararg = OpcodeBuilder::new(m[37].clone(), cfg, rng);
