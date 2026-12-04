@@ -15,12 +15,12 @@
 
 const U32_MASK: u64 = 0xFFFF_FFFF;
 
-const E: [u32; 8] = [
+pub const E: [u32; 8] = [
     0x6B72_797A, 0xC1F0_0000, 0x9E37_79B9, 0xC0FF_EE00,
     0xDEAD_BEEF, 0xA5A5_A5A5, 0x0123_4567, 0xCAFE_BABE,
 ];
 
-const R: [u32; 16] = [5, 11, 17, 23, 29, 3, 13, 27, 7, 19, 31, 1, 9, 21, 15, 25];
+pub const R: [u32; 16] = [5, 11, 17, 23, 29, 3, 13, 27, 7, 19, 31, 1, 9, 21, 15, 25];
 
 const MA: u32 = 0x9E37_79B1;
 const MB: u32 = 0x85EB_CA77;

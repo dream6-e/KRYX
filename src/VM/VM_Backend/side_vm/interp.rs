@@ -28,6 +28,14 @@ pub struct OpCodes {
     pub newtab: u8,
     pub gettab: u8,
     pub settab: u8,
+    pub store: u8,
+    pub load: u8,
+    pub bnot: u8,
+    pub lrot: u8,
+    pub rrot: u8,
+    pub cntlz: u8,
+    pub cntrz: u8,
+    pub swap: u8,
     pub rdb: u8,
     pub wrb: u8,
     pub chr: u8,
@@ -55,7 +63,12 @@ pub fn build_dispatcher(codes: &OpCodes, rng: &mut GenRng) -> (String, String) {
     let v_sp = rng.name();
     let v_st = rng.name();
     let v_op = rng.name();
-    let v_im = rng.name();
+    let v_loc = rng.name();
+    let v_ix = rng.name();
+    let v_oc = rng.name();
+    let v_i = rng.name();
+    let v_b = rng.name();
+    let v_bx = rng.name();
 
     // 位运算辅助（纯算术，不依赖宿主 bit32）
     let f_band = rng.name();
@@ -63,6 +76,24 @@ pub fn build_dispatcher(codes: &OpCodes, rng: &mut GenRng) -> (String, String) {
     let f_bxor = rng.name();
     let f_shl = rng.name();
     let f_shr = rng.name();
+    let f_bnot = rng.name();
+    let f_lrot = rng.name();
+    let f_rrot = rng.name();
+    let f_cntlz = rng.name();
+    let f_cntrz = rng.name();
+    let f_swap = rng.name();
+    let g_v = rng.name();
+    let g_n = rng.name();
+    let g_i = rng.name();
+    let g_r = rng.name();
+    let g_c = rng.name();
+    let g_p = rng.name();
+    let g_h = rng.name();
+    let g_l = rng.name();
+    let g_q = rng.name();
+    let g_q1 = rng.name();
+    let g_p2 = rng.name();
+    let g_k = rng.name();
     let h_a = rng.name();
     let h_b = rng.name();
     let h_r = rng.name();
@@ -83,12 +114,26 @@ pub fn build_dispatcher(codes: &OpCodes, rng: &mut GenRng) -> (String, String) {
     let r_z = rng.name();
     let r_h = rng.name();
 
+    // 常量表必须按 `Op::key()` 的顺序排列：分派分支里用 `{c}[n]` 索引，
+    // n 就是 key+1。早先手写这个列表时漏排过，导致分支编号整体错位、
+    // 分派到错误的指令（表现为「调用 nil」）。
+    let mut codes_all: Vec<(u8, u8)> = vec![
+        (0, codes.pushk), (1, codes.pushi), (2, codes.pop),
+        (3, codes.add), (4, codes.sub), (5, codes.mul), (6, codes.modulo),
+        (7, codes.band), (8, codes.bor), (9, codes.bxor), (10, codes.shl), (11, codes.shr),
+        (12, codes.newtab), (13, codes.gettab), (14, codes.settab),
+        (15, codes.bnot), (16, codes.lrot), (17, codes.rrot),
+        (18, codes.cntlz), (19, codes.cntrz), (20, codes.swap),
+        (21, codes.rdb), (22, codes.wrb), (23, codes.chr), (24, codes.cat),
+        (25, codes.store), (26, codes.load),
+        (27, codes.jmp), (28, codes.jz), (29, codes.ret),
+    ];
+    codes_all.sort_by_key(|(k, _)| *k);
+    assert_eq!(codes_all.len(), crate::VM::VM_Backend::side_vm::isa::Op::COUNT,
+        "常量表项数必须等于 Op::COUNT");
     let table = format!(
-        "{{{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}}}",
-        codes.pushk, codes.pushi, codes.pop, codes.add, codes.sub, codes.mul,
-        codes.modulo, codes.band, codes.bor, codes.bxor, codes.shl, codes.shr,
-        codes.newtab, codes.gettab, codes.settab, codes.rdb, codes.wrb, codes.chr,
-        codes.cat, codes.jmp, codes.jz, codes.ret
+        "{{{}}}",
+        codes_all.iter().map(|(_, c)| c.to_string()).collect::<Vec<_>>().join(",")
     );
 
     let src = format!(
@@ -104,8 +149,31 @@ pub fn build_dispatcher(codes: &OpCodes, rng: &mut GenRng) -> (String, String) {
          {h_a},{h_b},{h_p}=({h_a}-{h_ra})/2,({h_b}-{h_rb})/2,{h_p}*2 end return {h_r} end;\n\
          local function {f_shl}({h_a},{h_b}) return ({h_a}*2^{h_b})%4294967296 end;\n\
          local function {f_shr}({h_a},{h_b}) local {h_k}=2^{h_b} return ({h_a}-{h_a}%{h_k})/{h_k} end;\n\
+         local function {f_bnot}({g_v}) return 4294967295-({g_v}%4294967296) end;\n\
+         local function {f_lrot}({g_v},{g_n}) {g_n}={g_n}%32 if {g_n}==0 then return {g_v}%4294967296 end \
+         local {g_h}=({g_v}-{g_v}%65536)/65536 local {g_l}={g_v}-{g_h}*65536 \
+         if {g_n}<16 then local {g_q1}=16-{g_n} local {g_q}=({g_l}-{g_l}%2^{g_q1})/2^{g_q1} \
+         return (({g_h}*2^{g_n}+{g_q})%65536)*65536+((({g_l}-{g_q}*2^{g_q1})*2^{g_n}+({g_h}-{g_h}%2^{g_q1})/2^{g_q1})%65536) \
+         elseif {g_n}==16 then return {g_l}*65536+{g_h} \
+         else local {g_k}={g_n}-16 local {g_p2}=16-{g_k} local {g_q}=({g_h}-{g_h}%2^{g_p2})/2^{g_p2} \
+         return (({g_l}*2^{g_k}+{g_q})%65536)*65536+((({g_h}-{g_q}*2^{g_p2})*2^{g_k}+({g_l}-{g_l}%2^{g_p2})/2^{g_p2})%65536) end end;\n\
+         local function {f_rrot}({g_v},{g_n}) return {f_lrot}({g_v},(32-({g_n}%32))%32) end;\n\
+         local function {f_cntlz}({g_v}) {g_v}={g_v}%4294967296 if {g_v}==0 then return 32 end local {g_c}=0 while {g_v}<2147483648 do {g_v}={g_v}*2 {g_c}={g_c}+1 end return {g_c} end;\n\
+         local function {f_cntrz}({g_v}) {g_v}={g_v}%4294967296 if {g_v}==0 then return 32 end local {g_c}=0 while {g_v}%2==0 do {g_v}={g_v}/2 {g_c}={g_c}+1 end return {g_c} end;\n\
+         local function {f_swap}({g_v}) {g_v}={g_v}%4294967296 local {g_r}=0 for {g_i}=1,4 do local {g_p}=({g_v}%(2^({g_i}*8))-{g_v}%(2^(({g_i}-1)*8)))/2^(({g_i}-1)*8) {g_r}={g_r}+{g_p}*2^((4-{g_i})*8) end return {g_r}%4294967296 end;\n\
          local function {f_run}({v_code},{v_kst},{v_io})\n\
-         local {v_st},{v_sp},{v_pc}={{}},0,1;\n\
+         local {v_st},{v_sp},{v_pc}={{}},0,1;
+         local {v_loc}={{}};
+         -- 跳转目标是指令序号，必须建立「指令序号 -> 字节偏移」的索引。
+         -- 早先直接把序号当字节偏移用，等长指令时碰巧正确，一遇变长立即数就跑飞。
+         local {v_ix},{v_i},{v_b}={{}},0,1;
+         while {v_b}<=#{v_code} do {v_i}={v_i}+1 {v_ix}[{v_i}]={v_b}
+           local {v_oc}=string.byte({v_code},{v_b}) {v_b}={v_b}+1
+           if {v_oc}=={c}[1] or {v_oc}=={c}[2] or {v_oc}=={c}[26] or {v_oc}=={c}[27] or {v_oc}=={c}[28] or {v_oc}=={c}[29] or {v_oc}=={c}[30] then
+             while true do local q=string.byte({v_code},{v_b}) {v_b}={v_b}+1 if not q or q<128 then break end end
+           end
+         end;
+         {v_ix}[{v_i}+1]={v_b};\n\
          local {f_push}=function(x) {v_sp}={v_sp}+1 {v_st}[{v_sp}]=x end;\n\
          local {f_pop}=function() local x={v_st}[{v_sp}] {v_st}[{v_sp}]=nil {v_sp}={v_sp}-1 return x end;\n\
          local {f_rd}=function() local {r_b}=string.byte({v_code},{v_pc}) if not {r_b} then return -1 end {v_pc}={v_pc}+1 return {r_b} end;\n\
@@ -130,13 +198,21 @@ pub fn build_dispatcher(codes: &OpCodes, rng: &mut GenRng) -> (String, String) {
          elseif {v_op}=={c}[13] then {f_push}({{}})\n\
          elseif {v_op}=={c}[14] then local k,t={f_pop}(),{f_pop}() {f_push}(t[k])\n\
          elseif {v_op}=={c}[15] then local v,k,t={f_pop}(),{f_pop}(),{f_pop}() t[k]=v\n\
-         elseif {v_op}=={c}[16] then local p,x={f_pop}(),{f_pop}() {f_push}({v_io}[1](x,p))\n\
-         elseif {v_op}=={c}[17] then local v,p,x={f_pop}(),{f_pop}(),{f_pop}() {v_io}[2](x,p,v)\n\
-         elseif {v_op}=={c}[18] then local n={f_pop}() {f_push}({v_io}[3](n))\n\
-         elseif {v_op}=={c}[19] then local t={f_pop}() {f_push}({v_io}[4](t))\n\
-         elseif {v_op}=={c}[20] then {v_pc}={f_var}()+1\n\
-         elseif {v_op}=={c}[21] then local d={f_var}() if not {f_pop}() then {v_pc}=d+1 end\n\
-         elseif {v_op}=={c}[22] then return {f_pop}()\n\
+         elseif {v_op}=={c}[16] then local a={f_pop}() {f_push}({f_bnot}(a))\n\
+         elseif {v_op}=={c}[17] then local b,a={f_pop}(),{f_pop}() {f_push}({f_lrot}(a,b))\n\
+         elseif {v_op}=={c}[18] then local b,a={f_pop}(),{f_pop}() {f_push}({f_rrot}(a,b))\n\
+         elseif {v_op}=={c}[19] then local a={f_pop}() {f_push}({f_cntlz}(a))\n\
+         elseif {v_op}=={c}[20] then local a={f_pop}() {f_push}({f_cntrz}(a))\n\
+         elseif {v_op}=={c}[21] then local a={f_pop}() {f_push}({f_swap}(a))\n\
+         elseif {v_op}=={c}[22] then local p,x={f_pop}(),{f_pop}() {f_push}({v_io}[1](x,p))\n\
+         elseif {v_op}=={c}[23] then local v,p,x={f_pop}(),{f_pop}(),{f_pop}() {v_io}[2](x,p,v)\n\
+         elseif {v_op}=={c}[24] then local n={f_pop}() {f_push}({v_io}[3](n))\n\
+         elseif {v_op}=={c}[25] then local t={f_pop}() {f_push}({v_io}[4](t))\n\
+         elseif {v_op}=={c}[26] then {v_loc}[{f_var}()]={f_pop}()\n\
+         elseif {v_op}=={c}[27] then {f_push}({v_loc}[{f_var}()])\n\
+         elseif {v_op}=={c}[28] then {v_pc}={v_ix}[{f_var}()+1]\n\
+         elseif {v_op}=={c}[29] then local d={f_var}() local t={f_pop}() if t==nil or t==false or t==0 then {v_pc}={v_ix}[d+1] end\n\
+         elseif {v_op}=={c}[30] then return {f_pop}()\n\
          else return nil end\n\
          end\n\
          end;\n",
@@ -150,11 +226,34 @@ pub fn build_dispatcher(codes: &OpCodes, rng: &mut GenRng) -> (String, String) {
         v_sp = v_sp,
         v_pc = v_pc,
         v_op = v_op,
+        v_loc = v_loc,
+        v_ix = v_ix,
+        v_oc = v_oc,
+        v_i = v_i,
+        v_b = v_b,
         f_band = f_band,
         f_bor = f_bor,
         f_bxor = f_bxor,
         f_shl = f_shl,
         f_shr = f_shr,
+        f_bnot = f_bnot,
+        f_lrot = f_lrot,
+        f_rrot = f_rrot,
+        f_cntlz = f_cntlz,
+        f_cntrz = f_cntrz,
+        f_swap = f_swap,
+        g_v = g_v,
+        g_n = g_n,
+        g_i = g_i,
+        g_r = g_r,
+        g_c = g_c,
+        g_p = g_p,
+        g_h = g_h,
+        g_l = g_l,
+        g_q = g_q,
+        g_q1 = g_q1,
+        g_p2 = g_p2,
+        g_k = g_k,
         f_push = f_push,
         f_pop = f_pop,
         f_rd = f_rd,
@@ -192,8 +291,11 @@ mod tests {
                 3 => Op::Add, 4 => Op::Sub, 5 => Op::Mul, 6 => Op::Mod,
                 7 => Op::Band, 8 => Op::Bor, 9 => Op::Bxor, 10 => Op::Shl, 11 => Op::Shr,
                 12 => Op::NewTab, 13 => Op::GetTab, 14 => Op::SetTab,
-                15 => Op::Rdb, 16 => Op::Wrb, 17 => Op::Chr, 18 => Op::Cat,
-                19 => Op::Jmp(0), 20 => Op::Jz(0), 21 => Op::Ret,
+                15 => Op::Bnot, 16 => Op::Lrot, 17 => Op::Rrot,
+                18 => Op::Cntlz, 19 => Op::Cntrz, 20 => Op::Swap,
+                21 => Op::Rdb, 22 => Op::Wrb, 23 => Op::Chr, 24 => Op::Cat,
+                25 => Op::Store(0), 26 => Op::Load(0),
+                27 => Op::Jmp(0), 28 => Op::Jz(0), 29 => Op::Ret,
                 _ => unreachable!(),
             };
             map.code_of(&op)
@@ -202,8 +304,11 @@ mod tests {
             pushk: get(0), pushi: get(1), pop: get(2), add: get(3), sub: get(4),
             mul: get(5), modulo: get(6), band: get(7), bor: get(8), bxor: get(9),
             shl: get(10), shr: get(11), newtab: get(12), gettab: get(13),
-            settab: get(14), rdb: get(15), wrb: get(16), chr: get(17),
-            cat: get(18), jmp: get(19), jz: get(20), ret: get(21),
+            settab: get(14), bnot: get(15), lrot: get(16), rrot: get(17),
+            cntlz: get(18), cntrz: get(19), swap: get(20),
+            rdb: get(21), wrb: get(22), chr: get(23),
+            cat: get(24), store: get(25), load: get(26),
+            jmp: get(27), jz: get(28), ret: get(29),
         }
     }
 

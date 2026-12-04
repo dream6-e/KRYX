@@ -34,6 +34,19 @@ pub enum Op {
     /// `t k v →`
     SetTab,
 
+    /// `a → ~a`（按 32 位取反）
+    Bnot,
+    /// `a n → 循环左移`（32 位）
+    Lrot,
+    /// `a n → 循环右移`（32 位）
+    Rrot,
+    /// `a → 前导零个数`（32 位）
+    Cntlz,
+    /// `a → 尾随零个数`（32 位）
+    Cntrz,
+    /// `a → 字节交换`（32 位，bswap）
+    Swap,
+
     /// `buf pos → byte`（唯一 I/O）
     Rdb,
     /// `buf pos b →`（唯一 I/O）
@@ -43,9 +56,17 @@ pub enum Op {
     /// `t → table.concat(t)`（唯一 I/O）
     Cat,
 
+    /// `v →` 存进局部槽 n
+    Store(u32),
+    /// `→ v` 从局部槽 n 取值
+    Load(u32),
+
     /// 无条件跳转，目标是指令序号
     Jmp(u32),
-    /// 栈顶为假则跳转（无论真假都弹栈）
+    /// 弹栈顶，若为 nil / false / **0** 则跳转。
+    ///
+    /// 注意「0 也算假」：Lua 原生真值里 0 是真的，直接用 `not` 会让
+    /// `count-5 == 0` 这种循环条件永远不成立（本工程踩过死循环）。
     Jz(u32),
 
     /// 结束，返回栈顶
@@ -71,17 +92,25 @@ impl Op {
             Op::NewTab => 12,
             Op::GetTab => 13,
             Op::SetTab => 14,
-            Op::Rdb => 15,
-            Op::Wrb => 16,
-            Op::Chr => 17,
-            Op::Cat => 18,
-            Op::Jmp(_) => 19,
-            Op::Jz(_) => 20,
-            Op::Ret => 21,
+            Op::Bnot => 15,
+            Op::Lrot => 16,
+            Op::Rrot => 17,
+            Op::Cntlz => 18,
+            Op::Cntrz => 19,
+            Op::Swap => 20,
+            Op::Rdb => 21,
+            Op::Wrb => 22,
+            Op::Chr => 23,
+            Op::Cat => 24,
+            Op::Store(_) => 25,
+            Op::Load(_) => 26,
+            Op::Jmp(_) => 27,
+            Op::Jz(_) => 28,
+            Op::Ret => 29,
         }
     }
 
-    pub const COUNT: usize = 22;
+    pub const COUNT: usize = 30;
 }
 
 /// 操作码编号映射。每份产物重排一次，且**不把同组指令编在一起**（方案 §5.1a 规则 3）。
@@ -187,6 +216,7 @@ impl Assembler {
             match op {
                 Op::PushK(i) => put_varint(&mut out, *i as u64),
                 Op::PushI(i) => put_svarint(&mut out, *i),
+                Op::Store(i) | Op::Load(i) => put_varint(&mut out, *i as u64),
                 Op::Jmp(t) | Op::Jz(t) => {
                     assert_ne!(*t, PLACEHOLDER, "存在未回填的跳转");
                     put_varint(&mut out, *t as u64)

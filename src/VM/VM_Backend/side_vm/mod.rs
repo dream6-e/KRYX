@@ -11,8 +11,10 @@
 //! - [`isa`] —— 22 条栈式指令、操作码随机映射、汇编器（方案 §5）
 //! - [`interp`] —— 分派器源码生成（方案 §5/§6 阶段 1）
 //! - [`probe`] —— 环境绑定探针与 key 字节码（方案 §6 阶段 2）
+//! - [`ir`] —— IR 构建器：构建期寄存器风格，产物仍是纯栈字节码
 
 pub mod interp;
+pub mod ir;
 pub mod isa;
 pub mod lua_wire;
 pub mod probe;

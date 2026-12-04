@@ -176,22 +176,45 @@ pub fn key_program(probes: &Probes, rng: &mut GenRng, map: &super::isa::OpMap) -
         a.emit(Op::GetTab);
     };
 
-    load(&mut a, 1);
-    a.emit(Op::PushI(rng.range(200, 255) as i64));
-    a.emit(Op::Mul);
-    load(&mut a, 2);
-    a.emit(Op::Add);
-    a.emit(Op::PushI(rng.range(17, 61) as i64));
-    a.emit(Op::Mul);
-    load(&mut a, 3);
-    a.emit(Op::Add);
-    a.emit(Op::PushI(rng.range(101, 199) as i64));
-    a.emit(Op::Mul);
-    load(&mut a, 4);
-    a.emit(Op::Add);
-    // 混入盐：常量池第 1 项
-    a.emit(Op::PushK(1));
-    a.emit(Op::Add);
+    // 设计要点：**每一步都要先乘一个 ≥257 的奇乘数再取模 2^32**，
+    // 否则会出现「改了一个探针但 key 不变」的碰撞。
+    // 早先的版本只在中间乘了几次、最后才取模 256，实测 1/4 概率碰撞。
+    //
+    // 结构：h = 初始盐；对每个 p：h = ((h * m_i) + p_i * c_i) mod 2^32
+    // 最后一个 m_i 与 2^32 互质 ⇒ 任意 p_i 变化都会改变 h（mod 2^32 单射）。
+    // 输出 key = h mod 256。
+    a.emit(Op::PushK(1)); // 盐作为初始 h
+
+    let mul_a = rng.range(1009, 65521) as i64 | 1;
+    let mul_b = rng.range(1009, 65521) as i64 | 1;
+    let mul_c = rng.range(1009, 65521) as i64 | 1;
+    let mul_d = rng.range(1009, 65521) as i64 | 1;
+    let add_a = rng.range(1009, 65521) as i64 | 1;
+    let add_b = rng.range(1009, 65521) as i64 | 1;
+    let add_c = rng.range(1009, 65521) as i64 | 1;
+    let add_d = rng.range(1009, 65521) as i64 | 1;
+
+    for (i, (mul, add)) in [
+        (mul_a, add_a),
+        (mul_b, add_b),
+        (mul_c, add_c),
+        (mul_d, add_d),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        a.emit(Op::PushI(mul));
+        a.emit(Op::Mul);
+        // 取模 2^32，控制数值增长
+        a.emit(Op::PushI(4294967296));
+        a.emit(Op::Mod);
+        load(&mut a, i as i64 + 1);
+        a.emit(Op::PushI(add));
+        a.emit(Op::Mul);
+        a.emit(Op::Add);
+    }
+    a.emit(Op::PushI(4294967296));
+    a.emit(Op::Mod);
     a.emit(Op::PushI(256));
     a.emit(Op::Mod);
     a.emit(Op::Ret);
@@ -233,8 +256,11 @@ mod tests {
                 3 => Op::Add, 4 => Op::Sub, 5 => Op::Mul, 6 => Op::Mod,
                 7 => Op::Band, 8 => Op::Bor, 9 => Op::Bxor, 10 => Op::Shl, 11 => Op::Shr,
                 12 => Op::NewTab, 13 => Op::GetTab, 14 => Op::SetTab,
-                15 => Op::Rdb, 16 => Op::Wrb, 17 => Op::Chr, 18 => Op::Cat,
-                19 => Op::Jmp(0), 20 => Op::Jz(0), 21 => Op::Ret,
+                15 => Op::Bnot, 16 => Op::Lrot, 17 => Op::Rrot,
+                18 => Op::Cntlz, 19 => Op::Cntrz, 20 => Op::Swap,
+                21 => Op::Rdb, 22 => Op::Wrb, 23 => Op::Chr, 24 => Op::Cat,
+                25 => Op::Store(0), 26 => Op::Load(0),
+                27 => Op::Jmp(0), 28 => Op::Jz(0), 29 => Op::Ret,
                 _ => unreachable!(),
             };
             map.code_of(&op)
@@ -243,8 +269,11 @@ mod tests {
             pushk: get(0), pushi: get(1), pop: get(2), add: get(3), sub: get(4),
             mul: get(5), modulo: get(6), band: get(7), bor: get(8), bxor: get(9),
             shl: get(10), shr: get(11), newtab: get(12), gettab: get(13),
-            settab: get(14), rdb: get(15), wrb: get(16), chr: get(17),
-            cat: get(18), jmp: get(19), jz: get(20), ret: get(21),
+            settab: get(14), bnot: get(15), lrot: get(16), rrot: get(17),
+            cntlz: get(18), cntrz: get(19), swap: get(20),
+            rdb: get(21), wrb: get(22), chr: get(23),
+            cat: get(24), store: get(25), load: get(26),
+            jmp: get(27), jz: get(28), ret: get(29),
         }
     }
 
