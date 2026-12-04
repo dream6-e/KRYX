@@ -124,21 +124,30 @@ fn main() {
             let mut deserializer = Deserializer::new(bytes);
             let decoded_chunk = deserializer.decode_file();
             let vm_ctx = VmContext::new();
-            
-            let private_payload = Serializer::serialize(&decoded_chunk, &vm_ctx);
-            
-            let vm_generator = Generator::new(vm_ctx);
-            let obfuscated_vm = vm_generator.build(&private_payload);
+
+            let luraph_mode = args.iter().any(|a| a == "--luraph");
+            let obfuscated_vm = if luraph_mode {
+                // Luraph 风格后端（规则 #9 授权：VM 结构 + 加密算法重构）
+                kryvex_ob::VM::LuraphStyle::build(&decoded_chunk, &vm_ctx)
+            } else {
+                let private_payload = Serializer::serialize(&decoded_chunk, &vm_ctx);
+                let vm_generator = Generator::new(vm_ctx);
+                vm_generator.build(&private_payload)
+            };
 
             let obfuscated_vm_clone = obfuscated_vm.clone();
             let h2 = thread::spawn(move || {
                 let _ = std::fs::write("process/process1.lua", obfuscated_vm_clone);
             });
-            let compressed_vm = match Compressor::compress(&obfuscated_vm) {
-                Ok(code) => code,
-                Err(e) => {
-                    eprintln!("{}", e);
-                    process::exit(1);
+            let compressed_vm = if luraph_mode {
+                obfuscated_vm.clone()
+            } else {
+                match Compressor::compress(&obfuscated_vm) {
+                    Ok(code) => code,
+                    Err(e) => {
+                        eprintln!("{}", e);
+                        process::exit(1);
+                    }
                 }
             };
 
@@ -147,16 +156,22 @@ fn main() {
                 let _ = std::fs::write("process/process2.lua", compressed_vm_clone);
             });
 
-            let processed_vm = match RadixSieve::apply(&compressed_vm, None) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("\x1b[1;31mKRYVEX: \x1b[0m 数字转换失败: {}", e);
-                    process::exit(1);
+            let processed_vm = if luraph_mode {
+                compressed_vm.clone()
+            } else {
+                match RadixSieve::apply(&compressed_vm, None) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("\x1b[1;31mKRYVEX: \x1b[0m 数字转换失败: {}", e);
+                        process::exit(1);
+                    }
                 }
             };
             let _ = std::fs::write("process/process3.lua", &processed_vm);
 
-            let final_code = if args.contains(&"MB".to_string()) {
+            let final_code = if luraph_mode {
+                format!("{}\n", processed_vm)
+            } else if args.contains(&"MB".to_string()) {
                 let packed_vm = packer::pack_lua(&processed_vm);
                 let compressed_packed_vm = match Compressor::compress(&packed_vm) {
                     Ok(code) => code,
@@ -177,7 +192,7 @@ fn main() {
             };
 
             // 风格通道（Luraph 样例模仿）：在压缩器/数字转换之后、写盘之前做纯文本语义保持变换
-            let final_code = kryvex_ob::VM::VM_Backend::StylePass::apply(&final_code);
+            let final_code = if luraph_mode { final_code } else { kryvex_ob::VM::VM_Backend::StylePass::apply(&final_code) };
 
             let mut file = match std::fs::File::create(&out_path) {
                 Ok(f) => f,
