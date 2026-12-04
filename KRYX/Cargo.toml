@@ -1,0 +1,36 @@
+[package]
+name = "kryvex_ob"
+version = "0.1.0"
+edition = "2024"
+default-run = "kryvex-simple"
+
+[dependencies]
+# 规则#1：纯 rust 编写、不要外部库 —— 原 rand/regex 依赖已移除，
+# 由自研 src/rng（SplitMix64 + 种子管理）与手写数字匹配器替代
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+opt-level = 1
+debug = true
+
+[lib]
+name = "kryvex_ob"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kryvex-simple"
+path = "src/main.rs"
+
+[workspace]
+# CLI 子包（kryvex_cli，依赖 crossterm）暂时移出 workspace：
+#   1. 规则#1 要求纯 rust 不要外部库，crossterm 属外部依赖；
+#   2. AI必读/README.md 明确「AI不要使用混淆器的CLI」；
+#   3. 沙箱离线无法访问 crates.io，保留在 members 里会阻塞整个 workspace 解析。
+# CLI/ 目录与源文件原样保留，未做任何修改；主指令 cargo run -- test.lua 不受影响。
+members = []
+default-members = ["."]

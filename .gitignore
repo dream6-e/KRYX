@@ -1,0 +1,9 @@
+.toolchains/
+target/
+.analysis/
+
+# KRYX 混淆器项目（构建产物与第三方 vendor 源码不入库；vendor 已在 KRYX.zip/环境.zip 内）
+KRYX/vendor/
+KRYX/target/
+target/
+KRYX/toolchains/
