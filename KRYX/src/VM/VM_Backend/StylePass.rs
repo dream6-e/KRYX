@@ -42,13 +42,13 @@ fn style_number(v: u64, rng: &mut StdRng) -> String {
         return "0".to_string();
     }
     let pick = rng.below(100);
-    if pick < 28 {
+    if pick < 30 {
         v.to_string()
-    } else if pick < 52 {
+    } else if pick < 58 {
         if rng.random_bool(0.5) { format!("0x{:x}", v) } else { format!("0X{:X}", v) }
-    } else if pick < 72 {
+    } else if pick < 78 {
         if rng.random_bool(0.5) { format!("0b{:b}", v) } else { format!("0B{:b}", v) }
-    } else if pick < 86 {
+    } else if pick < 82 {
         // hex：混合大小写 + 下划线分组 + 可选前导零填充（样例 0X00_1Da7700b 风格）
         let h = format!("{:X}", v);
         let mut out = String::new();
@@ -65,11 +65,11 @@ fn style_number(v: u64, rng: &mut StdRng) -> String {
                 i += 1;
             }
             if i < h.len() {
-                if rng.random_bool(0.25) { out.push_str("__"); } else { out.push('_'); }
+                if rng.random_bool(0.7) { out.push_str("__"); } else { out.push('_'); }
             }
         }
         if rng.random_bool(0.5) { format!("0x{}", out) } else { format!("0X{}", out) }
-    } else if pick < 93 {
+    } else if pick < 87 {
         // 二进制 + 下划线分组（样例 0B1__10__1101 风格，仅内部分组）
         let b = format!("{:b}", v);
         let mut out = String::new();
@@ -82,7 +82,7 @@ fn style_number(v: u64, rng: &mut StdRng) -> String {
                 i += 1;
             }
             if i < b.len() {
-                if rng.random_bool(0.3) { out.push_str("__"); } else { out.push('_'); }
+                if rng.random_bool(0.6) { out.push_str("__"); } else { out.push('_'); }
             }
         }
         if rng.random_bool(0.5) { format!("0b{}", out) } else { format!("0B{}", out) }
@@ -183,7 +183,7 @@ fn pass_structural(src: &str) -> String {
                 !is_word_byte(pb) && pb != b'.' && pb != b':' && pb != b')' && pb != b'}'
                     && pb != b']' && !pb.is_ascii_digit() && pb != b'\'' && pb != b'"'
             };
-            if DO_B && prev_ok && rng.random_bool(0.15) {
+            if DO_B && prev_ok && rng.random_bool(0.30) {
                 edits.push((start, i, format!("({})", word)));
             }
         }
@@ -205,7 +205,7 @@ fn pass_structural(src: &str) -> String {
                         let operand = &src[os..k];
                         let delim_ok = k >= len
                             || matches!(bytes[k], b' ' | b'\t' | b'\n' | b'\r' | b';' | b')');
-                        if !is_keyword(operand) && delim_ok && rng.random_bool(0.55) {
+                        if !is_keyword(operand) && delim_ok && rng.random_bool(0.85) {
                             edits.push((start, k, format!("{}{}={}", word, op, operand)));
                         }
                     }
@@ -216,9 +216,9 @@ fn pass_structural(src: &str) -> String {
 
     // ---- D. continue 守卫（恒假比较，永不触发） ----
     for &pos in loop_do_positions.iter().filter(|_| DO_D) {
-        if rng.random_bool(0.30) {
+        if rng.random_bool(0.70) {
             let mut guard = String::new();
-            let n = if rng.random_bool(0.30) { 2 } else { 1 };
+            let n = if rng.random_bool(0.3) { 2 } else { 1 };
             for _ in 0..n {
                 let a: u64 = (16 + rng.below(2000)) as u64;
                 let k = (1 + rng.below(2000)) as u64;
@@ -302,18 +302,18 @@ fn reencode_string(content: &str, quote: u8, rng: &mut StdRng) -> Option<String>
     res.push(quote as char);
     for (k, &b) in out.iter().enumerate() {
         // \z+空格 插入：仅当下一个值字符非空白（两种 \z 语义下结果一致，已验证）
-        if k > 0 && rng.random_bool(0.08) && !matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+        if k > 0 && rng.random_bool(0.06) && !matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
             res.push_str("\\z ");
         }
         if b == quote || b == b'\\' {
             res.push_str(&format!("\\{:03}", b));
         } else if (32..127).contains(&b) {
             let pick = rng.below(100);
-            if pick < 55 {
+            if pick < 79 {
                 res.push(b as char);
-            } else if pick < 75 {
+            } else if pick < 89 {
                 res.push_str(&format!("\\{:03}", b));
-            } else if pick < 90 {
+            } else if pick < 96 {
                 res.push_str(&format!("\\x{:02X}", b));
             } else {
                 res.push_str(&format!("\\u{{{:02X}}}", b));
@@ -431,5 +431,194 @@ fn pass_surface(src: &str) -> String {
 /// 对最终输出文本做风格化（两轮）。所有变换均语义保持。
 pub fn apply(src: &str) -> String {
     let round1 = pass_structural(src);
-    pass_surface(&round1)
+    let round2 = pass_surface(&round1);
+    pass_semicolons(&round2)
 }
+
+
+/// 第三轮：分号密度通道（模仿样例 2502–3368 个分号的密集语句边界风格）。
+/// 安全规则（已在 luau 逐条 + 全文件 5/5 语义验证）：
+///   - 仅在"值结尾 token"（end/break/continue/nil/true/false/.../用户标识符/数字/字符串/] /}/调用右括号）
+///     且"下一 token 是语句开头"（end/else/elseif/until/return/local/if/while/for/repeat/break/continue/
+///     function/goto/do）之间插入 `;`。
+///   - 右括号 `)` 仅当对应 `(` 是"调用"而非"函数定义参数列表"时才作为值结尾插分号
+///     （Luau 不允许 `function(a,b);` 形态：函数体尚未开始，已实测报错）。
+///   - 字符串/注释内部不动（复用 find_string_and_comment_ranges）。
+///   - `...` 识别为单个 word token（vararg 表达式结尾可接分号）。
+fn pass_semicolons(src: &str) -> String {
+    const STMT_WORDS: [&str; 14] = [
+        "end", "else", "elseif", "until", "return", "local", "if", "while", "for", "repeat",
+        "break", "continue", "function", "goto",
+    ];
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let ranges = find_string_and_comment_ranges(src);
+    let mut rng = rng();
+
+    #[derive(Clone, Copy)]
+    struct Tok {
+        kind: u8, // 0=word 1=num 2=str/comment 3=punct
+        start: usize,
+        end: usize,
+    }
+    let mut toks: Vec<Tok> = Vec::with_capacity(len / 3 + 16);
+    let mut i = 0usize;
+    let mut ridx = 0usize;
+    while i < len {
+        while ridx < ranges.len() && ranges[ridx].1 <= i {
+            ridx += 1;
+        }
+        if ridx < ranges.len() && i >= ranges[ridx].0 && i < ranges[ridx].1 {
+            let (s, e) = ranges[ridx];
+            toks.push(Tok { kind: 2, start: s, end: e });
+            i = e;
+            ridx += 1;
+            continue;
+        }
+        let c = bytes[i];
+        if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+            i += 1;
+            continue;
+        }
+        if c == b'.' && i + 2 < len && bytes[i + 1] == b'.' && bytes[i + 2] == b'.' {
+            toks.push(Tok { kind: 0, start: i, end: i + 3 });
+            i += 3;
+            continue;
+        }
+        if is_word_start(c) {
+            let start = i;
+            i += 1;
+            while i < len && is_word_byte(bytes[i]) {
+                i += 1;
+            }
+            toks.push(Tok { kind: 0, start, end: i });
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let start = i;
+            if c == b'0' && i + 1 < len && matches!(bytes[i + 1], b'x' | b'X') {
+                i += 2;
+                while i < len && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                    i += 1;
+                }
+            } else if c == b'0' && i + 1 < len && matches!(bytes[i + 1], b'b' | b'B') {
+                i += 2;
+                while i < len && (bytes[i] == b'0' || bytes[i] == b'1' || bytes[i] == b'_') {
+                    i += 1;
+                }
+            } else {
+                while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if i + 1 < len && bytes[i] == b'.' && (bytes[i + 1].is_ascii_digit() || bytes[i + 1] == b'_') {
+                    i += 1;
+                    while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                } else if i < len && bytes[i] == b'.' && i + 1 >= len {
+                    i += 1;
+                }
+                if i < len && (bytes[i] == b'e' || bytes[i] == b'E') {
+                    let mut j = i + 1;
+                    if j < len && (bytes[j] == b'+' || bytes[j] == b'-') {
+                        j += 1;
+                    }
+                    if j < len && bytes[j].is_ascii_digit() {
+                        i = j;
+                        while i < len && bytes[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            toks.push(Tok { kind: 1, start, end: i });
+            continue;
+        }
+        toks.push(Tok { kind: 3, start: i, end: i + 1 });
+        i += 1;
+    }
+
+    let mut paren_stack: Vec<bool> = Vec::new();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let n = toks.len();
+    for idx in 0..n {
+        let t = toks[idx];
+        if t.kind == 3 && bytes[t.start] == b'(' {
+            let mut is_def = false;
+            if idx > 0 {
+                let prev = toks[idx - 1];
+                if prev.kind == 0 {
+                    let pw = &src[prev.start..prev.end];
+                    if pw == "function" {
+                        is_def = true;
+                    } else if !is_keyword(pw) && idx > 1 {
+                        let prev2 = toks[idx - 2];
+                        if prev2.kind == 0 && &src[prev2.start..prev2.end] == "function" {
+                            is_def = true;
+                        }
+                    }
+                }
+            }
+            paren_stack.push(is_def);
+        }
+        // 值结尾 → 语句开头 边界（通用）
+        if idx + 1 < n {
+            let nx = toks[idx + 1];
+            let mut insert = false;
+            if nx.kind == 0 {
+                let nw = &src[nx.start..nx.end];
+                if is_keyword(nw) {
+                    if STMT_WORDS.contains(&nw) {
+                        insert = true;
+                    }
+                } else if is_word_start(nw.as_bytes()[0]) {
+                    insert = true;
+                }
+            }
+            if insert {
+                let value_end = match t.kind {
+                    0 => {
+                        let w = &src[t.start..t.end];
+                        w == "..." || matches!(w, "end" | "break" | "continue" | "nil" | "true" | "false")
+                            || !is_keyword(w)
+                    }
+                    1 => true,
+                    2 => {
+                        // 注释 token 后不插分号（保护品牌头行与任何注释形态）；字符串后可插
+                        let tw = &src[t.start..t.end];
+                        !tw.starts_with("--")
+                    }
+                    3 => {
+                        let c = bytes[t.start];
+                        if c == b']' || c == b'}' {
+                            true
+                        } else if c == b')' {
+                            // 调用右括号：弹出栈判定
+                            let is_def = paren_stack.last().copied().unwrap_or(false);
+                            !is_def
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                if value_end {
+                    // `)` 的栈弹出在此统一处理（避免重复弹）
+                    if t.kind == 3 && bytes[t.start] == b')' {
+                        paren_stack.pop();
+                    }
+                    if rng.random_bool(SEMI_P) {
+                        edits.push((t.end, t.end, " ;".to_string()));
+                    }
+                }
+            }
+        } else if t.kind == 3 && bytes[t.start] == b')' {
+            paren_stack.pop();
+        }
+    }
+
+    apply_edits(src, edits)
+}
+
+/// 分号插入概率（目标：样例 2502–3368 分号；基线约 800）
+const SEMI_P: f64 = 0.92;
