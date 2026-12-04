@@ -15,8 +15,10 @@
 //! - [`kx1_ir`] —— KX1 解密链的 IR 程序（方案 §6 阶段 3）
 //! - [`emit`] —— 把分派器 + 字节码编成产物可用的 Lua 段（方案 §6 阶段 1.1）
 
+pub mod chunk_oracle;
 pub mod emit;
 pub mod interp;
+pub mod iter_chunk;
 pub mod ir;
 pub mod isa;
 pub mod kx1_ir;

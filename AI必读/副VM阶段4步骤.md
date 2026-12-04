@@ -194,3 +194,49 @@ $ grep -c "build_side_vm|side_vm::" src/VM/VM_Backend/Generator/impl_generator.r
 阶段 4（`dec_chunk` + protos 工作栈）现在可以开工了：接线已有，
 `parts` 里加一段即可。但要注意 6.3 的体积已超预算，
 923 条指令的 `dec_chunk` 会继续推高。
+
+---
+
+## 7. 阶段 4.1 进展：迭代版 `dec_chunk` 已对拍通过
+
+### 7.1 做了什么
+
+新增两个模块，**都不产出代码进产物**（只有 `#[cfg(test)]` 用到）：
+
+| 文件 | 内容 |
+|---|---|
+| `src/VM/VM_Backend/side_vm/iter_chunk.rs` | 迭代版 `dec_chunk` 的 **Lua 源码生成器**（`build_iterative_dec_chunk`） |
+| `src/VM/VM_Backend/side_vm/chunk_oracle.rs` | **Rust 侧参照解码器**，按 `rewrite_chunk` 的格式独立解字节流，用作对拍基准 |
+
+迭代版没有用「简单前序 + 显式栈」，因为递归版的 `protos` 段是**先读子节点个数、
+再循环读每个子节点**，而这个个数是**进入 protos 阶段才读**的。工作栈项因此是
+`{c = proto, n = 还没收的子节点数}`，且 **debug 段必须在子节点全部收完之后才读**——
+这一条搞错会让字节流整体错位（本次实现中确实踩到过）。
+
+### 7.2 对拍结果
+
+| 用例 | 规模 | 结果 |
+|---|---|---|
+| `iterative_matches_rust_oracle` | 根 + 2 子节点 + 1 孙子（3 层，3 种不同列序） | **逐字段一致** |
+| `iterative_handles_deep_nesting` | 300 层单链 | **逐字段一致，不爆栈** |
+
+比对内容：`n/ld/lld/nups/numparams/is_vararg/maxstack`、全部指令四元组、
+常量前 6 项（走惰性元表解密）、以及整棵子树结构。
+
+### 7.3 全量回归
+
+- `cargo test --all-targets --release` → **140 passed**（原 138 + 新增 2）
+- `tools/test-obfuscation.sh --ignore-timing --rounds 2` → **21/21 PASS**（连跑 3 次，
+  其中 1 次出现 `test/benchmark.lua` 偶发失败，属已知计时抖动）
+- `examples/print.lua` 产物输出与源 **diff 为空**（115,517 B）
+
+### 7.4 与递归版的差异（为什么必须迭代）
+
+递归版在 300 层时会让 Lua 侧调用栈达到 300 层；翻译成 IR 后副 VM 是**线性指令流
++ 固定槽位**，没有「函数调用自身」，所以必须先有迭代版才能进阶段 4.2。
+工作栈是普通表，深度不受限。
+
+### 7.5 下一步（4.2）
+
+把 `build_iterative_dec_chunk` 生成的 Lua 逐段翻译成 KX1 指令，接进
+`emit.rs` 的 protos 工作栈。注意 §6.3：体积已超方案预算，4.2 会继续推高。
