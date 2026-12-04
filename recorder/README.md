@@ -1,0 +1,180 @@
+# envlog —— 通用 Lua/Luau 环境记录器
+
+动态记录混淆脚本运行期间的「环境行为」：它读了哪些全局、调用了哪些外部对象、边界上的副作用、
+回调注册与触发、错误传播链。用于反调试/反篡改样本的动态剖析，**不依赖任何特定混淆器**。
+
+## 设计边界
+
+- C++ 宿主层插桩（不是 Lua 层 hook，后者可被 `debug.sethook` 清掉且不通用）。
+- 脚本的全局环境被替换为「环境代理表」：读 → `__index` 记录并返回包装器/代理/原始值；
+  写 → `__newindex` 记录。原始全局表只读保留，语义与 stock 一致。
+- 外部世界（Roblox 的 `game`、executor 的 `hookfunction` 等）实体化为**代理对象**；
+  代理的索引/调用都会被记录。
+- 真实副作用不会发生：网络、`Kick`、`Shutdown` 等都落到代理上，无任何真实效果。
+- **代理驻留（interning）**：同一路径的代理永远返回同一 userdata（如 `game.workspace == game.workspace`
+  为真），对应真实宿主对象的身份语义。
+- **代理 operator 为真值 userdata 语义**：`==` 为引用相等，算术/取负/拼接/比较/迭代/取长一律
+  报错（真实 userdata 无这些元方法）——避免样本用「假环境才会有的行为」识破记录器。
+- **`getfenv()`/`getgenv()`/`getrenv()` 返回「快照」普通表**：包含全部原始全局
+  （包装器值与 `_ENV` 读取结果一致、引用共享）+ Roblox 生态根对象 + mock，
+  支持 `pairs`/`next` 原始迭代（stock 语义，反调试样本常用迭代环境表做校验和）；
+  `_G`/`_ENV` 自引用。
+
+## 构建与运行
+
+```sh
+make            # 输出 ./envlog，需要 Environment/vendor/luau-0.735 完整源码
+./envlog [选项] <样本.lua>
+```
+
+### 画像（persona）
+
+| 画像 | 含义 |
+|---|---|
+| （默认）stock | 与 stock `luau` CLI 逐字节一致：未知全局一律 nil，executor API 不存在 |
+| `--roblox` | Roblox 画像：`game`/`workspace`/`Instance`/`task`/`hookfunction`/… 实体化为代理；`getgenv()` 返回可迭代快照 |
+| `--autovivify` | 所有未知全局都实体化为代理（捕获最多，可能触发蜜罐） |
+
+### Mock 画像（用户显式指定，全程记录）
+
+`--mock 名字=值`（可多次），优先级最高（仅次于脚本自己写入环境的键；覆盖预置画像）：
+
+```
+--mock game=false          假值
+--mock Enum=nil            nil（同 stock）
+--mock name=num:1.5        数值 1.5
+--mock name=str:文本        字符串
+--mock name=fn:false       可调用 mock，永远返回 false
+--mock name=fn:num:2.5     可调用 mock，永远返回 2.5
+--mock name=obj            真值+可索引+可 __namecall，但**不可裸调用**的对象代理（auto-vivify：任意键都造出真值子代理——**非真实 Roblox 语义，仅用于对照实验**）
+--mock name=obj:成员1,成员2,fn:方法1,…
+                           严格对象（nil 模式）：白名单成员返回子代理；
+                           白名单外成员返回 nil（记录 GET_PROP … => <nil member>）
+                           成员名前缀 `fn:` 表示该成员是**函数**（与真实 Roblox 一致：`type(game.GetService)=="function"`；本样本不强制依赖该类型）
+--mock name=objx:成员1,成员2,fn:方法1,…
+                           严格对象（error 模式）：白名单外成员**报错**
+                           "X is not a valid member of <self>"（真实 Roblox Instance 的行为）
+```
+
+**关键事实（1.lua 实战得出）**：真实 Roblox 中，读取 Instance 的**不存在成员会直接报错**
+（如 `game.Foo` → `Foo is not a valid member of DataModel`），而不是返回 nil 或一个假对象。
+反调试样本会专门写「伪造属性名」探针（如 `Enum.tLKlFfCtZKgYF`）：
+- 返回真值（auto-vivify）→ 判定环境为假 → 自毁（`table overflow`）；
+- 返回 nil（`obj:`）→ `pcall` 成功返回 `true` → 同样判定为假 → 自毁；
+- **报错**（`objx:`）→ `pcall` 返回 `false` → 与真实 Roblox 一致 → 通过。
+
+命中时记录 `MOCK` 事件；函数型 mock 每次调用记录 `MOCK name(args) => v`。
+
+### 其他选项 / 环境变量
+
+```
+--fuel SEC      看门狗时限（默认 15）；超时抛 `envlog: execution budget exceeded`
+                （疑似死循环反调试），每个自动触发的回调独立计时
+--verbose       记录属性读取/算术等高噪音事件；表参数浅展开（≤6 键，如 SendNotification 的配置表）
+--jsonl PATH    JSONL 事件日志（默认 ./envlog.jsonl；--no-jsonl 关闭）
+--no-callbacks  不自动触发作为参数传入的闭包（Connect/spawn 风格回调）
+--no-wrap       禁用所有边界包装器（裸奔模式，仅用于排查）
+ENVLOG_DEBUG=1  出错时向 stderr 转储调用栈+局部变量+upvalue+表内容（Roblox 反调试定位利器）
+ENVLOG_DUMP_LOCALS=1  额外把 >400B 的局部字符串落盘到 /tmp/local-*-*.bin
+ENVLOG_DUMP=路径 把传给 loadstring/load 的完整源码落盘
+ENVLOG_NOWRAP=1 同 --no-wrap
+```
+
+## 事件类型（» 行 / JSONL kind）
+
+`GET_GLOBAL / SET_GLOBAL / CALL / PROXYCALL / NAMECALL / CALLBACK_FIRE / CALLBACK_ERROR /
+PCALL / XPALL / PRINT / WARN / ERROR / RET / MOCK / LOADSTRING / LOAD / REQUIRE / GETFENV /
+SETFENV / GETMETATABLE / SETMETATABLE / RAWOP / OS / COLLECTGARBAGE / FUEL_EXCEEDED / DONE /
+ASSIGN / GLB_GET`
+（仅 `--verbose`：`GET_PROP / LEN / ARITH / ARITH_ERR / CONCAT / CONCAT_ERR / EQ / TOSTRING /
+ITERATE / ITERATE_ERR`）
+
+## 已知限制（重要）
+
+1. **快路径全局流量不可见**：写入环境表的全局键、命中缓存槽位的读写走 VM 快路径，
+   绕过 `__index/__newindex`，记录器看不到这部分流量（打印/去重保真受此影响；
+   `print.obfuscated.lua` 输出与 stock 逐字节一致已验证）。
+2. **`pairs`/`ipairs` 不可代理化**（Luau 内置硬编码 `checktype(TTABLE)`，无元方法），
+   对代理调用会按 stock 语义报错——这是保真行为，不要「修」。
+3. **`getfenv()` 是快照不是 live env**：对快照写入不会回流到 `_ENV` 与 `_ENV` 的全局键的值
+   （stock 语义差异）；迭代与键集（含 Roblox 根对象与 mock）是保真的。
+4. **`objx:` 成员错误的措辞是自定义的**（`X is not a valid member of Y`），真实 Roblox
+   的精确措辞可能不同；样本若比对错误字符串会失效（1.lua 不比对，它只用 pcall 真假）。
+5. **Roblox 专有类型名未区分**：`typeof(game)=="Instance"` 不可用（stock 无 `typeof`），
+   `type(game)=="userdata"`（与 Luau 一致）。
+6. **load-time import 解析**（`LOP_GETIMPORT`，在 `luau_load` 内部执行，读原始全局表）不可见。
+7. 无网络：`game:HttpGet` 等需要真实响应的载荷无法跑完（也不应伪造）。
+8. vendored VM 有若干 `env-gated`（仅 `ENVLOG_DEBUG=1`）stderr 诊断：
+   `ltable.cpp` 溢出点打印 `setarrayvector/setnodevector/resize` 请求尺寸；
+   `ldebug.cpp` 在 `luaG_runerror` 现场转储栈/局部/upvalue/表内容（调用栈层级上限 16，表项上限 24）。
+9. 代理驻留缓存无上限（单次录制场景可接受）。
+
+## 对样本的实测结论
+
+### `print.obfuscated.lua`（KRYX 混淆器）—— 完全通过
+stdout 与 stock `luau` **逐字节一致**，exit 0，3133+ 事件。
+
+### `main 分支 1.lua`（91 Obfuscator，Roblox 脚本，含反调试）—— **已完整模拟并跑出载荷**
+
+**样本性质**：中文「请加上前缀」水印提示脚本（StarterGui 系统通知），无网络、无外传、无 Kick/Shutdown。
+嵌入完整的 SHA-256 + AES 风格解码器与自定义字节码 VM（~31 KB 载荷）。
+
+运行命令（全部通过）：
+
+```sh
+./envlog --roblox \
+  --mock 'game=objx:workspace,fn:GetService,fn:FindService,fn:FindFirstChild' \
+  --mock 'Enum=objx:Material,Font' \
+  /tmp/1.lua
+# exit=0, status=0, 78 事件（DONE 口径；--verbose 时 100 事件）
+```
+
+实际触发的副作用（唯一）：
+
+```
+game.GetService(game, "StarterGui")
+game.GetService(game, "StarterGui").SetCore(…, "SendNotification",
+  {Duration=2, Text="缺少部分", Title="请加上前缀", Icon="rbxassetid://137804208686559"})
+```
+
+**仿真所需的探针答案（每个都是样本用 `pcall`/比较进行的环境校验，缺一即走自毁分支）**：
+
+| 探针 | 真实 Roblox 答案 | 记录器如何提供 |
+|---|---|---|
+| `type(game)` / `type(Enum)` | `"userdata"` | 代理为 userdata ✓ |
+| `pcall(game)` / `pcall(Enum)` | 失败 `attempt to call a userdata value` | `objx:` 对象无 `__call` ✓ |
+| `#game` | 报错（Instance 不支持 `__len`） | `__len` 抛出同语义错误 ✓ |
+| `game.workspace` | 存在（truthy） | 白名单成员 ✓ |
+| `game.GetService` | 存在且 `type=="function"` | `fn:` 前缀返回真函数 ✓ |
+| `Enum.Material` / `Enum.Font` | 存在（truthy） | 白名单成员 ✓ |
+| `game.tLKlFfCtZKgYF` / `Enum.tLKlFfCtZKgYF`（伪造名） | **报错** `tLKlFfCtZKgYF is not a valid member of …` | `objx:` 白名单外成员报错 ✓ |
+| `getfenv()` 迭代 | 完整环境（pairs 可迭代） | 快照普通表 ✓ |
+| `type(game.GetService)` | `"function"` | `fn:` 前缀 ✓（类型对齐，非破解关键） |
+
+**错误路径对照（层层剥开）**：
+- stock 画像：`/tmp/1.lua:2: attempt to index nil with 'GetService'`，exit 1（与 stock 逐事件一致）。
+- `--mock game=false Enum=false`：同 stock（确认探针为 `game`/`Enum` 真值分支）。
+- `--mock game=obj Enum=obj`（auto-vivify）：进入正规路径并解出第一层，死在
+  `attempt to index nil with 'find'`——样本用伪造属性名探测到 auto-vivify 代理的存在。
+- `obj:`（白名单外返回 nil）：解到更深层（GetService 之后的阶段），仍被同一探针以
+  `pcall → true+nil` 判定为假环境 → `table overflow` 自毁（**1,163,129,420**，确定性常量）。
+- **`objx:`（白名单外报错）→ 全部探针通过 → 解码完整载荷并执行（exit 0）**。
+- 细节：`#game` 静默返回 0 也会导致解码偏置（已修复为报错）；错误消息措辞（Instance/userdata）不影响结果；
+  代理身份不驻留会让 `workspace == workspace` 为 false（已修复为驻留）。
+
+**结论**：`1.lua` 的反调试设计为「环境指纹 → 解码密钥」：所有探针答案共同决定载荷密钥流，
+任何一位答错，解密出自洽但损坏的字节流，最终在 VM 里执行到
+`table.create(1163129420)` 触发 Luau `table overflow` 自毁。本记录器能
+**仅凭环境仿真、不改动样本一个字节**，稳定复现并通过全部探针，拿到完整载荷。
+
+### `傀儡.lua`（Roblox 外挂，反调试前奏）
+stock：第 6 行 `hookfunction` 为 nil 直接死。
+`--roblox`：完整记录反调试前奏（`hookfunction` ×2、`isfunctionhooked` ×2、
+`restorefunction`），样本自身判定环境被篡改 → 走自毁分支
+（`shit()` → `pcall(Kick)` + `pcall(game.Shutdown)`），57 事件，exit 0。
+
+## 文件
+
+- `envlog.cpp` — 全部实现（单文件）
+- `Makefile` — 构建（使用 `Environment/vendor/luau-0.735` 完整源码）
+- `envlog.jsonl` — 最近一次运行的事件日志（gitignore）

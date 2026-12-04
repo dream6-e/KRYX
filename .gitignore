@@ -1,0 +1,5 @@
+envlog.jsonl
+recorder/envlog.jsonl
+recorder/build/
+recorder/envlog
+recorder/build-asan/
