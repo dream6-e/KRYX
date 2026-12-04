@@ -21,6 +21,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <cctype>
+#include <memory>
+#include <stdexcept>
 
 #include "lua.h"
 #include "lualib.h"
@@ -308,7 +310,122 @@ struct MockSpec {
     int memberMode = 0;
     std::unordered_set<std::string> members;    // 全部已知成员（小写）
     std::unordered_set<std::string> fnMembers;  // 其中返回 function 的成员（如 GetService）
+    // 固定返回值（任意嵌套）：成员名小写 → 返回值规格。例如
+    //   --mock 'game=objx:fn:GetService=>objx(LocalPlayer=>objx(UserId=>num:1234567,Name=>str:LocalPlayer),fn:HttpGet)'
+    // 表示每次调用 game.GetService(...) 都返回同一个 objx 对象（内部按路径驻留缓存）。
+    // 注意：固定返回值与调用参数无关（Roblox 真机按 service 名返回不同对象——此限制见 README）。
+    std::unordered_map<std::string, std::shared_ptr<MockSpec>> memberReturns;
+    // kind==7（match 规格）：fn 成员按参数匹配返回不同对象
+    std::vector<std::pair<std::string, MockSpec>> returnRules;
 };
+// ==================== --mock 值解析器（支持任意嵌套 obj/objx） ====================
+// 语法（valueSpec，递归，深度上限 16）：
+//   nil | true | false | num:N | str:S | fn | fn:true | fn:false | fn:num:N
+//   | obj | obj(memberEntry,…) | objx(memberEntry,…)      （obj()=白名单外成员返回 nil；objx()=报错）
+//   | obj:m1,m2 | objx:m1,m2                               （冒号形式兼容旧语法，等价括号形式）
+// memberEntry := [fn:]name[=>valueSpec]   —— "fn:" 前缀=该成员是函数；"=>" 后为固定返回值（缺省=泛用子代理/真函数）
+// 限制：str 值不能含 ',' '(' ')'；成员名不能含空白与 ',()=>'；固定返回值忽略调用参数
+static std::string trimWs(const std::string& s) {
+    size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return std::string();
+    size_t b = s.find_last_not_of(" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+static void toLowerStr(std::string& s) { for (char& c : s) c = (char)tolower((unsigned char)c); }
+static std::vector<std::string> splitTopLevel(const std::string& s) {   // 顶层逗号切分（跟踪括号深度）
+    std::vector<std::string> out;
+    int depth = 0;
+    size_t start = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        char c = s[i];
+        if (c == '(') ++depth;
+        else if (c == ')') { if (depth == 0) throw std::runtime_error("括号不配对（多余的 ')'）"); --depth; }
+        else if (c == ',' && depth == 0) { out.push_back(s.substr(start, i - start)); start = i + 1; }
+    }
+    if (depth != 0) throw std::runtime_error("括号不配对（缺少 ')'）");
+    out.push_back(s.substr(start));
+    return out;
+}
+static size_t findArrowTopLevel(const std::string& s) {   // 顶层 "=>" 位置；无则 npos
+    int depth = 0;
+    for (size_t i = 0; i + 1 < s.size(); ++i) {
+        char c = s[i];
+        if (c == '(') ++depth;
+        else if (c == ')') { if (depth == 0) throw std::runtime_error("括号不配对（多余的 ')'）"); --depth; }
+        else if (depth == 0 && c == '=' && s[i + 1] == '>') return i;
+    }
+    if (depth != 0) throw std::runtime_error("括号不配对（缺少 ')'）");
+    return std::string::npos;
+}
+static MockSpec parseMockValue(const std::string& raw, int depth);
+static void parseMemberEntry(MockSpec& spec, const std::string& raw, int depth) {
+    if (depth > 16) throw std::runtime_error("嵌套过深（>16）");
+    std::string s = trimWs(raw);
+    if (s.empty()) throw std::runtime_error("空的成员项");
+    bool isFn = false;
+    if (s.rfind("fn:", 0) == 0) { isFn = true; s = trimWs(s.substr(3)); }
+    size_t arrow = findArrowTopLevel(s);
+    std::string name = s, valText;
+    if (arrow != std::string::npos) {
+        name = trimWs(s.substr(0, arrow));
+        valText = trimWs(s.substr(arrow + 2));
+        if (valText.empty()) throw std::runtime_error("'=>' 后缺少返回值规格：" + s);
+    }
+    name = trimWs(name);
+    toLowerStr(name);
+    for (char c : name) {
+        if (c == ',' || c == '(' || c == ')' || c == '=' || c == '>' || isspace((unsigned char)c))
+            throw std::runtime_error("非法成员名：" + name);
+    }
+    if (name.empty()) throw std::runtime_error("空成员名");
+    spec.members.insert(name);
+    if (isFn) spec.fnMembers.insert(name);
+    if (arrow != std::string::npos)
+        spec.memberReturns[name] = std::make_shared<MockSpec>(parseMockValue(valText, depth + 1));
+}
+static MockSpec parseMockValue(const std::string& raw, int depth) {
+    if (depth > 16) throw std::runtime_error("嵌套过深（>16）");
+    std::string s = trimWs(raw);
+    if (s.empty()) throw std::runtime_error("空值");
+    MockSpec spec;
+    if (s == "nil") { spec.kind = 5; return spec; }
+    if (s == "true" || s == "false") { spec.kind = 0; spec.boolean = (s == "true"); return spec; }
+    if (s.rfind("num:", 0) == 0) { spec.kind = 1; spec.number = strtod(s.c_str() + 4, nullptr); return spec; }
+    if (s.rfind("str:", 0) == 0) { spec.kind = 2; spec.str = s.substr(4); return spec; }
+    if (s == "fn") { spec.kind = 3; spec.boolean = true; return spec; }
+    if (s == "fn:true" || s == "fn:false") { spec.kind = 3; spec.boolean = (s == "fn:true"); return spec; }
+    if (s.rfind("fn:num:", 0) == 0) { spec.kind = 4; spec.number = strtod(s.c_str() + 7, nullptr); return spec; }
+    if (s.rfind("match(", 0) == 0 && s.size() > 7 && s.back() == ')') {
+        // match(argpat=>value, ...)：按 renderArgs 里出现的 "argpat" 子串匹配；"*" = 兜底
+        spec.kind = 7;
+        std::string inner = s.substr(6, s.size() - 7);
+        for (const auto& item : splitTopLevel(inner)) {
+            size_t arrow = findArrowTopLevel(item);
+            if (arrow == std::string::npos) throw std::runtime_error(std::string("match 规则缺少 '=>'：") + item);
+            std::string pat = trimWs(item.substr(0, arrow));
+            // 允许带引号的 argpat："Players"
+            if (pat.size() >= 2 && pat.front() == '"' && pat.back() == '"') pat = pat.substr(1, pat.size() - 2);
+            if (pat.empty()) throw std::runtime_error("match 规则参数名为空");
+            spec.returnRules.emplace_back(std::move(pat), parseMockValue(trimWs(item.substr(arrow + 2)), depth + 1));
+        }
+        if (spec.returnRules.empty()) throw std::runtime_error("match 规则列表为空");
+        return spec;
+    }
+    if (s == "obj") { spec.kind = 6; spec.memberMode = 0; return spec; }
+    bool paren = (s.size() > 5 && (s.rfind("objx(", 0) == 0 || s.rfind("obj(", 0) == 0) && s.back() == ')');
+    bool colon = (s.rfind("objx:", 0) == 0 || s.rfind("obj:", 0) == 0);
+    if (paren || colon) {
+        bool errMode = s[3] == 'x';
+        std::string inner = paren ? s.substr(errMode ? 5 : 4, s.size() - (errMode ? 5 : 4) - 1)
+                                  : s.substr(errMode ? 5 : 4);
+        spec.kind = 6; spec.memberMode = errMode ? 2 : 1;
+        for (const auto& item : splitTopLevel(inner)) parseMemberEntry(spec, item, depth + 1);
+        if (spec.members.empty()) throw std::runtime_error("obj/objx 成员列表为空");
+        return spec;
+    }
+    throw std::runtime_error("无法解析的值：" + s);
+}
+
 static bool getSlots(lua_State* L, int proxyIdx, bool create) {
     proxyIdx = lua_absindex(L, proxyIdx);
     regPushTable(L, kSlotsKey);
@@ -531,6 +648,105 @@ static int objMethodFn(lua_State* L) {
     return makeResultHandle(L, expr);
 }
 
+static int mockCallFn(lua_State* L);
+static int makeObjectHandle(lua_State* L, const std::string& path, const MockSpec* spec);
+// 按规格压入值（标量/对象/fn常量）；对象按路径驻留
+static int pushSpecValue(lua_State* L, const std::string& path, const MockSpec& ret) {
+    switch (ret.kind) {
+        case 0: lua_pushboolean(L, ret.boolean); return 1;
+        case 1: lua_pushnumber(L, ret.number); return 1;
+        case 2: lua_pushlstring(L, ret.str.data(), ret.str.size()); return 1;
+        case 5: lua_pushnil(L); return 1;
+        case 6: return makeObjectHandle(L, path, &ret);
+        default: {   // 3/4：常量假函数（与 pushMock 同构，日志 MOCK 事件）
+            static std::deque<MockSpec> slots;
+            slots.push_back(ret);
+            lua_pushlightuserdata(L, (void*)&slots.back());
+            lua_pushcclosure(L, &mockCallFn, path.c_str(), 1);
+            return 1;
+        }
+    }
+}
+// 带固定返回值的 fn 成员：调用时压入 memberReturns 规格
+static int objSpecFn(lua_State* L) {
+    const MockSpec* ret = (const MockSpec*)lua_touserdata(L, lua_upvalueindex(1));
+    const char* child = lua_tostring(L, lua_upvalueindex(2));
+    std::string childStr = child ? std::string(child) : std::string("?");
+    std::string args = renderArgs(L, 1, lua_gettop(L));
+    logEvent("CALL", childStr + "(" + args + ") => <mock ret>");
+    if (!ret) { lua_pushnil(L); return 1; }
+    if (ret->kind == 7) {   // 按参数匹配返回不同对象（"*" 兜底；均不匹配 → nil）
+        const MockSpec* chosen = nullptr;
+        const MockSpec* def = nullptr;
+        std::string chosenPat;
+        for (const auto& rule : ret->returnRules) {
+            if (rule.first == "*") { def = &rule.second; continue; }
+            std::string quoted = "\"" + rule.first + "\"";
+            if (args.find(quoted) != std::string::npos) { chosen = &rule.second; chosenPat = rule.first; break; }
+        }
+        if (!chosen) { chosen = def; if (def) chosenPat = "*"; }
+        if (!chosen) { lua_pushnil(L); return 1; }
+        // match 返回按命中规则驻留，避免不同规则的返回对象共享驻留路径
+        std::string rpath = childStr + "[" + chosenPat + "]";
+        return pushSpecValue(L, rpath, *chosen);
+    }
+    return pushSpecValue(L, childStr, *ret);
+}
+
+// obj 白名单语义的 __namecall：与 objIndex 行为一致（成员校验/固定返回值/match）
+static int objNamecall(lua_State* L) {
+    const MockSpec* spec = (const MockSpec*)lua_touserdata(L, lua_upvalueindex(1));
+    int atom = 0;
+    const char* method = lua_namecallatom(L, &atom);
+    std::string base = pathOfStack(L, 1);
+    std::string kStr = method ? std::string(method) : std::string("?");
+    std::string kLower = kStr;
+    toLowerStr(kLower);
+    if (spec->memberMode != 0 && spec->members.count(kLower) == 0) {
+        if (spec->memberMode == 2) {
+            if (g_verbose) logEvent("GET_PROP", base + "." + kStr + " => <member error>");
+            std::string msg = kStr + " is not a valid member of " + base;
+            lua_pushlstring(L, msg.data(), msg.size());
+            lua_error(L);
+            return 0;
+        }
+        if (g_verbose) logEvent("GET_PROP", base + "." + kStr + " => <nil member>");
+        lua_pushnil(L);
+        return 1;   // 与 pcall(fn(...)) 里 nil 被调用语义一致（attempt to call a nil value）
+    }
+    std::string args = renderArgs(L, 2, lua_gettop(L));
+    std::string expr = base + ":" + kStr + "(" + args + ")";
+    std::string child = childPath(base, kStr.c_str());
+    auto rit = spec->memberReturns.find(kLower);
+    if (rit != spec->memberReturns.end()) {
+        MockSpec* ret = rit->second.get();
+        logEvent("CALL", expr + " => <mock ret>");
+        if (ret->kind == 7) {
+            const MockSpec* chosen = nullptr;
+            const MockSpec* def = nullptr;
+            std::string chosenPat;
+            for (const auto& rule : ret->returnRules) {
+                if (rule.first == "*") { def = &rule.second; continue; }
+                std::string quoted = "\"" + rule.first + "\"";
+                if (args.find(quoted) != std::string::npos) { chosen = &rule.second; chosenPat = rule.first; break; }
+            }
+            if (!chosen) { chosen = def; if (def) chosenPat = "*"; }
+            if (!chosen) { lua_pushnil(L); return 1; }
+            // match 返回按命中规则驻留（不同规则 → 不同对象身份），避免与固定返回值的 “game.GetService” 驻留冲突
+            std::string rpath = child + "[" + chosenPat + "]";
+            return pushSpecValue(L, rpath, *chosen);
+        }
+        return pushSpecValue(L, child, *ret);
+    }
+    if (spec->fnMembers.count(kLower) != 0) {
+        logEvent("CALL", expr);
+        return makeResultHandle(L, expr);
+    }
+    if (g_verbose) logEvent("GET_PROP", child);
+    logEvent("CALL", expr);
+    return makeResultHandle(L, expr);
+}
+
 // obj 成员白名单 __index：spec 通过 lightuserdata upvalue 传入（deque 保证地址稳定）
 static int objIndex(lua_State* L) {
     const MockSpec* spec = (const MockSpec*)lua_touserdata(L, lua_upvalueindex(1));
@@ -553,6 +769,18 @@ static int objIndex(lua_State* L) {
     }
     std::string child = childPath(base, kStr.c_str());
     if (g_verbose) logEvent("GET_PROP", child);
+    auto rit = spec->memberReturns.find(kLower);
+    if (rit != spec->memberReturns.end()) {
+        MockSpec* ret = rit->second.get();   // 驻留于 spec 的 deque；指针稳定
+        if (spec->fnMembers.count(kLower) != 0) {
+            g_nameKeep.push_back(child);     // child 串本身不再需要（upvalue 2 携带），仅保活无害
+            lua_pushlightuserdata(L, (void*)ret);
+            lua_pushstring(L, child.c_str());
+            lua_pushcclosure(L, &objSpecFn, child.c_str(), 2);
+            return 1;
+        }
+        return pushSpecValue(L, child, *ret);
+    }
     if (spec->fnMembers.count(kLower) != 0) {
         g_nameKeep.push_back(child);
         lua_pushlightuserdata(L, (void*)&g_nameKeep.back());
@@ -589,7 +817,8 @@ static int makeObjectHandle(lua_State* L, const std::string& path, const MockSpe
         lua_pushlightuserdata(L, keep);
         lua_pushcclosure(L, &objIndex, "objIndex", 1);
         lua_setfield(L, mt, "__index");
-        lua_pushcfunction(L, &proxyNamecall, "namecall");
+        lua_pushlightuserdata(L, (void*)keep);
+        lua_pushcclosure(L, &objNamecall, "objNamecall", 1);
         lua_setfield(L, mt, "__namecall");
         lua_pushcfunction(L, &proxyLen, "len");
         lua_setfield(L, mt, "__len");
@@ -654,43 +883,14 @@ static int pushMock(lua_State* L, const MockSpec& spec) {
 static void parseMockArg(const char* arg) {
     std::string s(arg ? arg : "");
     size_t eq = s.find('=');
-    if (eq == std::string::npos) { fprintf(stderr, "envlog: --mock 格式: name=nil|true|false|num:N|str:S|fn:true|fn:false|fn:num:N|obj[:成员,...]|objx:成员,...\n"); exit(2); }
-    std::string name = s.substr(0, eq), val = s.substr(eq + 1);
+    if (eq == std::string::npos) { fprintf(stderr, "envlog: --mock 格式: name=nil|true|false|num:N|str:S|fn[:true|:false|:num:N]|obj[:…|()形式，可嵌套]|objx:…\n"); exit(2); }
+    std::string name = trimWs(s.substr(0, eq)), val = trimWs(s.substr(eq + 1));
     if (name.empty()) { fprintf(stderr, "envlog: --mock 名称为空\n"); exit(2); }
-    MockSpec spec; spec.name = name;
-    if (val == "nil") spec.kind = 5;
-    else if (val == "true") { spec.kind = 0; spec.boolean = true; }
-    else if (val == "false") { spec.kind = 0; spec.boolean = false; }
-    else if (val.rfind("num:", 0) == 0) { spec.kind = 1; spec.number = atof(val.c_str() + 4); }
-    else if (val.rfind("str:", 0) == 0) { spec.kind = 2; spec.str = val.substr(4); }
-    else if (val == "fn:true" || val == "fn:false") { spec.kind = 3; spec.boolean = (val == "fn:true"); }
-    else if (val.rfind("fn:num:", 0) == 0) { spec.kind = 4; spec.number = atof(val.c_str() + 7); }
-    else if (val == "obj") spec.kind = 6;
-    else if (val.rfind("obj:", 0) == 0 || val.rfind("objx:", 0) == 0) {
-        spec.kind = 6;
-        bool errMode = val[3] == 'x';
-        spec.memberMode = errMode ? 2 : 1;
-        std::string list = val.substr(errMode ? 5 : 4);
-        size_t i = 0;
-        while (i <= list.size()) {
-            size_t comma = list.find(',', i);
-            std::string m = list.substr(i, comma == std::string::npos ? std::string::npos : comma - i);
-            // 去空白 + 小写；fn: 前缀 → 该成员返回 function（如 GetService）
-            std::string clean;
-            for (char c : m) if (!isspace((unsigned char)c)) clean += (char)tolower((unsigned char)c);
-            bool isFn = clean.rfind("fn:", 0) == 0;
-            if (isFn) clean = clean.substr(3);
-            if (!clean.empty()) {
-                spec.members.insert(clean);
-                if (isFn) spec.fnMembers.insert(clean);
-            }
-            if (comma == std::string::npos) break;
-            i = comma + 1;
-        }
-        if (spec.members.empty()) { fprintf(stderr, "envlog: --mock %s 成员列表为空\n", val.c_str()); exit(2); }
-    }
-    else { fprintf(stderr, "envlog: --mock 无法解析的值: %s\n", val.c_str()); exit(2); }
-    g_mocks[name] = spec;
+    MockSpec spec;
+    try { spec = parseMockValue(val, 0); }
+    catch (const std::runtime_error& e) { fprintf(stderr, "envlog: --mock 解析错误（值 \"%s\"）: %s\n", val.c_str(), e.what()); exit(2); }
+    spec.name = name;
+    g_mocks[name] = std::move(spec);
 }
 
 // ==================== 通用透传包装器 ====================

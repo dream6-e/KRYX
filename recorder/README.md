@@ -56,6 +56,44 @@ make            # 输出 ./envlog，需要 Environment/vendor/luau-0.735 完整�
                            "X is not a valid member of <self>"（真实 Roblox Instance 的行为）
 ```
 
+**嵌套 / 类型化 mock（2026-12-05 新增）**：成员的值可以是任意值规格（递归，深度 ≤16）。
+两种等价写法：
+
+```
+--mock 'game=objx(Workspace,fn:GetService=>obj)'   括号式：成员列表内联
+--mock 'game=objx:fn:GetService,Workspace'         冒号式（与旧写法一致）
+--mock 'game=objx:fn:GetService=>obj,fn:HttpGet'   fn 成员可带固定返回值：
+                           fn:名字=>值规格（值规格 = num:/str:/bool:/fn:/obj/objx…，可再嵌套）
+--mock 'game=objx:fn:GetService=>match(Players=>objx(LocalPlayer=>objx(UserId=>num:1234567)),*=>obj)'
+                           match：按**调用参数**分派返回对象（fn 成员独有）
+                           规则 `参数模式=>值规格`，`*` 为兜底；均不匹配且无 `*` → nil
+```
+
+- `obj`/`objx` 的值可以带括号内联成员表（`objx(成员1,fn:f=>str:s,…)`），也可以不带（`objx` 裸写 = 无成员）。
+- **成员名**不能含空白与 `,()=>`；`str:` 值不能含 `,()`（需要时用多次 `--mock` 或拆分）。
+- `fn:名字=>值规格`：该成员是函数，调用时**忽略参数**，固定返回值规格对应的对象。
+- `match(…)`（仅作 `fn:` 成员的返回值）：调用时按实参渲染串匹配规则——
+  规则左侧（参数模式）按去掉引号后的字面量，在实参的渲染串中以 `"模式"`（带引号、大小写敏感）子串查找；
+  命中即返回该规则的值规格对应的对象；`*` 规则为兜底；都不命中 → 返回 nil。
+  match 返回对象按命中规则 `子路径[模式]` 驻留（同名服务多次 GetService 返回同一身份）。
+- **驻留**：同一路径的 obj 代理全局驻留（`game.GetService(game,"Players") == game.GetService(game,"Players")`）；
+  match 分支按规则区分驻留键。
+- **严格 `objx` 下每个被访问成员必须逐级列出**（未列 → 报错/nil）：
+  例如 `game=objx:fn:GetService=>match(Players=>objx(LocalPlayer=>objx(UserId=>num:1234567)))` 之后
+  `game.GetService(game,"Players").LocalPlayer.UserId` 才能得到 `1234567`，
+  而 `game.Workspace.Name` 会因白名单外成员报错。
+
+常用完整画像（探针闭环 + 回调链路，用于 1.lua 实战）：
+
+```sh
+./envlog --roblox --http-response /tmp/fake_payload.lua \
+  --mock 'game=objx:fn:GetService=>match(Players=>objx(LocalPlayer=>objx(UserId=>num:1234567,Name=>str:LocalPlayer,DisplayName=>str:LocalPlayer,AccountAge=>num:1)),UserInputService=>obj,RunService=>obj,Workspace=>objx(Name=>str:Workspace),*=>obj),fn:HttpGet,HttpGet,Workspace' \
+  --mock 'Enum=objx:Material,Font,Tokens,FontStyle' \
+  out-1.lua
+```
+（`UserInputService`/`RunService` 用 `obj`：payload 会 `game:GetService("UserInputService").JumpRequest:Connect(fn)` /
+`…RunService.Heartbeat:Connect(fn)`，`obj` 的 auto-vivify 让 `JumpRequest`/`Heartbeat` 都是可 Connect 的子代理。）
+
 **关键事实（1.lua 实战得出）**：真实 Roblox 中，读取 Instance 的**不存在成员会直接报错**
 （如 `game.Foo` → `Foo is not a valid member of DataModel`），而不是返回 nil 或一个假对象。
 反调试样本会专门写「伪造属性名」探针（如 `Enum.tLKlFfCtZKgYF`）：
@@ -232,9 +270,19 @@ ENVLOG_DUMP=/tmp/dump.lua \
 `….LocalPlayer.UserId` → 拼接 `"rbxthumb://type=AvatarHeadShot&id=<UserId>"`（本地玩家头像 URL，
 疑似 GUI 中展示头像/绑定账号）。
 
-**当前中断点**：`table.concat` 遇到 userdata（`playload` 侧期望 `LocalPlayer.UserId` 为 number，
-我们的 vivify 代理为 userdata）。要继续推进需要“嵌套 mock 返回类型化值”的特性
-（如 `fn:GetService` 返回可指定成员类型的子 mock）——尚未实现。
+**链路闭环（2026-12-05，match mock 之后）**：`HttpGet` → `loadstring` → `CreateWindow` → `EditOpenButton` → `Tag`
+→ `Section`×2 → `Tab`×2 → `SelectTab(win, 1)` → `Paragraph` → `GetService("Players")` →
+`LocalPlayer.UserId` → 拼接 `"rbxthumb://type=AvatarHeadShot&id=1234567"`。
+假载荷随后连接 `UserInputService.JumpRequest:Connect(fn)` 与 `RunService.Heartbeat:Connect(fn)`
+（无限跳跃 / 修改移速），Connect 调用全部成功（`--http-response` + 回调触发模式下可见
+`CALLBACK_FIRE`、INVOKE 链与 `Disconnect`），最终 `DONE status=0`（exit 0，约 795 事件）。
+
+**已知残留（pcall 吞掉、加载器自探针，与真实 Roblox 行为无关）**：
+`game.dpdWLEbRT_fSlvuFCWtB` / `Enum.dpdWLEbRT_fSlvuFCWtB`（混淆器随机成员名探针，期望报错）、
+`attempt to call a userdata value`、`attempt to get length of a userdata value`（加载器多密钥重试，第 3 把失败后放弃）。
+
+**match mock 之后**：上述画像让 `game:GetService("Players")` 返回 `UserId=1234567` 的类型化子 mock，
+AvatarHeadShot 头像 URL 成功拼出，回调链路（JumpRequest/Heartbeat）无 "not a valid member" 报错。
 
 **各配置结果对照**：
 
