@@ -7,24 +7,26 @@ impl Generator {
     pub fn new(ctx: VmContext) -> Self { Self { ctx } }
 
     pub fn build(&self, payload: &[u8]) -> String {
+        crate::VM::Names::reset();
         let mut rng = GenRng::new(self.ctx.seed);
         let var_l = rng.name();
         
         let key_seed_var = rng.name();
-        let at = AntiTamper::generate_split(true, &key_seed_var);
         
         let mut used_ops = HashSet::new();
         { let mut scan_reader = PayloadReader { data: payload, pos: 0 }; scan_used_opcodes(&mut scan_reader, &mut used_ops); }
 
         let mut setglobal_targets: HashSet<Vec<u8>> = HashSet::new();
-        let setglobal_op = self.ctx.opcode_map[7];
-        let getglobal_op = self.ctx.opcode_map[5];
-        let getglobalstr_op = self.ctx.opcode_map[56];
+        // opcode 编号解耦（IB1 §8）：不再靠「数组下标 = 真实编号」，一律查配对表。
+        let op_of = |real: u8| self.ctx.opcode_lookup.get(&real).copied().unwrap_or(real);
+        let setglobal_op = op_of(7);
+        let getglobal_op = op_of(5);
+        let getglobalstr_op = op_of(56);
         let mut inverse_opcode_map = [0u8; 90];
-        for i in 0..90 { inverse_opcode_map[self.ctx.opcode_map[i] as usize] = i as u8; }
+        for (real, fake) in &self.ctx.opcode_pairs { inverse_opcode_map[*fake as usize] = *real; }
         let builtin_slot_perm = Opcodes::builtins::slot_permutation(self.ctx.seed);
         { let mut sg_reader = PayloadReader { data: payload, pos: 0 }; scan_setglobal_targets(&mut sg_reader, &mut setglobal_targets, setglobal_op); }
-        let setglobalstr_op = self.ctx.opcode_map[57];
+        let setglobalstr_op = op_of(57);
         let mut global_refcounts: std::collections::HashMap<Vec<u8>, u32> = std::collections::HashMap::new();
         { let mut gr_reader = PayloadReader { data: payload, pos: 0 }; scan_global_refs(&mut gr_reader, &mut global_refcounts, [getglobal_op, getglobalstr_op, setglobal_op, setglobalstr_op]); }
         let mut global_ctx = GlobalSlotCtx { refcounts: global_refcounts, by_name: std::collections::HashMap::new(), used_slots: std::collections::HashSet::new(), getglobal_op, getglobalstr_op, setglobal_op, setglobalstr_op };
@@ -35,7 +37,7 @@ impl Generator {
             let mut map_rng = StdRng::seed_from_u64(self.ctx.seed);
             let mut used = std::collections::HashSet::new();
             for i in 0..90 {
-                let shuffled_val = self.ctx.opcode_map[i];
+                let shuffled_val = op_of(i as u8);
                 let count = if used_ops.contains(&shuffled_val) { map_rng.random_range(3..=6) } else { 1 };
                 for _ in 0..count {
                     loop {
@@ -58,7 +60,16 @@ impl Generator {
         let mut strings = Vec::new(); let mut numbers = Vec::new(); let mut rewritten_chunks = Vec::new();
         let mut reader = PayloadReader { data: payload, pos: 0 };
         let mut rewrite_rng = StdRng::seed_from_u64(self.ctx.seed + 1);
-        rewrite_chunk(&mut reader, &mut rewritten_chunks, &mut strings, &mut numbers, &transpile_map, &mapped_opcodes, &setglobal_targets, &mut global_ctx, &inverse_opcode_map, &builtin_slot_perm, &mut rewrite_rng);
+        // 常量索引重映射的预扫描（与 rewrite_chunk 共用同一个 rng，顺序不可调换）
+        let const_remaps = {
+            let mut scan_rng = rewrite_rng.clone();
+            let mut scan_reader = PayloadReader { data: payload, pos: 0 };
+            scan_const_remap_all(&mut scan_reader, &mut scan_rng, &inverse_opcode_map)
+        };
+        let mut remap_cursor = 0usize;
+        // 每个 chunk 一份列序排列（IB1 §5），顺序与 dec_chunk 的递归遍历一致
+        let mut col_perms: Vec<[u8; 4]> = Vec::new();
+        rewrite_chunk(&mut reader, &mut rewritten_chunks, &mut strings, &mut numbers, &transpile_map, &mapped_opcodes, &setglobal_targets, &mut global_ctx, &inverse_opcode_map, &builtin_slot_perm, &mut rewrite_rng, &const_remaps, &mut remap_cursor, &mut col_perms);
 
         let mut builtin_pool_indices: Vec<usize> = Vec::with_capacity(Opcodes::builtins::BUILTIN_NAMES.len());
         for name in Opcodes::builtins::BUILTIN_NAMES.iter() {
@@ -140,6 +151,19 @@ impl Generator {
         let k_lshift = rng.name();
         let k_rshift = rng.name();
         let k_bnot = rng.name();
+        // 第 7 项：错误重写需要的三个壳字段
+        let k_match = rng.name();
+        let k_tostring = rng.name();
+        let k_error = rng.name();
+
+        let kx = super::data_fields::Kx1Fields::new(&mut rng);
+        let at = AntiTamper::generate_split_kx1(
+            true, &key_seed_var, &var_shell,
+            &[&k_floor, &k_char, &k_concat, &k_pcall,
+              &k_bx, &k_band, &k_bor, &k_lshift, &k_rshift, &k_bnot],
+            &kx.names(),
+            &[&kx.buf, &kx.wf64, &kx.ru32, &kx.wu32],
+        );
 
         let chacha_key: [u32; 8] = std::array::from_fn(|_| rng.next());
         let chacha_salt: u32 = rng.next();
@@ -181,18 +205,47 @@ impl Generator {
         header_block.push_str(&format!("local {} = function(q, s, M, C) s[{}] = M; end; ", fn_N_, hex_select_idx));
         header_block.push_str(&format!("{}(nil, {}, {}.{}, nil); ", fn_N_, var_s, var_shell, k_sel));
         
+        // 这 8 个值都是同一批表的键：若彼此碰撞，后写入的字段会覆盖先写入的
+        // （历史上 key_add 撞 key_bx 时，加法把 bxor 顶掉，FN 里的 `pc+1` 变成位移，
+        // 触发 `arithmetic on nil` 的随机崩溃）。必须互不相同。
+        let mut key_pool: Vec<u64> = Vec::with_capacity(8);
+        while key_pool.len() < 8 {
+            let v = rng.range(0x10, 0x7F) as u64;
+            if !key_pool.contains(&v) {
+                key_pool.push(v);
+            }
+        }
         let keys = CipherKeys { 
-            grp1: rng.range(0x10, 0x7F) as u64, 
-            grp2: rng.range(0x10, 0x7F) as u64, 
-            key_bx: rng.range(0x10, 0x7F) as u64, 
-            key_ba: rng.range(0x10, 0x7F) as u64, 
-            key_add: rng.range(0x10, 0x7F) as u64, 
-            key_bs: rng.range(0x10, 0x7F) as u64, 
-            key_ba2: rng.range(0x10, 0x7F) as u64, 
-            key_bs2: rng.range(0x10, 0x7F) as u64, 
+            grp1: key_pool[0], 
+            grp2: key_pool[1], 
+            key_bx: key_pool[2], 
+            key_ba: key_pool[3], 
+            key_add: key_pool[4], 
+            key_bs: key_pool[5], 
+            key_ba2: key_pool[6], 
+            key_bs2: key_pool[7], 
             tbl_p: rng.name() 
         };
 
+        // &#9472;&#9472; 原型表（chunk）字段名 &#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;
+        // 这批字段原先全部是硬编码字面量（`{fn_c}.ld`、`chunk.{kf_opcodes}`、
+        // `p.nups` …），于是产物里一直留着 `ld` `lld` `nups` `opcodes`
+        // `a_arr` `consts` `protos` `numparams` 等名字，把整个反序列化
+        // 流程讲得一清二楚。这里全部换成 rng 随机名，且**定义点与读取点
+        // 必须同源**（都引用同一批变量），否则运行期读不到字段。
+        let kf_n = rng.name();
+        let kf_ld = rng.name();
+        let kf_lld = rng.name();
+        let kf_nups = rng.name();
+        let kf_numparams = rng.name();
+        let kf_is_vararg = rng.name();
+        let kf_maxstack = rng.name();
+        let kf_opcodes = rng.name();
+        let kf_a_arr = rng.name();
+        let kf_b_arr = rng.name();
+        let kf_c_arr = rng.name();
+        let kf_consts = rng.name();
+        let kf_protos = rng.name();
         let fn_bx = rng.name();
         let fn_ba = rng.name();
         let fn_bs = rng.name();
@@ -228,6 +281,10 @@ impl Generator {
         let block_packer_vars = format!("local {}, {}, {}, {}, {}; ", var_junk, var_vc, var_builtin_reg, gget, gset);
 
         let fn_execute = "execute";
+        // 第 3 / 7 项（对齐 sample2）：给 execute 套一层「偏应用 + 展开调用 + pcall 错误重写」。
+        // sample2 的形态是 `h=u[0x3d](h,u[0x10])(v,K,v.s,...)` —— 先偏应用再展开；
+        // 出错时把内部错误重写成 `Lua script: <位置>: <消息>`，掩盖真实出错点。
+        let fn_run_wrap = rng.name();
         let var_pc = rng.name();
         let var_stk = rng.name();
         let var_top = rng.name();
@@ -239,14 +296,19 @@ impl Generator {
         let var_a_arr = rng.name();
         let var_b_arr = rng.name();
         let var_c_arr = rng.name();
+
         let mut block_execute_def = String::new();
+        // sample2 形态：执行器也是大表里的一个方法（`?:function(v,...)`），
+        // 这样收尾的标识符压缩能把它和其余方法一起压成 1~2 字符。
+        // `local function` 才能在自身函数体里递归引用自己（handlers 会递归调用执行器）；
+        // 写成 `local x = function` 会让 x 在体内是全局 nil。
         block_execute_def.push_str(&format!("local function {}(chunk, env, upvals, ...) ", fn_execute));
         block_execute_def.push_str(&format!("local {} = function(...) return {}[{}]('#', ...) end; ", var_get_count, var_s, hex_select_idx));
         block_execute_def.push_str(&format!("local {} = {}(...); ", var_L, var_get_count));
         block_execute_def.push_str(&format!("local unpack, zm = {}.{}, function(...) return {{n={}(...),...}} end; ", var_shell, k_unpack, var_get_count));
-        block_execute_def.push_str(&format!("local {}, {}, {}, {}, {}, {}, {} = chunk.opcodes, chunk.a_arr, chunk.b_arr, chunk.c_arr, 1, {{}}, 0; ", var_opcodes, var_a_arr, var_b_arr, var_c_arr, var_pc, var_stk, var_top));
-        block_execute_def.push_str(&format!("for _=1,chunk.numparams do {}[_-1] = {}[{}](_,...) end; ", var_stk, var_s, hex_select_idx));
-        block_execute_def.push_str(&format!("local {} = {} - chunk.numparams; local {} = {{{}[{}](chunk.numparams + 1, ...)}}; ", var_varargs_len, var_L, var_varargs, var_s, hex_select_idx));
+        block_execute_def.push_str(&format!("local {}, {}, {}, {}, {}, {}, {} = chunk.{kf_opcodes}, chunk.{kf_a_arr}, chunk.{kf_b_arr}, chunk.{kf_c_arr}, 1, {{}}, 0; ", var_opcodes, var_a_arr, var_b_arr, var_c_arr, var_pc, var_stk, var_top));
+        block_execute_def.push_str(&format!("for _=1,chunk.{kf_numparams} do {}[_-1] = {}[{}](_,...) end; ", var_stk, var_s, hex_select_idx));
+        block_execute_def.push_str(&format!("local {} = {} - chunk.{kf_numparams}; local {} = {{{}[{}](chunk.{kf_numparams} + 1, ...)}}; ", var_varargs_len, var_L, var_varargs, var_s, hex_select_idx));
         block_execute_def.push_str("while true do ");
         block_execute_def.push_str(&format!("{} = true; ", var_state_flag));
         block_execute_def.push_str(&format!("local op = {}[{}]; ", var_opcodes, var_pc));
@@ -255,7 +317,7 @@ impl Generator {
         block_execute_def.push_str(&format!("local inst_C = {}[{}]; ", var_c_arr, var_pc));
         block_execute_def.push_str(&format!("{} = {} + 1; ", var_pc, var_pc));
         
-        let cfg = OpcodeConfig { pc: var_pc.clone(), stk: var_stk.clone(), consts: "chunk.consts".to_string(), top: var_top.clone(), insts: var_insts.clone(), inst: var_inst.clone(), upvals: "upvals".to_string(), env: "env".to_string(), protos: "chunk.protos".to_string(), handlers: String::new(), varargs: var_varargs.clone(), varargs_len: var_varargs_len.clone(), virtual_closures: var_vc.clone(), builtin_reg: var_builtin_reg.clone(), global_get: gget.clone(), global_set: gset.clone() };
+        let cfg = OpcodeConfig { pc: var_pc.clone(), stk: var_stk.clone(), consts: format!("chunk.{}", kf_consts), top: var_top.clone(), insts: var_insts.clone(), inst: var_inst.clone(), upvals: "upvals".to_string(), env: "env".to_string(), protos: format!("chunk.{}", kf_protos), proto_nups: kf_nups.clone(), handlers: String::new(), varargs: var_varargs.clone(), varargs_len: var_varargs_len.clone(), virtual_closures: var_vc.clone(), builtin_reg: var_builtin_reg.clone(), global_get: gget.clone(), global_set: gset.clone() };
         let mut raw_handlers = Opcodes::generate_handlers(&mapped_opcodes, &cfg, self.ctx.seed).replace("execute(", &format!("{}(", fn_execute));
         
         raw_handlers = raw_handlers.replace(
@@ -309,6 +371,40 @@ impl Generator {
             for &op in &current_ops { handlers_list.push((op, code_str.clone())); }
         }
         handlers_list.sort_by_key(|h| h.0);
+
+        // ── 幽灵 opcode（诱饵分派分支）────────────────────────────────
+        //
+        // 追加若干个**永远不会被执行**的分派分支：它们占据分派树的节点，
+        // 让静态分析无法从树的规模推断真实 opcode 数量。
+        //
+        // 关键约束：假 handler 的代码体必须是**真实 handler 的复制**，
+        // 不能手写。手写的假 handler 一旦在变量命名/语句顺序/空格上
+        // 与真 handler 有差异，反而成了识别特征。
+        //
+        // 这些 opcode 编号不会出现在任何指令列里（指令是编译器生成的，
+        // 只可能取真实编号），所以运行时走不到。
+        if handlers_list.len() >= 4 {
+            let real_n = handlers_list.len();
+            let ghost_n = rng.range(real_n / 6, real_n / 3 + 1).max(2);
+            // 真实编号是 80000..99999（见 Opcodes::generate_opcode_map），
+            // 幽灵编号取在 60000..79999，保证不与真实编号冲突，
+            // 且范围看起来和真实编号是同一类。
+            let mut ghost_ids: Vec<u32> = Vec::with_capacity(ghost_n);
+            let mut guard = 0usize;
+            while ghost_ids.len() < ghost_n && guard < 4096 {
+                guard += 1;
+                let cand = rng.range(60000, 80000) as u32;
+                if !ghost_ids.contains(&cand) {
+                    ghost_ids.push(cand);
+                }
+            }
+            for gid in ghost_ids {
+                let pick = rng.range(0, real_n);
+                let body = handlers_list[pick].1.clone();
+                handlers_list.push((gid, body));
+            }
+            handlers_list.sort_by_key(|h| h.0);
+        }
 
         if !handlers_list.is_empty() { 
             block_execute_def.push_str(&build_opcode_tree(&handlers_list, 0, handlers_list.len() - 1, "op", &keys, &mut rng)); 
@@ -394,9 +490,17 @@ impl Generator {
         let var_tbl = rng.name();
         let var_idx_chunk = rng.name();
         let var_e = rng.name();
+        let var_desc = rng.name();
+        let var_dv = rng.name();
+        let var_dk = rng.name();
+        let var_di = rng.name();
         let var_cache = rng.name();
         let var_cache_n = rng.name();
         let cache_limit_obf = rng.obfuscate_num(CONST_CACHE_LIMIT, 1, &keys);
+        // 描述符打包基数：kind * desc_p + raw_idx（双精度下 < 2^53，精确）。
+        // 必须用 format_num 而不是 obfuscate_num：后者会引入 BIG_POOL 的模运算
+        // 包装，`a % BIG` 在 Lua 里走浮点，导致 2^32 被污染成非精确值。
+        let desc_p = rng.format_num(4294967296i64);
 
         let var_state = rng.name();
         let s_init = rng.range(0x100, 0xFFF) as i64;
@@ -413,33 +517,65 @@ impl Generator {
         let obf_s_debug = rng.format_num(s_debug);
         let obf_s_ret = rng.format_num(s_ret);
         
+        // 列序排列打包成十进制数（4 进制四位）：d_k 表示「第 k 个落盘段是哪一列」。
+        // 表本身进产物（这是 §5 的已知代价），但没有任何一列有固定偏移。
+        let perm_lits: Vec<String> = col_perms.iter().map(|pm| {
+            let packed = pm[0] as i64 + (pm[1] as i64) * 4 + (pm[2] as i64) * 16 + (pm[3] as i64) * 64;
+            rng.obfuscate_num(packed, 1, &keys)
+        }).collect();
+        let perm_table = perm_lits.join(",");
+        let var_perm_tbl = rng.name();
+        let var_perm_idx = rng.name();
+        let var_p0 = rng.name();
+        let var_p1 = rng.name();
+        let var_p2 = rng.name();
+        let var_p3 = rng.name();
+        let var_pt = rng.name();
+        let var_vop = rng.name();
+        let var_va = rng.name();
+        let var_vb = rng.name();
+        let var_vc = rng.name();
         let block_dec_chunk = format!(
-            "local function {fn_dec_chunk}() \
+            "local {var_perm_tbl}={{{perm_table}}}; local {var_perm_idx}={one_obf}; \
+             local function {fn_dec_chunk}() \
                 local {fn_c}, {t}, {var_state} = {{}}, nil, {obf_s_init}; \
                 while true do \
                     if {var_state} == {obf_s_init} then \
-                        {fn_c}.n={fn_read_string}(); \
-                        {fn_c}.ld={fn_a5}(); \
-                        {fn_c}.lld={fn_a5}(); \
-                        {fn_c}.nups={fn_a3}(); \
-                        {fn_c}.numparams={fn_a3}(); \
-                        {fn_c}.is_vararg={fn_a3}(); \
-                        {fn_c}.maxstack={fn_a3}(); \
+                        {fn_c}.{kf_n}={fn_read_string}(); \
+                        {fn_c}.{kf_ld}={fn_a5}(); \
+                        {fn_c}.{kf_lld}={fn_a5}(); \
+                        {fn_c}.{kf_nups}={fn_a3}(); \
+                        {fn_c}.{kf_numparams}={fn_a3}(); \
+                        {fn_c}.{kf_is_vararg}={fn_a3}(); \
+                        {fn_c}.{kf_maxstack}={fn_a3}(); \
                         {var_state} = {obf_s_insts}; \
                     elseif {var_state} == {obf_s_insts} then \
-                        {fn_c}.opcodes={{}}; \
-                        {fn_c}.a_arr={{}}; \
-                        {fn_c}.b_arr={{}}; \
-                        {fn_c}.c_arr={{}}; \
+                        {fn_c}.{kf_opcodes}={{}}; \
+                        {fn_c}.{kf_a_arr}={{}}; \
+                        {fn_c}.{kf_b_arr}={{}}; \
+                        {fn_c}.{kf_c_arr}={{}}; \
+                        local {var_pt}={var_perm_tbl}[{var_perm_idx}]; \
+                        {var_perm_idx}={var_perm_idx}+{one_obf}; \
+                        local {var_p0},{var_p1},{var_p2},{var_p3} \
+                            ={var_pt}%4, math_floor({var_pt}/4)%4, math_floor({var_pt}/16)%4, math_floor({var_pt}/64)%4; \
+                        local {var_vop}={{ {var_p0},{var_p1},{var_p2},{var_p3} }}; \
                         for _={one_obf},{fn_a5}() do \
-                            {fn_c}.opcodes[_]={fn_a5}(); \
-                            {fn_c}.a_arr[_]={fn_a3}(); \
-                            {fn_c}.b_arr[_]={fn_a10}(); \
-                            {fn_c}.c_arr[_]={fn_a10}(); \
+                            for {var_va}={one_obf},4 do \
+                                local {var_vc}={var_vop}[{var_va}]; \
+                                local {var_vb}; \
+                                if {var_vc}==0 then {var_vb}={fn_a5}() \
+                                elseif {var_vc}=={one_obf} then {var_vb}={fn_a3}() \
+                                else {var_vb}={fn_a10}() end; \
+                                if {var_vc}==0 then {fn_c}.{kf_opcodes}[_]={var_vb} \
+                                elseif {var_vc}=={one_obf} then {fn_c}.{kf_a_arr}[_]={var_vb} \
+                                elseif {var_vc}=={two_obf} then {fn_c}.{kf_b_arr}[_]={var_vb} \
+                                else {fn_c}.{kf_c_arr}[_]={var_vb} end; \
+                            end; \
                         end; \
                         {var_state} = {obf_s_consts}; \
                     elseif {var_state} == {obf_s_consts} then \
                         local {var_enc_c}={{}}; \
+                        local {var_desc}={{}}; \
                         local {var_cache}={{}}; \
                         local {var_cache_n}={zero_obf2}; \
                         local mt_consts={{}}; \
@@ -452,6 +588,22 @@ impl Generator {
                                 return cached \
                             end; \
                             local {var_e}={var_enc_c}[{var_idx_chunk}]; \
+                            if not {var_e} then \
+                                local {var_dv}={var_desc}[{var_idx_chunk}]; \
+                                if {var_dv} then \
+                                    {var_desc}[{var_idx_chunk}]=nil; \
+                                    local {var_dk}=math_floor({var_dv}/{desc_p}); \
+                                    local {var_di}={var_dv}-{var_dk}*{desc_p}; \
+                                    if {var_dk}=={one_obf} then \
+                                        {var_e}={{{one_obf},{var_di}~={zero_obf}}} \
+                                    elseif {var_dk}=={two_obf} then \
+                                        {var_e}={{{two_obf},{global_numbers}[{var_di}+{one_obf}],{var_di}}} \
+                                    else \
+                                        {var_e}={{{three_obf},{global_strings}[{var_di}+{one_obf}],{var_di}}} \
+                                    end \
+                                    {var_enc_c}[{var_idx_chunk}]={var_e}; \
+                                end \
+                            end; \
                             if not {var_e} then \
                                 return nil \
                             end; \
@@ -471,26 +623,22 @@ impl Generator {
                             end; \
                             return val \
                         end; \
-                        {fn_c}.consts=setmetatable({{}},mt_consts); \
+                        {fn_c}.{kf_consts}=setmetatable({{}},mt_consts); \
                         for _={one_obf},{fn_a5}() do \
                             {t}={fn_a3}(); \
                             if {t}=={one_obf} then \
-                                {var_enc_c}[_]={{1,{fn_a3}()~={zero_obf}}} \
+                                {var_desc}[_]={one_obf}*{desc_p}+{fn_a3}() \
                             elseif {t}=={two_obf} then \
-                                local raw_idx={fn_a5}(); \
-                                local idx=raw_idx+1; \
-                                {var_enc_c}[_]={{2,{global_numbers}[idx],raw_idx}} \
+                                {var_desc}[_]={two_obf}*{desc_p}+{fn_a5}() \
                             elseif {t}=={three_obf} then \
-                                local raw_idx={fn_a5}(); \
-                                local idx=raw_idx+1; \
-                                {var_enc_c}[_]={{3,{global_strings}[idx],raw_idx}} \
+                                {var_desc}[_]={three_obf}*{desc_p}+{fn_a5}() \
                             end \
                         end; \
                         {var_state} = {obf_s_protos}; \
                     elseif {var_state} == {obf_s_protos} then \
-                        {fn_c}.protos={{}}; \
+                        {fn_c}.{kf_protos}={{}}; \
                         for _={one_obf},{fn_a5}() do \
-                            {fn_c}.protos[_]={fn_dec_chunk}() \
+                            {fn_c}.{kf_protos}[_]={fn_dec_chunk}() \
                         end; \
                         {var_state} = {obf_s_debug}; \
                     elseif {var_state} == {obf_s_debug} then \
@@ -511,6 +659,18 @@ impl Generator {
             end; ",
             fn_dec_chunk = fn_decode_chunk,
             fn_c = fn_c,
+            perm_table = perm_table,
+            var_perm_tbl = var_perm_tbl,
+            var_perm_idx = var_perm_idx,
+            var_pt = var_pt,
+            var_p0 = var_p0,
+            var_p1 = var_p1,
+            var_p2 = var_p2,
+            var_p3 = var_p3,
+            var_vop = var_vop,
+            var_va = var_va,
+            var_vb = var_vb,
+            var_vc = var_vc,
             t = t,
             var_state = var_state,
             obf_s_init = obf_s_init,
@@ -533,6 +693,11 @@ impl Generator {
             var_idx_chunk = var_idx_chunk,
             var_state_flag = var_state_flag,
             var_e = var_e,
+            var_desc = var_desc,
+            var_dv = var_dv,
+            var_dk = var_dk,
+            var_di = var_di,
+            desc_p = desc_p,
             fn_dec_num = fn_dec_num,
             fn_dec_str = fn_dec_str,
             zero_obf = rng.obfuscate_num(0i64, 1, &keys),
@@ -542,7 +707,21 @@ impl Generator {
             global_strings = global_strings
         );
 
+        // ── 副 VM 接入点（方案 §6 阶段 1.1）────────────────────────────────
+        // 只跑 `PUSHI 42; RET` 的自检程序，结果记进一个变量，后续不消费。
+        // 目的是先把「字节码 → 分派器 → 返回值」这条链路在真实产物里跑通；
+        // 自检失败不 error()（方案 §6 阶段 2.3），所以不会引入新的崩溃路径。
+        //
+        // 放在 parts 最前：此时壳表字段还没定义，分派器也不引用它们。
+        let v_side_vm_ok = rng.name();
+        let mut side_vm_map_rng = GenRng::new(self.ctx.seed);
+        let side_vm_map = crate::VM::VM_Backend::side_vm::isa::OpMap::random(&mut side_vm_map_rng);
+        let block_side_vm = crate::VM::VM_Backend::side_vm::emit::build_selfcheck_block(
+            &mut rng, &side_vm_map, &v_side_vm_ok,
+        );
+
         let mut parts = vec![
+            block_side_vm,
             block_p_def,
             block_vm_core,
             block_packer_vars,
@@ -584,6 +763,24 @@ impl Generator {
         }
 
         out.push_str(&format!("local main_chunk={}(); ", fn_decode_chunk));
+        // 第 7 项（对齐 sample2 的 _P 尾部）：把执行器调用包进上层 pcall，
+        // 出错时用 string.match 取出 ":数字" 形式的位置信息，重抛成
+        // `Lua script: <位置>: <消息>`；取不到位置就原样重抛。
+        //   P  = pcall(执行器) 的第二个返回值（成功值 / 错误值）
+        //   Sf = 位置信息（H[F] 的等价物，取不到时用 '(internal)'）
+        let v_err_msg = rng.name();
+        let v_err_pos = rng.name();
+        let v_err_ok = rng.name();
+        let v_run = rng.name();
+        let v_hold = rng.name();
+        let block_entry_wrap = super::entry_wrap::render_entry(
+            &mut rng, &var_shell,
+            [&k_pcall, &k_type, &k_match, &k_tostring, &k_error],
+            [&fn_run_wrap, &fn_execute, &var_boot_env, &var_l, &v_err_ok, &v_err_msg, &v_err_pos, &v_hold],
+        );
+        out.push_str(&block_entry_wrap);
+        out.push_str("\n");
+
         out.push_str(&at.trigger);
         out.push_str(&format!(" {} = {{}}; local {} = (getfenv and getfenv() or _ENV or _G); local {}; ", var_builtin_reg, var_boot_env, var_bname));
         for (i, name) in Opcodes::builtins::BUILTIN_NAMES.iter().enumerate() {
@@ -624,13 +821,50 @@ impl Generator {
             }
         }
 
-        let fu = rng.name();
+        // sample2 的 J：`return({...}):J()(...)`。J 是最后一个表方法，
+        // 返回「执行器调用闭包」，随后被 `(...)` 立即调用。
+        let fn_shell_entry = rng.name();
         
         out.push_str(" ");
-        out.push_str(&format!("return {}(main_chunk, {}, {{}}, {}) end,{}=function(x) x:{}() end", fn_execute, var_boot_env, var_l, fu, wai));
-        out.push_str(&format!(",{}=select,{}=math.floor,{}=math.random,{}=string.char,{}=string.byte,{}=string.sub,{}=table.concat,{}=unpack or table and table.unpack or function() end,{}=pcall,{}=setmetatable,{}=type,{}=pairs,{}=bit32 and bit32.bxor or bit and bit.bxor or function(a_,b_)a_,b_=a_%4294967296,b_%4294967296;local r,p=0,1;while a_>0 or b_>0 do local ra,rb=a_%2,b_%2;if ra~=rb then r=r+p end;a_,b_,p=(a_-a_%1)/2,(b_-b_%1)/2,p*2 end;return r end,{}=bit32 and bit32.band or bit and bit.band or function(a_,b_)a_,b_=a_%4294967296,b_%4294967296;local r,p=0,1;while a_>0 and b_>0 do local ra,rb=a_%2,b_%2;if ra==1 and rb==1 then r=r+p end;a_,b_,p=(a_-a_%1)/2,(b_-b_%1)/2,p*2 end;return r end,{}=bit32 and bit32.bor or bit and bit.bor or function(a_,b_)a_,b_=a_%4294967296,b_%4294967296;local r,p=0,1;while a_>0 or b_>0 do local ra,rb=a_%2,b_%2;if ra==1 or rb==1 then r=r+p end;a_,b_,p=(a_-a_%1)/2,(b_-b_%1)/2,p*2 end;return r end,{}=bit32 and bit32.lshift or bit and (bit.lshift or bit.lsh) or function(a_,n)a_=a_%4294967296;return (a_*(2^n))%4294967296 end,{}=bit32 and bit32.rshift or bit and bit.rshift or function(a_,n)a_=a_%4294967296;return (a_ - a_ % (2^n)) / (2^n) end,{}=bit32 and bit32.bnot or bit and bit.bnot or function(a_)a_=a_%4294967296;return 4294967295 - a_ end",
-            k_sel, k_floor, k_random, k_char, k_byte, k_sub, k_concat, k_unpack, k_pcall, k_setmt, k_type, k_pairs, k_bx, k_band, k_bor, k_lshift, k_rshift, k_bnot));
-        out.push_str(&format!(" }}):{}()", fu));
+        // sample2 的收尾：`}):J()(...)` —— J 是表方法，返回一个可调用真身，
+        // 真身再被 `(...)` 立即调用（真身内部就是执行器跑主 chunk）。
+        // 第 4 项（对齐 sample2 的 J 尾部）：无害三分支状态机
+        let block_sm = super::entry_wrap::StateMachine {
+            st: rng.name(),
+            mid: rng.range(0x40, 0x4B),
+            lo: 0x39,
+            hi: 0x4C,
+            reg: var_builtin_reg.clone(),
+            key: rng.range(0x1000, 0x7FFF),
+            rrot: format!("{}.{}", var_shell, kx.rrot),
+            cntrz: format!("{}.{}", var_shell, kx.cntrz),
+            band: format!("{}.{}", var_shell, k_band),
+        }
+        .render();
+        out.push_str(&block_sm);
+        out.push_str(&format!("return {}(...) end,{}=function({})return function(...)return {}:{}(...)end end",
+            fn_run_wrap, fn_shell_entry, "v", "v", wai));
+        let _ = (fn_execute, var_l);
+        // 第 8 项：数据字段随机穿插 + bit32 兼容垫片（全在 data_fields 模块里）
+        out.push_str(&super::data_fields::interleaved_fields(
+            &[
+                &k_sel, &k_floor, &k_random, &k_char, &k_byte,
+                &k_sub, &k_concat, &k_unpack, &k_pcall, &k_setmt,
+                &k_type, &k_pairs, &k_match, &k_tostring, &k_error,
+                &kx.cntlz, &kx.cntrz, &kx.swap, &kx.lrot, &kx.rrot,
+            ],
+            &(0..2).map(|_| rng.name()).collect::<Vec<_>>(),
+            |lo, hi| rng.range(lo, hi),
+        ));
+        out.push_str(&super::data_fields::bit32_shims(
+            &k_bx, &k_band, &k_bor, &k_lshift, &k_rshift, &k_bnot,
+        ));
+        // buffer 库与 writef64/readu32 挂成随机字段别名，正文改走
+        // {shell}.{别名}，不再直呼 buffer.create（对齐 sample2）。
+        out.push_str(&super::data_fields::buffer_alias_fields(
+            &kx.buf, &kx.wf64, &kx.ru32, &kx.wu32,
+        ));
+        out.push_str(&format!(" }}):{}()(...)", fn_shell_entry));
         out
     }
 }

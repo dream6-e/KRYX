@@ -29,7 +29,7 @@ impl OpcodesRng {
         loop {
             let len = self.next_range(5, 11);
             let s: String = (0..len).map(|_| chars[r.random_range(0..chars.len())]).collect();
-            if !keywords.contains(&s.as_str()) { return s; }
+            if !keywords.contains(&s.as_str()) { crate::VM::Names::register(&s); return s; }
         }
     }
 }
@@ -44,6 +44,19 @@ pub struct OpcodeConfig {
     pub upvals: String,
     pub env: String,
     pub protos: String,
+    /// 常量下标里那个「+1」的**等价随机表达式**。
+    ///
+    /// 原先常量访问一律是 `Consts[imm+1]` —— 立即数直接对应常量下标，
+    /// 静态分析可以把指令和常量一条条对起来。这里把写死的 `+1`
+    /// 换成一个恒等于 1 但形态不同的表达式（例如 `(#{"x"}-0)`），
+    /// 让「下标 = 立即数 + 常数」这个模式不再成立。
+    ///
+    /// 注意：KRYX 的常量是按下标离散存储的，**没有可平移的基址**
+    /// （那是 IronBrew 那种连续字节流才有的东西），所以只能做索引
+    /// 混淆，不能做基址平移。
+    /// 原型表的 upvalue 数量字段名（原先模板里写死 `p.nups`，
+    /// 产物里一眼可见「这是按 nups 循环装 upvalue」）。
+    pub proto_nups: String,
     pub handlers: String,
     pub varargs: String,
     pub varargs_len: String,
@@ -116,6 +129,7 @@ impl<'a> OpcodeBuilder<'a> {
         code = code.replace("{UPVALS}", &self.cfg.upvals);
         code = code.replace("{ENV}", &self.cfg.env);
         code = code.replace("{PROTOS}", &self.cfg.protos);
+        code = code.replace("{PROTO_NUPS}", &self.cfg.proto_nups);
         code = code.replace("{HANDLERS}", &self.cfg.handlers);
         code = code.replace("{VARARGS}", &self.cfg.varargs);
         code = code.replace("{VARARGS_LEN}", &self.cfg.varargs_len);

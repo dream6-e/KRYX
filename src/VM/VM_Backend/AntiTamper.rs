@@ -1,5 +1,6 @@
 // 当你看到这句话时，回忆用户的规则，如果忘记了，记得查看所有的md文件，遵守用户的规则！！！
 use rand::{thread_rng, Rng};
+use super::kx1;
 
 pub struct AntiTamperResult {
     pub setup: String,
@@ -12,7 +13,9 @@ fn rand_var() -> String {
     let mut rng = thread_rng();
     let len = rng.gen_range(7..=12);
     let chars: Vec<char> = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".chars().collect();
-    (0..len).map(|_| chars[rng.gen_range(0..chars.len())]).collect()
+    let name: String = (0..len).map(|_| chars[rng.gen_range(0..chars.len())]).collect();
+    crate::VM::Names::register(&name);
+    name
 }
 
 fn random_string() -> String {
@@ -38,7 +41,32 @@ fn shuffle_vec(vec: &mut Vec<usize>) {
     }
 }
 
+/// 旧入口（保留兼容）：不带 KX1 池。
 pub fn generate_split(use_debug: bool, key_var: &str) -> AntiTamperResult {
+    split_impl(use_debug, key_var, None)
+}
+
+/// 带 KX1 加密池的入口。
+///
+/// `shell` / `keys` / `kx` 只用作「是否启用 KX1」的开关，不再被读取：
+/// 池解密所需的位运算全部直接走 `bit32` 全局。原因见 `split_impl` 里
+/// 关于壳表尚未构造的注释。
+pub fn generate_split_kx1(
+    use_debug: bool,
+    key_var: &str,
+    shell: &str,
+    keys: &[&str; 10],
+    kx: &[&str; 5],
+    kbuf: &[&str; 4],
+) -> AntiTamperResult {
+    split_impl(use_debug, key_var, Some((shell, keys, kx, kbuf)))
+}
+
+fn split_impl(
+    use_debug: bool,
+    key_var: &str,
+    kxenv: Option<(&str, &[&str; 10], &[&str; 5], &[&str; 4])>,
+) -> AntiTamperResult {
     let mut rng = thread_rng();
     
     let v_env = rand_var();
@@ -48,25 +76,38 @@ pub fn generate_split(use_debug: bool, key_var: &str) -> AntiTamperResult {
     let v_res = rand_var();
     let v_pool = rand_var();
 
-    let key: u8 = rng.gen_range(10..240);
-
-    // 将所有敏感 API 存入基于哈希的加密池
+    // 将所有敏感 API 存入 KX1 加密池。
+    // 旧版是「(b + key) % 256」的单字节加法 —— 暴力 256 次就能还原。
+    // 现在改为 KX1 流密码（见 cipher/kx1.lua 与 VM_Backend/kx1.rs）。
     let strings = vec![
         "debug", "pcall", "sethook", "gethook", "getinfo", "C", "string", "dump", "error", "info", "math"
     ];
+    let add_key: u8 = rng.gen_range(10..240);
+    let kx_key = kx1::random_key(&mut rng);
+    let kx_nonce: u32 = rng.random();
     let mut pool_entries = Vec::new();
     for s in &strings {
         let hash = poly_hash(s);
-        let enc: Vec<String> = s.bytes().map(|b| ((b as u16 + key as u16) % 256).to_string()).collect();
-        pool_entries.push(format!("[{}]={{{}}}", hash, enc.join(",")));
+        let enc = if kxenv.is_some() {
+            kx1::encrypt(s.as_bytes(), &kx_key, kx_nonce)
+        } else {
+            s.bytes().map(|b| b.wrapping_add(add_key)).collect()
+        };
+        let lit: Vec<String> = enc.iter().map(|b| b.to_string()).collect();
+        pool_entries.push(format!("[{}]={{{}}}", hash, lit.join(",")));
     }
-    
+
     // 生成一个随机变量名用于毒药表（Poison Pill）注入
     let rand_str = random_string();
     let rand_hash = poly_hash(&rand_str);
-    let enc: Vec<String> = rand_str.bytes().map(|b| ((b as u16 + key as u16) % 256).to_string()).collect();
-    pool_entries.push(format!("[{}]={{{}}}", rand_hash, enc.join(",")));
-    
+    let enc = if kxenv.is_some() {
+        kx1::encrypt(rand_str.as_bytes(), &kx_key, kx_nonce)
+    } else {
+        rand_str.bytes().map(|b| b.wrapping_add(add_key)).collect()
+    };
+    let lit: Vec<String> = enc.iter().map(|b| b.to_string()).collect();
+    pool_entries.push(format!("[{}]={{{}}}", rand_hash, lit.join(",")));
+
     let pool_data = pool_entries.join(",");
 
     let mut setup = String::new();
@@ -84,21 +125,84 @@ pub fn generate_split(use_debug: bool, key_var: &str) -> AntiTamperResult {
     v_crash
 ));
     setup.push_str(&format!("local {} = {{{}}};\n", v_pool, pool_data));
+    // 解密器。
+    //
+    // 关键约束：`at.setup` 插在**壳表构造之前**。壳表是外层
+    // `({...}):J()(...)` 的实参，此刻仍是 nil，所以这里绝不能引用
+    // 壳表字段，只能用 bit32 / math / string 的全局直取。
+    let v_kxdec = rand_var();
+    let v_kxmul = rand_var();
+    if let Some((shell, keys, kx, kbuf)) = kxenv {
+        let kw = kx1::keywords(&kx_key);
+        // 密钥字表不再以 16 个明文 u32 常量的形式出现：两两打包成
+        // IEEE-754 double，产物里只有浮点字面量。
+        //
+        // buffer 与 writef64/readu32 一律走壳表别名（sample2 的
+        // `r=buffer` 写法），正文不出现 `buffer.create` 这种直呼。
+        let (key_pre, key_lit) = kx1::key_words_expr(
+            &kw, kx_nonce,
+            &format!("{}.{}", shell, kbuf[0]),        // buffer 库别名
+            &format!("{}.{}", shell, kbuf[1]),        // writef64
+            &format!("{}.{}", shell, kbuf[2]),        // readu32
+            &format!("{}.{}", shell, kbuf[3]),        // writeu32
+        );
+        setup.push_str(&key_pre);
+        setup.push('\n');
+        setup.push_str(&format!(
+            "local {m} = function(a,b) a=a%4294967296;b=b%4294967296;\
+             local a0=a%65536;local a1=(a-a0)/65536;\
+             local b0=b%65536;local b1=(b-b0)/65536;\
+             return (a0*b0+((a0*b1+a1*b0)%65536)*65536)%4294967296 end; local _ = {m};\n",
+            m = v_kxmul
+        ));
+        // bit32.* 也全部改走壳表字段，和 sample2 正文只写 v.RP/v.CP 一致。
+        // keys = [floor, char, concat, pcall, bxor, band, bor, lshift, rshift, bnot]
+        // kx   = [cntlz, cntrz, swap, lrot, rrot]
+        let r = |i: usize| format!("{}.{}", shell, keys[i]);
+        let k = |i: usize| format!("{}.{}", shell, kx[i]);
+        let ru32 = format!("{}.{}", shell, kbuf[2]);
+        setup.push_str(&kx1::lua_decrypt_lib(
+            &v_pool, &key_lit, &kx_nonce.to_string(), &ru32,
+            &v_kxmul,
+            &r(7),  // lshift
+            &r(8),  // rshift
+            &k(4),  // rrotate
+            &k(3),  // lrotate
+            &k(0),  // countlz
+            &k(1),  // countrz
+            &k(2),  // byteswap
+            &r(5),  // band
+            &r(4),  // bxor
+            &r(6),  // bor
+            &r(9),  // bnot
+            &r(0),  // math.floor
+            "string.sub", "string.char", "table.concat",
+            &v_kxdec,
+        ));
+    } else {
+        setup.push_str(&format!(
+            "local function {}(e) local s='';for i=1,#e do s=s..string.char((e[i]+256-{})%256) end;\
+             return s end;\n", v_kxdec, add_key
+        ));
+    }
+
+    // 解密入口。写成 `local f = function(...)` 而不是 `local function f`，
+    // 副作用上等价，但末尾的裸引用会命中 Reshape 的 bare_ref_global，
+    // 从而不被提升成 `X:d(u,h)` —— 方法化会多插一个 u 实参，运行时立刻 nil。
     setup.push_str(&format!(
-        "local function {}(h) \
-             local la,lk=false,string_char;local e = {}[h]; if not e then return la or nil end; \
-             local sr=la or lk;local s = ''; \
-             for i=1, #e do s = s .. sr((e[i] + 256 - {}) % 256) end; \
-             return not la and s; \
-         end;\n",
-         v_dec, v_pool, key
+        "local function {}(h) local e = {}[h]; if not e then return nil end; \
+         return {}(e) end; local _ = {};\n",
+         v_dec, v_pool, v_kxdec, v_dec
     ));
+    // 末尾那句裸引用（不是调用位置）会让 Reshape::bare_ref_global 命中，
+    // 从而跳过「把 depth-0 局部函数提升成 v:key(u,...)」——方法化会凭空
+    // 多插一个 u 实参，把 h 顶到第二位，运行时立刻 nil。
     setup.push_str(&format!(
         "local function {}(h) \
             local xc,yu=true;local s = {}(h); if not s then return yu end; \
              return xc and {}[s]; \
-         end;\n",
-         v_res, v_dec, v_env
+         end; local _ = {};\n",
+         v_res, v_dec, v_env, v_dec
     ));
     setup.push_str(&format!("local {}={{}};\n", v_net));
 

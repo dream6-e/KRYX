@@ -22,7 +22,8 @@ impl Serializer {
         bytes.extend_from_slice(&inst_count.to_le_bytes());
 
         for inst in &chunk.instructions {
-            let mapped_op = ctx.opcode_map[inst.opcode as usize];
+            let real_op = inst.opcode as u8;
+            let mapped_op = ctx.opcode_lookup.get(&real_op).copied().unwrap_or(real_op);
             bytes.push(mapped_op);
             bytes.push(inst.a);
             bytes.extend_from_slice(&inst.b.to_le_bytes());

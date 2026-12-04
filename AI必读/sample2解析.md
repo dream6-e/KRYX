@@ -287,3 +287,272 @@ q = {0x4CAD, 0x34CCC133, 0xBE8925D7, 0x821094B2, 0x7739FD95,
       方法互调 v: 135 次 / bit32. 直接引用 14 次 / 数字字段键 [N]= 252 次
       _P 解释器 21216 字节（约 40%），g== 25 个、区间比较 132 个、opcode 密集态非连续
 ```
+
+---
+
+## 11. 控制流复刻进度（2026-11-21 更新）
+
+按 §3 的真实骨架，把 `src/VM/cf_wrap.rs` 的语句包裹器改写成 sample2 的形态：
+
+| 手法 | 样本做法（§3） | 生成器现在的做法 |
+|---|---|---|
+| 哨兵状态死循环 | `repeat if h==0x50 then …;break;else if h~=… then h=0X50;end;end until false;` | `wrap_stmt` 有 40% 走 `state_machine()`：随机状态变量 + 3~5 个状态 + 真实 `==`/`not(…~=…)`/`not(not(…))` 判断 + `continue` 迁移 + `break` 出口，状态迁移值生成期精确推算 |
+| `while true do if X==N` 状态链 | `D2`、`VP`、`i2` | 同上的 `state_machine_while()` 变体，守卫 `true` / `not(<恒假>)` / `-(-94)` 混用 |
+| `repeat … until false` | 39 处 | 现在有真实产出（`until false` 25~31 处） |
+| `continue` | 96 处 | 93 处 |
+| `elseif` / `else if` 混用 | 55 处 elseif | 95 处 |
+| `if not(...)` | 152 处 | 112 处 |
+
+### 顺带修掉的三个真实缺陷（不修就没法生成这类控制流）
+
+1. **`continue` 跳转目标从未被回填**（`src/compiler/codegen.rs`）。
+   `add_continue_jump` 只把跳转链挂进 `block.continue_list`，四个循环编译器
+   （`while` / `repeat` / 数值 `for` / 泛型 `for`）从来没有调用过 `patch_list`，
+   于是 `continue` 的 JUMP 偏移停留在未回填状态 → 数值 `for` 里 `continue`
+   直接死循环。新增 `Compiler::patch_continue_list(target)` 并在四处补上：
+   `while` → 条件重算处、`repeat` → `until` 条件处、`for` → `ForLoop`/`TForLoop` 处。
+2. **压缩器的 AST 不认 `continue`**（`src/compressor/`）。
+   解析 `continue` 时报 `期望获得 '='`。给 `LastStmt` 加了 `Continue` 变体
+   （parser / scope / codegen 三处同步），现在 `continue` 能安全穿过压缩步骤。
+3. **状态机里 `return` 之后不能再补语句**。`wrap_stmt` 先检测 BODY 是否自带
+   `return`/`break`/`continue`，有就只做单趟包裹，避免 `return x;break;` 这种非法序列。
+
+### 试过但放弃的写法
+
+`if not(cond) then else BODY end` 这种「空 then、else 干活」的反写分支（样本
+`then else` 93 处）**在 BODY 含 `local` 时不成立**：BODY 被塞进 `if`/`repeat`
+的新作用域后，外层同名 `local` 被遮蔽，实测失败率从 3/30 跳到 20/30。
+已移除该分支，只保留语义安全的状态机包裹。
+
+### `not` 嵌套上限（2026-11-21）
+
+用户要求控制流里的 `not` 嵌套不超过 2 层。`gen_bool`（`src/VM/cf_wrap.rs`）加了两处约束：
+
+- 每个原子的 `not()` 层数从 `0..=2` 随机（原为 `0..=3`，可到 3 层）。
+- 末尾整体取反时，只有当前最大深度 `< 2` 才再加 `not(...)`；否则改用等价的
+  `(<expr>)==false`，绝不产生第 3 层。
+- `while` 守卫不再手动套 `not(...)`（会和内部 `not` 叠加超限），改为直接用 `const_true()`。
+
+实测 12 次生成的 `examples/print.obfuscated.lua`，全量扫描（跳过字符串/长括号/注释，
+按括号栈统计）最大 `not` 嵌套均为 2，`not(not(` 出现 95 处（sample2 仅 2 处，
+这里是有意提高密度）。
+
+### 控制流数字复用 + 计算数字（2026-11-18）
+
+用户要求：控制流里的数字要复用，并且用计算得出，不要到处写普通数字（像 sample2 那样
+同一个 `g` / `_` 反复参与算术）。实现集中在 `src/VM/cf_wrap.rs`：
+
+- `NUM_POOL` / `BIG_POOL` 两个线程本地池，由 `packer` 在生成解码器前建立
+  （`reset_numbers` / `set_big_pool`），**整份产物共用同一批数字**。
+- `seed()` 取代原来的 `_=<随机大整数>`：`_` 的初值改为由 entry 常量
+  `a`/`b`/`c`/`d` 与池中数字计算得出（`_=a-c*36`、`_=b*41`、`_=d%17+3` …），
+  之后再做 0~3 步 `_=_+k` / `_=_-_%m` / `_=(_*k)%m` 的连续计算。
+- 所有判断原子改成「两边都是算出来的」：`(_+k) op k2`、`_%m op r`、
+  `(_+k)%m op r`、`_ op a%m`、`a%m1 op d%m2+k`，不再出现 `512>308` 这种裸常量对。
+- 状态机状态值来自池（`state_set`），状态字面量约 30% 写成 `(0X50+3-3)` /
+  `(0x62-7)` 形式。
+- opaque predicate 的 key / 伪常量改用 `big_num()`，原来每次抽随机大数，
+  导致同一个大数（如 `38638`）在产物里重复两百多次。
+- 死分支不再 `return _`：死分支总在 BODY **之后**求值，此时 `_` 可能已被 BODY
+  改写成 nil，真走到就返回 nil，把功能语句结果吞掉。
+
+效果（`examples/print.lua` 一次生成）：十进制字面量不同值 584 → 323，
+≤120 的小数字 3419 个只用了 105 个不同值，其中 1/36/21 各出现 400+ 次。
+
+### 控制流复合运算符 + 数字计算模仿 sample2（2026-11-18 第二轮）
+
+用户要求：控制流及其数字要用复合运算符，并照 sample2 的写法算数。sample2 实测：
+`+=` 23 处、`-=` 11、`*=` 5、`/=` 1、`%=` 1（`..=` 1992 是字符串拼接，与控制流无关）。
+其形态是 `K+=1`、`v*=0b10000000`、`u+=((m>127 and m-0X0080 or m)*v)`、`R*=r`、
+`_+=L`、`G-=s`、`r%=_`；数字计算形态是 `e+g-g+g+g`、`_+_-_-_-g`、`L+L-g-g`。
+
+实现：
+
+1. **压缩器支持 Luau 复合赋值**（否则产物过不了压缩器）
+   - `src/compressor/lexer.rs`：识别 `+= -= *= /= //= %= ^= ..=`（以及裸 `//`）。
+   - `src/compressor/ast.rs`：新增 `Stmt::CompoundAssign(Var, String, Expr)`。
+   - `src/compressor/parser.rs`：单个左值时匹配复合运算符并生成该节点。
+   - `src/compressor/{codegen,scope}.rs`：输出与作用域解析。
+
+2. **`seed()` 按 sample2 的两种招牌写法重写**（`src/VM/cf_wrap.rs`）
+   - `noise_chain()`：生成 `_=_+(e+g-g+g+g)` 这类字母/数字交替加减链，
+     展开值在生成期精确推算。
+   - `compound_chain()`：生成 `_+=c; _*=k; _%=m; _//=d` 复合赋值链，
+     每步跟踪 `_` 的新值。
+   - 两者各占约一半，再叠加 0~2 步 `_+=(噪声链)` / `_-=(噪声链)`，
+     最后 `_%=m` 收进小范围并保证 `_ ~= 0`。
+   - 语句用 `Vec<String>` 收集后 `join(";")`，不再字符串直拼，
+     杜绝了非法的空语句 `;;`。
+
+实例（产物中的真实片段）：
+```
+_=b;_=_+(0x11-0b10001-0b1010001);_+=(0x1A+0x51-0x11-92-0x28);_%=0x33
+_=c;_=d;_*=0b10;_=0X0_36;_+=b;_=49;_%=0X0_10;_+=(...);
+```
+
+验证：用 Luau 实跑 205 个 seed 段的**逐句跟踪值**，全部与生成期推算一致；
+`examples/print.lua` 连续 60 次生成 59 次输出一致（1 次为基线同水平的偶发）。
+
+---
+
+## 8. 第 3/4/5/6 类包装形式的实现（对应 `sample2包装形式.md`）
+
+第 10 类（`if not(not m[15668])` 记忆化缓存槽）本轮**不做**，用户另行安排。
+
+### 8.1 第 3 类：内建/库别名挂在壳表字段上
+
+新增模块 `src/VM/shell_pad.rs`：`builtin_alias()` / `lib_alias()`。
+`src/VM/packer.rs` 的 `build_decoder` 里在其它壳字段之前生成 6~11 个内建别名
+（`bit32.band/bor/bxor/bnot/lshift/rshift/countlz/countrz/lrotate/rrotate`、
+`string.byte/sub/gsub/match/unpack`、`table.unpack`）与 1~4 个库整体别名
+（`table/buffer/unpack/error/coroutine/string`），字段名由 `GenRng::name()` 生成，
+收尾随全部壳字段一起压成 1~2 字符，因此产物与 sample2 的
+`RP=bit32.band,…,i=table,r=buffer,u=unpack,Z=error` 同形。
+
+真实产物片段：
+```
+…,bO=bit32.rshift,bP=bit32.band,bQ=string.gsub,…,bS=bit32.vi…,bV=bit32.bnot,bX=tabl…
+```
+
+### 8.2 第 4 类：重复参数名
+
+`src/compressor/mod.rs` 的参数覆盖逻辑改写为**每函数多轮**改写（2~5 轮，
+上限为「未使用形参」个数），密度参数 `shell_pad::param_pad_ratio() = 0.92`。
+
+多轮改写必须按索引**降序**处理，且：
+- 被改名的参数不能再作为后续轮次的目标（否则会连环重绑定）；
+- 目标要么是「更靠后且被使用」的参数（其引用仍绑到自己），
+  要么是「更靠前、未使用、且未改名」的参数（安全，因为只有一个绑定）。
+
+结果：形参 ≥2 的函数中约 35~40% 含重名形参（sample2 实测 63/139 ≈ 45%），
+改前只有 ~12%。
+
+### 8.3 第 5 类：样板填充函数
+
+`shell_pad::pad_function()`，5~9 个，全部取自 sample2 的真实形态：
+`function(v)end`、`function()end`、`function(v,v)return v;end`、
+`function(v,v,u)v=u[0x..];return v;end`、`function(v,v,u)u[0x..]=v;end`、
+`function(...)(...)[...]=nil;end`、槽位连清 `v[..]=nil;v[..]=nil;v[..]=nil`、
+自增伪装、双槽位搬运。它们只作为壳字段存在，不参与解码计算。
+
+### 8.4 第 6 类：IIFE
+
+`shell_pad::iife_stmt()`，3~7 条，插在**壳表构造完成之后、调用 `m_main` 之前**。
+踩过的三个坑（都已修复，勿重犯）：
+
+1. IIFE 是**语句**，不能放进表构造器内部 —— 一开始插在 `return ({ … })` 里导致
+   `Expected '}' … got '='`。改为 `local S=({…})` 之后再插入。
+2. 相邻两条 `(function()…end)()` 会被解析成链式调用 `f()(g)` —— 压缩器会去掉分号。
+   现在每条整条包在 `do … end;` 里，`do` 是语句起始，绝不会粘连。
+3. **绝不能引用壳对象名 `q`** —— 解码器里大量函数形参就叫 `q`（`function(q, s, …)`），
+   插入点若在其作用域内就会引用到形参。改为使用 `rng.name()` 生成的壳变量真名。
+   同样**绝不能写壳表的数字键**（那是解码器的状态/常量槽），只能是纯读或空转。
+
+### 8.5 验证
+
+- `examples/print.lua`：150 次随机生成，输出与源一致 141 次；
+  同一基线（未含本轮改动）150 次是 145 次 —— 差异来自既有的随机不稳定
+  （`attempt to compare nil <= nil` 一类，基线自身也会出现），
+  逐个特性开关 A/B 后失败率不变，确认非本轮引入。
+- `test/` + `test/Prometheus/` 矩阵：基线 19/22，本轮 19/22（连续两轮），
+  恒定的 3 个失败是既有的：`benchmark.lua`、`benchmark (1).lua`（输出含 CPU 计时文本）、
+  `hash.lua`（同样含计时）。
+- 产物由 128,188 B → 122,093 B；IIFE 3~7 条、内建别名 21~25 处、
+  形参 ≥2 的函数中重名率 35~40%。
+
+---
+
+## 9. 体积优化：重复数字字面量提升为 local（2026-11-18）
+
+用户要求：「同一作用域里的一个数字如果超过 2 个，就用一个 local 变量储存起来，这样可以节省空间」。
+
+新增模块 `src/seq.rs`，跑在 `RadixSieve` 之后、`promote_entry` 之前（纯文本层，
+不碰 compressor / RadixSieve，因此不影响既有混淆步骤）。
+
+### 9.1 规则（2026-11-18 修订：按作用域声明）
+
+用户第一次提这个需求后补了一条约束：**「不要把数字放在开头的 return 壳外，在哪个作用域
+复用就放在哪个作用域，不要一次性全部 local」**。所以现在是：
+
+- **统计粒度 = 函数**（跨 if/else/循环的复用也要能看见，否则提升率太低）；
+- **声明位置 = 所有复用点的「最窄公共块」**：`function` 体、`then` 分支、`else` 分支、
+  `do` 块、`repeat` 体、`for`/`while` 循环体都算块；取这些块在块树上最近的公共祖先；
+- **顶层 chunk（也就是 `local f=... return({...})` 那层）完全不参与提升** ——
+  这正是用户说的「开头的 return 壳外」；
+- **同一个块里最多放 6 条**声明（`MAX_DECLS_PER_BLOCK`），避免在某个分支头又堆出
+  一长串 `local`（那只是把「全部 local」换了个位置）；
+- 同一个函数内同一数值的复用点 **≥ 3 次**才提升（「超过 2 个」）；
+- 名字从「全文没出现过的 1~2 字符标识符」里挑，不会遮蔽任何变量；
+- **只有真能省字节才提升**：`(次数-1)*(字面量长-名字长) > 8+名字长+字面量长`。
+  这自动跳过 `1`、`2` 这类 1 字节字面量；
+- 跳过 `1.5`、`1e10`、`1..2`，以及 `t.5` 这种「数字作索引」的语法糖；
+- 负号不参与：`-` 是独立 token，`x-16` 只会替换 `16`。
+
+### 9.1.1 声明位置示例
+
+```lua
+-- 三个复用点都在 then 分支里 → 声明进 then
+if a>0 then local b=0x1F4A3C55;g(b,b,b,b) end
+-- 复用点横跨 then 与 else → 声明上提到函数体开头
+local function h() local Q=0x1F4A3C55; if a then g(Q) else g(Q) end end
+-- 复用点全在顶层 chunk → 不提升（保持 `local f=... return({…})` 原样）
+```
+
+### 9.2 实测效果
+
+`examples/print.lua`，同一随机种子档位下 4 次采样：
+
+| | 关闭 seq | 按作用域 seq |
+|---|---|---|
+| 产物大小 | 123,410 ~ 129,169 B | 99,743 ~ 106,422 B |
+
+约 **-17%**（早先「全部声明塞文件开头」的做法能到 -21%，但那违背用户
+「不要一次性全部 local」的要求，已废弃）。每次提升 80~90 个数字种类，
+单个块最长连续声明链从 1198 字节降到 162 字节。
+
+验证：`examples/print.lua` 各 100 次随机生成，关闭 seq 94/100、开启 seq 92/100 ——
+差异在抽样噪声内，失败类型同为既有的 `attempt to compare nil <= nil` 一类随机不稳定
+（全部 100 次都先过了 `luau-compile` 语法检查，无一语法错）。
+`test/` + `test/Prometheus/` 矩阵三轮：恒定只有既有的 3 个计时类失败
+（`benchmark.lua`、`benchmark (1).lua`、`hash.lua`）。
+
+单测（`cargo test --lib seq`）覆盖 4 项：重复数字提升、函数作用域提升、
+`t.5` 索引语法保留、1 字节字面量跳过；以及
+`declares_inside_scope_not_at_file_head` —— 断言声明必须落在复用它的
+`then` 分支内、且文件开头不得新增声明。
+
+---
+
+## 10. 第 10 类：缓存槽位记忆化
+
+对应 `sample2包装形式.md` 第 10 类。`m_bxor` 原本是两条裸语句：
+`_=s.memo[k];if _ then return _ end;`，改成 sample2 的多层形态：
+
+```lua
+<seed>;_=0xa;_=_+(d-3+b-72);_+=(-b-d+0X0_1-10);_%=0x17;
+exSoeUr=s.TgacWlrmtMjb[k_bxor];if not((exSoeUr)==nil)then return exSoeUr end;
+<seed>;while … do … c_=a_*256+b_ … end;     -- 未命中：真的算
+<seed>;if s.TgacWlrmtMjb[k_bxor]==nil then s.TgacWlrmtMjb[k_bxor]=c_;else s.TgacWlrmtMjb[k_bxor]=(0x6B7-0x6B7)end;do s.TgacWlrmtMjb[0x353C6]=nil;end
+<seed>;if not(not s.TgacWlrmtMjb[0x16625])then t_cache=s.TgacWlrmtMjb[0x16625];else t_cache=c_+25;do s.TgacWlrmtMjb[0x16625]=(t_cache);end;end;
+```
+
+即 sample2 的三种招牌写法都出现了：`if not(not m[K])` 双否定、
+`if not m[K] then … else … (m)[K]=(f)` 二段式回填、`v[K]=nil` 槽位清空。
+
+### 10.1 实现中必须注意的三点
+
+1. **`return` 必须是块的最后一条语句**。所以「命中即返回」必须自成一个
+   `if … then return … end`，后面不能再拼别的语句；不能用 `wrap_stmt`
+   （它可能生成 `if…end` 或状态机，拼在 `return` 后面直接语法错）。
+2. **缓存里存的必须是结果，不是键**。第一版把 `k_bxor` 写进了缓存槽，
+   第二次同键调用直接返回键值 → `char` 收到非法参数。写缓存必须放在
+   `while` 循环结束、`c_` 已经是真正的异或结果之后。
+3. **压缩器会去掉分号**。`X=c_+25;(s.m)[k]=(X)` 会被粘成 `X=c_+25 (s.m)[k]=(X)`
+   → `Expected identifier when parsing expression, got '='`。
+   凡是「赋值后面紧跟以 `(` 开头的语句」都必须用 `do … end` 包住。
+
+### 10.2 验证
+
+`examples/print.lua` 连续 120 次：语法编译（`luau-compile`）全通过，
+输出一致 115 次（基线 116 次，同为既有随机不稳定）。
+矩阵三轮：仅既有的 3 个计时类失败。

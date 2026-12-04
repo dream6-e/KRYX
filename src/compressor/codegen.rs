@@ -65,6 +65,29 @@ fn is_reserved_member(name: &str) -> bool {
             | "type"
             | "ult"
             | "create"
+            // Luau buffer 库的全部 API（<5 字符的走 len<=4 直通，这里补齐长名）
+            | "writeu8"
+            | "writeu16"
+            | "writeu32"
+            | "writei8"
+            | "writei16"
+            | "writei32"
+            | "writef32"
+            | "writef64"
+            | "readu8"
+            | "readu16"
+            | "readu32"
+            | "readi8"
+            | "readi16"
+            | "readi32"
+            | "readf32"
+            | "readf64"
+            | "writestring"
+            | "readstring"
+            | "fromstring"
+            | "tostring"
+            | "copy"
+            | "fill"
             | "resume"
             | "running"
             | "status"
@@ -107,6 +130,12 @@ fn is_reserved_member(name: &str) -> bool {
             | "replace"
             | "lshift"
             | "rshift"
+            // bit32 的轮转/位计数/字节序（KX1 加密库依赖，>4 字符必须放行）
+            | "lrotate"
+            | "rrotate"
+            | "countlz"
+            | "countrz"
+            | "byteswap"
             | "classname"
             | "name"
             | "parent"
@@ -231,6 +260,10 @@ impl CodegenContext {
                 | "utf8"
                 | "bit32"
                 | "bit"
+                // Luau 专有：常量池解码走 buffer.create/writeu8/readu8/readstring，
+                // 这是宿主提供的全局，不能重命名（否则变成 nil）。
+                | "buffer"
+                | "vector"
                 | "getgenv"
                 | "_ENV"
                 | "game"
@@ -343,6 +376,9 @@ impl LastStmt {
             LastStmt::Break => {
                 tokens.push(Token { text: "break".to_string(), token_type: TokenType::Keyword });
             }
+            LastStmt::Continue => {
+                tokens.push(Token { text: "continue".to_string(), token_type: TokenType::Keyword });
+            }
         }
     }
 }
@@ -364,6 +400,11 @@ impl Stmt {
                     }
                     e.to_tokens(ctx, tokens);
                 }
+            }
+            Stmt::CompoundAssign(var, op, rhs) => {
+                var.to_tokens(ctx, tokens);
+                tokens.push(Token { text: op.clone(), token_type: TokenType::Symbol });
+                rhs.to_tokens(ctx, tokens);
             }
             Stmt::Call(call) => {
                 call.to_tokens(ctx, tokens);
