@@ -330,8 +330,24 @@ stock：第 6 行 `hookfunction` 为 nil 直接死。
 `restorefunction`），样本自身判定环境被篡改 → 走自毁分支
 （`shit()` → `pcall(Kick)` + `pcall(game.Shutdown)`），57 事件，exit 0。
 
+## `urldrain.py`（模块：混淆 Lua 网址提取器，2026-12-05）
+
+**只做一件事**：运行样本 → 拦截 `loadstring`/`load` 与 `game:HttpGet` 等的数据源 → 提取网址并打印。
+**绝不发起任何网络请求**（不访问/下载/校验目标）；默认 defang 输出（`hxxps://x[.]com/`），`--raw` 原样打印。
+
+```sh
+./urldrain.py ../out-1.lua -- --roblox \
+  --mock 'game=objx:…' --mock 'Enum=objx:Material,Font,Tokens,FontStyle'
+# → [http-call] hxxps://raw[.]githubusercontent[.]com/454244513/WindUIFix/refs/heads/main/main[.]lua
+```
+
+- 提取来源：`[http-call]`（HttpGet 等调用参数）、`[loadstring-body]`（loadstring 正文落盘，含第二阶段内嵌 URL）、`[output]`（样本 print 的 URL）、`[trace]`（其余日志行）；同一 URL 按 `http-call > loadstring-body > output > trace` 优先级去重。
+- 默认 roblox 画像；`--stock` 切 stock；`--` 之后的参数**逐字透传**给 envlog（mock / --http-response / --no-exec 等）；不附加画像参数时自动加 `--roblox`。
+- 退出码：0=提取到 ≥1 条；1=未找到（样本早夭/正文无 URL）；2=用法或环境错误。`ENVLOG_DUMP` 写入临时目录、结束即删。
+
 ## 文件
 
 - `envlog.cpp` — 全部实现（单文件）
+- `urldrain.py` — 网址提取器模块（调用 envlog，仅解析日志，不联网）
 - `Makefile` — 构建（使用 `Environment/vendor/luau-0.735` 完整源码）
 - `envlog.jsonl` — 最近一次运行的事件日志（gitignore）
