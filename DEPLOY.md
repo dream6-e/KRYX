@@ -163,6 +163,30 @@ local W=mm()   -- 运行时才得到「ɯ」
 darklua 不会折叠函数调用（我们没开 `compute_expression`），这段原样保留，只做重命名。
 - 因为 TOP 层是文本而不是二进制，产物依旧是纯 ASCII，`luac`/编辑器都不会被字节值干扰。
 
+### 3.6 标准库表化（`string` / `table` / `math` / `bit`）
+
+VM 模板里原本是这样开头的：
+
+```lua
+local Byte = string.byte;  local Char = string.char;  ...
+local LDExp = math.ldexp;  local BitXOR = bit and bit.bxor or ...
+```
+
+`string.byte` / `math.ldexp` / `bit.bxor` 这类写法等于把用到的库直接摊在明面上。现在改成
+先收进一张**混合键的中间表**，再从中取：
+
+```lua
+local a={[1]=string,c=math,[3]=table,b=bit}
+local Byte = a[1].byte;   local Char = a[1].char;   local Sub = a[1].sub;
+local Concat = a[3].concat;  local Insert = a[3].insert;  local LDExp = a.c.ldexp;
+local BitXOR = a.b and a.b.bxor or function(a,b) ...
+```
+
+- 产物里再没有 `string.` / `table.` / `math.` / `bit.` 的调用形式（`grep` 为 0），只剩开头这一处表定义
+- 解码器的 `b:find(...)` 也改成显式库调用 `a[1].find(b, ...)`（等价于 `string.find`）
+- 坑：表构造里**不能写裸数字键** `{1=string,...}` —— darklua 的解析器会报
+  `unexpected token '=' ... expected '}'`，必须写 `{[1]=string,...}`
+
 ---
 
 ## 4. 一个容易踩的坑：工作目录

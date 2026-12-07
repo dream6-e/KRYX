@@ -3,7 +3,7 @@ namespace IronBrew2.Obfuscator.VM_Generation
 	public static class VMStrings
 	{
 		public static string VMP1 = @"
-local BitXOR = bit and bit.bxor or function(a,b)
+local BitXOR = a.b and a.b.bxor or function(a,b)
     local p,c=1,0
     while a>0 and b>0 do
         local ra,rb=a%2,b%2
