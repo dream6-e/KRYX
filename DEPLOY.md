@@ -234,7 +234,7 @@ VM 生成的产物里，序列化后的字节码先被 LZW 压缩，再编码成
 | | 原来 | 现在 |
 |---|---|---|
 | 切分点 | 死板的 `Count/2` | 中点 ±20% 随机，树形每次不同 |
-| 常量写法 | 十进制 | 十六进制，随机带前导零（`0x0097BF`）、拆成 `(0x3EF9-0x669)` / `(0x1E7B+0x99F5)` / `(0x12A7*0x8)` |
+| 常量写法 | 十进制 | 十六进制，随机大小写/位宽/前导零（`0x0097BF` / `0x97bf` / `0x000097BF`） |
 | 比较写法 | `Enum <= 常量` | 25 种怪写法随机挑，见下 |
 | 叶子 | 全是真 handler | 掺死叶子，代码与真 handler **完全一样** |
 
@@ -248,12 +248,15 @@ math.max(Enum,T)==T          math.min(Enum,T)==Enum
 ((Enum<=T) and (Enum<=Enum)) or (Enum~=Enum)
 not((Enum>T) and (T>=T))
 ((Enum>T) and 0x8E29 or 0x35E8)<=((Enum<=T) and 0x8E29 or 0x35E8)
-(T>=Enum)==(((0x6FBC)~=(0x320F-0xC9D)) or (Enum~=Enum))
-((Enum<=T) and 0x6FBC or (0x320F-0xC9D))==select(0x1,0x6FBC,0x2572)
+(T>=Enum)==(((0x6FBC)~=(0x2472)) or (Enum~=Enum))
+((Enum<=T) and 0x6FBC or 0x2472)==select(0x1,0x6FBC,0x2572)
 ```
 
 `and/or` 后面那对常量也是随机的（1…65535 里取两个不同的值，且保证大小关系符合该形态的需要），
-不再是固定的 `0x1` / `0x0`；同一个数在不同位置还会用不同写法（`0x6FBC` / `(0x320F+0x3DAD)`）。
+不再是固定的 `0x1` / `0x0`；同一个数在不同位置还会用不同写法（`0x6FBC` / `0x6fbc` / `0x00006FBC`）。
+
+**所有条件和常量里都没有 `+ - * /`**：常量只用不同大小写/位宽/前导零的十六进制写法，
+比较只用关系运算符、`and`/`or`/`not`、`math.max`/`math.min`、`select`。
 
 `>` / `==` 各有 8 / 6 种同风格写法（`math.max(Enum,T)==Enum and (Enum~=T)`、
 `(Enum~=T)==(Enum~=Enum)`、`math.max(Enum,T)==math.min(Enum,T)` …）。
@@ -261,10 +264,11 @@ not((Enum>T) and (T>=T))
 死叶子的守卫同样是这一套外形，只是**恒假**：
 
 ```lua
-(Enum-A)*(Enum-A)<(0x1D3-0x1D3)     (Enum-A)^0x2+C<=(0x0*0x4F1)
--(Enum-A)*(Enum-A)*B>=C             (Enum-A)*(A-Enum)*B>=C
-((Enum~=Enum) and 0x69FB*0x2 or 0x5994)>0xD3F6    -- 取值对也是随机的
+(Enum<A) and (A<Enum)               not ((Enum<=A) or (A<=Enum))
+(Enum>A) and (Enum<=A)              (Enum==A) and (Enum~=A)
+((Enum~=Enum) and 0x69FB or 0x5994)>0xD3F6        -- 取值对也是随机的
 math.max(Enum,A)<math.min(Enum,A)   (Enum~=Enum)and(Enum<=A)
+((Enum<=A)==((Enum>A) and 0x69FB or 0x5994))      -- 布尔与数值永不相等
 ```
 
 A 取 0…65535（与真 opcode ID 同域），整棵树死叶子上限 36 个；`demo.obf.lua` 由此前的 2.36 万
@@ -274,8 +278,9 @@ A 取 0…65535（与真 opcode ID 同域），整棵树死叶子上限 36 个�
 
 1. `if 恒假 then H1 else H2 end` 的 **else 分支会真的执行**，等于每条指令多跑一个 handler、
    指令流直接错位。现在三种死叶形态都保证每个分支都挂在恒假条件下面。
-2. `Num()` 会生成 `0x3EF9-0x669` 这种常量，插进 `(Enum-A)` 里就变成 `Enum-0x3EF9-0x669`——
-   `+`/`-` 左结合把式子拆开了，守卫于是「恒假」失效（实测 3.8 万个值命中）。现在这类常量一律带括号。
+2. 常量曾经写成 `0x3EF9-0x669` 这种拆加减乘的形式，插进 `(Enum-A)` 里就变成 `Enum-0x3EF9-0x669`——
+   `+`/`-` 左结合把式子拆开了，守卫于是「恒假」失效（实测 3.8 万个值命中）。现在常量一律是**单个十六进制字面量**
+   （不同大小写/位宽/前导零），条件本身也不再出现任何 `+ - * /`，这类左结合问题从根上没了。
 
 校验方式是把它当编译器问题处理：让生成器把整棵树 dump 出来（叶子换成 `R=idx`、死叶子换成计数），
 再用 Lua 跑 0…65535 全量，逐个节点核对「真值集 ∩ 全部 ID == 该分支的叶子集合」、死叶子 0 命中。
@@ -335,24 +340,30 @@ opcode 不会撞到同一状态。
 **状态机形态**
 
 ```lua
-local _s30=29244;
-while _s30~=0 do
-  if _s30<=20258 then
-    if _s30<=5414 then while 5414==_s30 do ... _s30=0; end;
-    else ... end;
-  else
-    if _s30<=29001 then for _g31=1,1 do ... _s30=29001; end;
-    else if not (_s30~=29244) then ... _s30=29001; end; end;
+local _s8=0x3E21;
+while (not ((_s8<0x65FA) or (0x65FA<_s8))==false) do
+  if (_s8<=0x0F15) then repeat Inst[3]=(gBits32()-((2^16)));
+      _s8=0x65FA;
+    until ((_s8==0x0F15)==false);
+  else repeat Inst[2]=gBits16();
+      _s8=0x0F15;
+    until (0x3789~=_s8);
   end;
 end;
 ```
+
+（上面 `gBits32()-((2^16))` 是被混淆脚本自己的算术，属于业务代码，不是控制流。）
 
 - **派发是二分 `if/else` 树**，不是 `if st==数字 then elseif ... end` 长链：碎片状态号排序后对半切，
   比较式随机取 `sv<=k` / `k>=sv` / `not (sv>k)` 三种外形。
 - **叶子形态**每次随机：`if Eq then ... end`、`if not (Ne) then ... end`、`while Eq do ... end`、
   `for _g<n>=1,1 do ... end`、`repeat ... until Ne`、`if Eq then ... else sv=(Ne) and sv end`。
 - **派发节点再随机外包一层** `while true do ... break end` / `for _f<n>=1,1 do ... end` / `repeat ... until true`。
-- 入口处的循环条件也是 `sv~=0` / `sv>0` / `not (sv==0)` 三选一。
+- 入口处的循环条件也是四选一（`not (sv==X)` / `(sv==X)==false` / `math.max(sv,X)~=math.min(sv,X)` / `(sv<X) or (X<sv)`），
+  `X` 是**每台机器随机**的出口哨兵（不再固定是 `0`），且保证不等于任何状态号。
+- **条件里没有任何 `+ - * /`**：状态号一律十六进制，比较只用关系运算符、`and`/`or`/`not`、
+  `math.max`/`math.min`、`(cond and A or B)==A`（A/B 随机常量对）、`(cond==false)` 这类外形。
+  计数式循环的边界也是 `for _g=0x00CD,0x00CD`（同一个随机常量，只跑一次）。
 - 整台机器（`local` + `while`）作为**一个原子语句**插入，绝不拆开：`local` 和它的 `while` 一旦落到
   不同分支，局部变量就走出作用域了（这一条是调试时踩到的真坑）。
 
@@ -364,8 +375,8 @@ darklua 之后这些名字还会被 `rename_variables` 统一改掉。
 CPU 时间从 0.18s → 6.9s（HEAD，已有加固链）→ 20s（再加平坦化），即这一步自己约 3 倍；
 `scripts/verify-ikrx.sh` 里单次运行的 `timeout` 相应从 60s 放宽到 300s。
 
-验证：22 用例 `PASS=19 / PASS*=1 / KNOWN=2 / FAIL=0`；12 条微测试 × 7 个随机种子全过（输出逐字节一致）；
-`sample/demo.obf.lua` 50,512 字节，输出与源码逐字节一致；`IKRX.zip` 干净解包重建后同样一致。
+验证：22 用例 `PASS=19 / PASS*=1 / KNOWN=2 / FAIL=0`；12 条微测试 × 8 个随机种子全过（输出逐字节一致）；
+`sample/demo.obf.lua` 59,265 字节，输出与源码逐字节一致；`IKRX.zip` 干净解包重建后同样一致。
 
 ### 3.6 外层壳：`return select(2, "IKRX", (function(...) ... end)(...))`
 

@@ -699,45 +699,19 @@ local ToNumber = tonumber;";
 
 			string Handler(int idx) => virtuals[idx].GetObfuscated(_context);
 
-			// 常量一律用十六进制/带前导零/拆成加减乘的形式写
+			// 常量一律用十六进制写：大小写、位宽、前导零随机，不出现任何加减乘除
 			string Num(int v)
 			{
 				switch (r.Next(8))
 				{
 					case 0: return "0x" + v.ToString("X");
 					case 1: return "0x" + v.ToString("X4");
-					case 2: return "0x" + v.ToString("X6");
-					case 3: return "0x" + v.ToString("x");
-					case 4:
-					{
-						int h = r.Next(1, v < 2 ? 2 : v);
-						return "(0x" + (v - h).ToString("X") + "+0x" + h.ToString("X") + ")";
-					}
-					case 5:
-					{
-						int k = r.Next(1, 4097);
-						return "(0x" + (v + k).ToString("X") + "-0x" + k.ToString("X") + ")";
-					}
-					case 6:
-					{
-						for (int m = 2; m <= 9; m++)
-							if (v % m == 0 && v / m > 0 && r.Next(3) == 0)
-								return "(0x" + (v / m).ToString("X") + "*0x" + m.ToString("X") + ")";
-						return "0x" + v.ToString("X");
-					}
+					case 2: return "0x00" + v.ToString("X4");
+					case 3: return "0x" + v.ToString("X6");
+					case 4: return "0x" + v.ToString("x");
+					case 5: return "0x000" + v.ToString("X4");
+					case 6: return v.ToString();
 					default: return "0x" + v.ToString("X");
-				}
-			}
-
-			// 0 的随机写法（守卫里用来做「恒假」的下界）
-			string Zero()
-			{
-				int k = r.Next(1, 4097);
-				switch (r.Next(3))
-				{
-					case 0: return "0x0";
-					case 1: return $"(0x{k.ToString("X")}-0x{k.ToString("X")})";
-					default: return $"(0x0*0x{k.ToString("X")})";
 				}
 			}
 
@@ -750,24 +724,26 @@ local ToNumber = tonumber;";
 				if (lo > hi) { int tmp = hi; hi = lo; lo = tmp; }
 			}
 
-			// 恒假条件：和真条件同一套外形（十六进制、and/or 取值、math、平方），
-			// 但平方非负、max>=min 这些性质决定了它永远不成立
+			// 恒假条件：和真条件同一套外形（十六进制、and/or 取值、math、not），
+			// 但互斥比较、max<min、恒假子式这些性质决定了它永远不成立；
+			// 全程不用加减乘除。
 			string Impossible()
 			{
-				int a = r.Next(0, 65536), b = r.Next(1, 10), c = r.Next(1, 10);
-				string A = Num(a), Z = Zero();
+				int a = r.Next(0, 65536);
+				string A = Num(a);
 				Pair(out int hi, out int lo);
 				string h = Num(hi), l = Num(lo), h2 = Num(hi);
 
-				switch (r.Next(7))
+				switch (r.Next(8))
 				{
-					case 0: return $"(Enum-{A})*(Enum-{A})<{Z}";
-					case 1: return $"(Enum-{A})^0x2+{c}<={Z}";
-					case 2: return $"-(Enum-{A})*(Enum-{A})*{b}>={c}";
+					case 0: return $"((Enum<{A}) and ({A}<Enum))";
+					case 1: return $"not ((Enum<={A}) or ({A}<=Enum))";
+					case 2: return $"((Enum>{A}) and (Enum<={A}))";
 					case 3: return $"((Enum~=Enum) and {h} or {l})>{h2}";
-					case 4: return $"(Enum-{A})*({A}-Enum)*{b}>={c}";
+					case 4: return $"(Enum~=Enum) and (Enum<={A})";
 					case 5: return $"math.max(Enum,{A})<math.min(Enum,{A})";
-					default: return $"(Enum~=Enum)and(Enum<={A})";
+					case 6: return $"((Enum<={A})==((Enum>{A}) and {h} or {l}))";
+					default: return $"((Enum=={A}) and (Enum~={A}))";
 				}
 			}
 
@@ -775,7 +751,6 @@ local ToNumber = tonumber;";
 			string Cond(string op, int threshold)
 			{
 				string t1 = Num(threshold), t2 = Num(threshold), t3 = Num(threshold);
-				string Z = Zero();
 				Pair(out int hi, out int lo);
 				string a = Num(hi), a2 = Num(hi), b = Num(lo), b2 = Num(lo);
 
@@ -804,7 +779,7 @@ local ToNumber = tonumber;";
 						case 0: return $"((Enum>{t1}) and {a} or {b})=={a2}";
 						case 1: return $"((Enum<={t1}) and {a} or {b})=={b2}";
 						case 2: return $"(Enum~={t1})and(Enum>{t2})";
-						case 3: return $"((Enum-{t1})*(Enum-{t2})>{Z}) and (Enum>={t3})";
+						case 3: return $"((Enum>={t1}) and (Enum~={t2})) and (Enum>={t3})";
 						case 4: return $"(math.max(Enum,{t1})==Enum) and (Enum~={t2})";
 						case 5: return $"((Enum<={t1}) and {a} or {b})<((Enum>{t2}) and {a2} or {b2})";
 						case 6: return $"math.min(Enum,{t1})<Enum";
@@ -819,7 +794,7 @@ local ToNumber = tonumber;";
 					case 2: return $"not((Enum~={t1}) and (Enum>=Enum))";
 					case 3: return $"((Enum<={t1}) and Enum or {t2})==Enum and (Enum>={t3})";
 					case 4: return $"(Enum~={t1})==(Enum~=Enum)";
-					default: return $"((Enum-{t1})*(Enum-{t2})=={Z})";
+					default: return $"not ((Enum<{t1}) or ({t2}<Enum))";
 				}
 			}
 

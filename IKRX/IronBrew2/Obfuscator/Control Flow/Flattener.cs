@@ -902,14 +902,59 @@ namespace IronBrew2.Obfuscator.Control_Flow
 
 		// ---------------------------------------------------------------- 生成
 
+		// 本机器的出口哨兵：每台机器随机，且保证不等于任何一个状态号
+		int exit;
+
+		static string Hex(int v) => "0x" + v.ToString("X4");
+
+		// 随机小常量，用来给「0/1 式」的花招和循环边界取值
+		int Junk(int avoid)
+		{
+			int v;
+			do { v = r.Next(2, 0x3FF); } while (v == avoid);
+			return v;
+		}
+
+		// 把布尔式再套一层：真时取 a，假时取 b，再和 a 比
+		string Judged(string cond)
+		{
+			int a = Junk(0), b = Junk(a);
+			return "((" + cond + " and " + Hex(a) + " or " + Hex(b) + ")==" + Hex(a) + ")";
+		}
+
+		// 恒真字面量的几种写法
+		string TrueLit()
+		{
+			switch (r.Next(3))
+			{
+				case 0: return "true";
+				default:
+					{
+						int a = Junk(0);
+						return r.Next(2) == 0
+							? "(" + Hex(a) + "==" + Hex(a) + ")"
+							: "not (" + Hex(a) + "~=" + Hex(a) + ")";
+					}
+			}
+		}
+
+		// 只跑一次的计数式循环边界：上下界取同一个随机常量
+		string Once(int avoid)
+		{
+			int c = Junk(avoid);
+			return Hex(c) + "," + Hex(c);
+		}
+
 		List<Stat> Machine(Unit head, List<Unit> all)
 		{
 			HashSet<int> used = new HashSet<int>();
 			foreach (Unit u in all)
 			{
-				u.State = r.Next(1, 0x7FFF);
-				while (!used.Add(u.State)) u.State = r.Next(1, 0x7FFF);
+				u.State = r.Next(2, 0x7FFE);
+				while (!used.Add(u.State)) u.State = r.Next(2, 0x7FFE);
 			}
+
+			do { exit = r.Next(2, 0x7FFE); } while (used.Contains(exit));
 
 			string sv = "_s" + (uid++);
 			List<Unit> sorted = all.OrderBy(x => x.State).ToList();
@@ -917,21 +962,29 @@ namespace IronBrew2.Obfuscator.Control_Flow
 			string text = Dispatch(sorted, sv, 0);
 			int entry = head.State;
 
-			// 整台机器必须是一个原子语句：local 与 while 一旦被拆进不同的碎片，
-			// 就会落到不同的 if/else 分支里，局部变量随之走出作用域。
+			// 整台机器必须是一个原子语句：local 与 while 一旦被拆进不同的 if/else 分支，
+			// 局部变量就走出作用域了。
 			return new List<Stat>
 			{
-				new SRaw { Text = "local " + sv + "=" + entry + ";\nwhile " + LoopCond(sv) + " do\n" + text + "\nend;" }
+				new SRaw { Text = "local " + sv + "=" + Hex(entry) + ";\nwhile " + LoopCond(sv) + " do\n" + text + "\nend;" }
 			};
 		}
 
+		// 入口循环条件：sv 不等于出口哨兵就继续。
+		// 全部是复合外形，没有任何加减乘除。
 		string LoopCond(string sv)
 		{
-			switch (r.Next(3))
+			string x = Hex(exit);
+
+			switch (r.Next(7))
 			{
-				case 0: return sv + "~=0";
-				case 1: return sv + ">0";
-				default: return "not (" + sv + "==0)";
+				case 0: return "(" + sv + "~=" + x + ")";
+				case 1: return "not (" + sv + "==" + x + ")";
+				case 2: return "((" + sv + "==" + x + ")==false)";
+				case 3: return "(math.max(" + sv + "," + x + ")~=math.min(" + sv + "," + x + "))";
+				case 4: return "((" + sv + "<" + x + ") or (" + x + "<" + sv + "))";
+				case 5: return "(not ((" + sv + "<" + x + ") or (" + x + "<" + sv + "))==false)";
+				default: return Judged("(" + sv + "~=" + x + ")");
 			}
 		}
 
@@ -956,42 +1009,62 @@ namespace IronBrew2.Obfuscator.Control_Flow
 			{
 				switch (r.Next(3))
 				{
-					case 0: body = "while true do " + body + " break end;\n"; break;
-					case 1: body = "for _f" + (uid++) + "=1,1 do " + body + " end;\n"; break;
-					default: body = "repeat " + body + " until true;\n"; break;
+					case 0: body = "while " + TrueLit() + " do " + body + " break end;\n"; break;
+					case 1: body = "for _f" + (uid++) + "=" + Once(0) + " do " + body + " end;\n"; break;
+					default: body = "repeat " + body + " until " + TrueLit() + ";\n"; break;
 				}
 			}
 
 			return body;
 		}
 
+		// 状态号比较一律走复合外形：math.max/min、and/or、not、与随机常量对比较；
+		// 常量全用十六进制，没有 + - * /。
 		string Le(string sv, int k)
 		{
-			switch (r.Next(3))
+			string K = Hex(k);
+
+			switch (r.Next(7))
 			{
-				case 0: return sv + "<=" + k;
-				case 1: return k + ">=" + sv;
-				default: return "not (" + sv + ">" + k + ")";
+				case 0: return "(" + sv + "<=" + K + ")";
+				case 1: return "(" + K + ">=" + sv + ")";
+				case 2: return "not (" + sv + ">" + K + ")";
+				case 3: return "(math.max(" + sv + "," + K + ")==" + K + ")";
+				case 4: return "(math.min(" + sv + "," + K + ")==" + sv + ")";
+				case 5: return "(not (" + K + "<" + sv + "))";
+				default: return Judged("(" + sv + "<=" + K + ")");
 			}
 		}
 
 		string Eq(string sv, int k)
 		{
-			switch (r.Next(3))
+			string K = Hex(k);
+
+			switch (r.Next(7))
 			{
-				case 0: return sv + "==" + k;
-				case 1: return k + "==" + sv;
-				default: return "not (" + sv + "~=" + k + ")";
+				case 0: return "(" + sv + "==" + K + ")";
+				case 1: return "(" + K + "==" + sv + ")";
+				case 2: return "not (" + sv + "~=" + K + ")";
+				case 3: return "(math.max(" + sv + "," + K + ")==math.min(" + sv + "," + K + "))";
+				case 4: return "((" + sv + "~=" + K + ")==false)";
+				case 5: return "not ((" + sv + "<" + K + ") or (" + K + "<" + sv + "))";
+				default: return Judged("(" + sv + "==" + K + ")");
 			}
 		}
 
 		string Ne(string sv, int k)
 		{
-			switch (r.Next(3))
+			string K = Hex(k);
+
+			switch (r.Next(7))
 			{
-				case 0: return sv + "~=" + k;
-				case 1: return k + "~=" + sv;
-				default: return "not (" + sv + "==" + k + ")";
+				case 0: return "(" + sv + "~=" + K + ")";
+				case 1: return "(" + K + "~=" + sv + ")";
+				case 2: return "not (" + sv + "==" + K + ")";
+				case 3: return "((" + sv + "==" + K + ")==false)";
+				case 4: return "((" + sv + "<" + K + ") or (" + K + "<" + sv + "))";
+				case 5: return "not (math.max(" + sv + "," + K + ")==math.min(" + sv + "," + K + "))";
+				default: return Judged("(" + sv + "~=" + K + ")");
 			}
 		}
 
@@ -1005,7 +1078,7 @@ namespace IronBrew2.Obfuscator.Control_Flow
 				case 0: return "if " + Eq(sv, s) + " then " + body + " end;\n";
 				case 1: return "if not (" + Ne(sv, s) + ") then " + body + " end;\n";
 				case 2: return "while " + Eq(sv, s) + " do " + body + " end;\n";
-				case 3: return "for _g" + (uid++) + "=1,1 do " + body + " end;\n";
+				case 3: return "for _g" + (uid++) + "=" + Once(0) + " do " + body + " end;\n";
 				case 4: return "repeat " + body + " until " + Ne(sv, s) + ";\n";
 				default: return "if " + Eq(sv, s) + " then " + body + " else " + sv + " = (" + Ne(sv, s) + ") and " + sv + " end;\n";
 			}
@@ -1017,8 +1090,8 @@ namespace IronBrew2.Obfuscator.Control_Flow
 
 			if (u.Cond != null)
 			{
-				int t = u.Then != null ? u.Then.State : 0;
-				int e = u.Else != null ? u.Else.State : 0;
+				string t = Hex(u.Then != null ? u.Then.State : exit);
+				string e = Hex(u.Else != null ? u.Else.State : exit);
 
 				switch (r.Next(2))
 				{
@@ -1044,7 +1117,7 @@ namespace IronBrew2.Obfuscator.Control_Flow
 			}
 
 			if (!endsWithReturn)
-				sb.Append(sv).Append("=").Append(u.Next != null ? u.Next.State : 0).Append(";\n");
+				sb.Append(sv).Append("=").Append(Hex(u.Next != null ? u.Next.State : exit)).Append(";\n");
 
 			return sb.ToString();
 		}
