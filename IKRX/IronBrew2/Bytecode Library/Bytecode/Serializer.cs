@@ -54,6 +54,7 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 		public byte[] SerializeLChunk(Chunk chunk, bool factorXor = true)
 		{
 			List<byte> bytes = new List<byte>();
+			int insIndex = 0;
 
 			void WriteByte(byte b)
 			{
@@ -120,8 +121,8 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 				{
 					var virtualOpcode = cData.Opcode;
 					
-					// 写的是随机 16 位 ID，不是连续的 VIndex
-					opCode = _context.OpcodeIds[(cData.WrittenOpcode ?? virtualOpcode).VIndex];
+					// 写的是「状态号」，不是 opcode ID：state = perm(id)
+					opCode = _context.StateOf(_context.OpcodeIds[(cData.WrittenOpcode ?? virtualOpcode).VIndex]);
 
 					InstructionType typeBefore = inst.InstructionType;
 					virtualOpcode?.Mutate(inst);
@@ -179,7 +180,8 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 				m = m2;
 
 				WriteByte((byte)((t << 1) | (m << 3)));
-				WriteInt16((short)opCode);
+				// 再叠一层位置噪声，同一条指令出现在不同位置写出的字节也不同
+				WriteInt16((short)((opCode + _context.PosKey(insIndex)) % 65536));
 
 				int OperandValue(int logical) =>
 					logical == 0 ? inst.A : (logical == 1 ? b : c);
@@ -260,8 +262,11 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 					case ChunkStep.Instructions:
 						WriteInt32(chunk.Instructions.Count);
 						
-						foreach (Instruction ins in chunk.Instructions)
-							SerializeInstruction(ins);
+						for (int ii = 0; ii < chunk.Instructions.Count; ii++)
+						{
+							insIndex = ii + 1;   // 与 VM 的 InstrPoint（1 起）对齐
+							SerializeInstruction(chunk.Instructions[ii]);
+						}
 						break;
 					case ChunkStep.Functions:
 						WriteInt32(chunk.Functions.Count);

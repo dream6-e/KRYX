@@ -48,6 +48,14 @@ namespace IronBrew2.Obfuscator
 		// 这样指令流里看不到连续的 opcode 编号
 		public int[] OpcodeIds;
 
+		// 状态号：state = (id * StateMul + StateAdd) mod 65536（StateMul 为奇数，与 65536 互质）
+		public int StateMul, StateAdd;
+		// 指令流里再叠一层位置噪声：stored = (state + idx * PosMul + PosAdd) mod 65536
+		public int PosMul, PosAdd;
+
+		public int StateOf(int id) => (int) (((long) (id % 65536) * StateMul + StateAdd) % 65536);
+		public int PosKey(int idx) => (int) (((long) (idx % 65536) * PosMul + PosAdd) % 65536);
+
 		// 本轮 payload 的水印种子（"IKRX" + 4 位随机）：既用来派生 base85 字母表，
 		// 也用来派生常量池的流加密初始状态
 		public string PaySeed;

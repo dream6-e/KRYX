@@ -523,6 +523,12 @@ namespace IronBrew2.Obfuscator.VM_Generation
 				_context.OpcodeIds[i] = idPool[i];
 
 			// 先定下本轮种子：常量池流加密的初始状态由它派生，序列化时就要用
+			// 状态号置换：state=(id*mul+add)%65536，mul 取奇数保证双射
+			_context.StateMul = r.Next(0, 32768) * 2 + 1;
+			_context.StateAdd = r.Next(0, 65536);
+			_context.PosMul   = r.Next(0, 32768) * 2 + 1;
+			_context.PosAdd   = r.Next(0, 65536);
+
 			_context.PaySeed = SeedOverride = MakeSeed();
 
 			string vm = "";
@@ -620,7 +626,9 @@ local ToNumber = tonumber;";
 											nil
 										}};
 	
-										-- 字段顺序由 opcode ID 决定，和编码端一致
+										-- 流里存的是「状态号 + 位置噪声」，先还原成状态号
+										Inst[OP_ENUM] = (Inst[OP_ENUM] - ((Idx * STATE_PM + STATE_PA) % 65536)) % 65536;
+										-- 字段顺序由状态号决定，和编码端一致
 										local Id = Inst[OP_ENUM];
 										local Ord = ORD[Id % 6 + 1];
 										local N;
@@ -839,14 +847,14 @@ local ToNumber = tonumber;";
 			string GetStr(List<int> opcodes)
 			{
 				// opcode 现在是随机 ID，分派树必须按 ID 排序
-				opcodes = opcodes.OrderBy(o => _context.OpcodeIds[o]).ToList();
+				opcodes = opcodes.OrderBy(o => _context.StateOf(_context.OpcodeIds[o])).ToList();
 
 				if (opcodes.Count == 1)
 					return Handler(opcodes[0]);
 
 				if (opcodes.Count == 2)
 				{
-					int lo = _context.OpcodeIds[opcodes[0]];
+					int lo = _context.StateOf(_context.OpcodeIds[opcodes[0]]);
 
 					// 两种形态随机：先比相等，或者先比大小
 					return r.Next(2) == 0
@@ -862,7 +870,7 @@ local ToNumber = tonumber;";
 				List<int> left = opcodes.Take(split).ToList();
 				List<int> right = opcodes.Skip(split).ToList();
 
-				int threshold = _context.OpcodeIds[left[left.Count - 1]];
+				int threshold = _context.StateOf(_context.OpcodeIds[left[left.Count - 1]]);
 
 				// 左小右大 或 右大左小 两种写法随机（都是等价的正/反条件）
 				return r.Next(2) == 0
@@ -880,7 +888,9 @@ local ToNumber = tonumber;";
 				// 变异副本用的物理槽占位符（必须在上面三个之后替换）
 				.Replace("OP__A", "2")
 				.Replace("OP__B", "3")
-				.Replace("OP__C", "4");
+				.Replace("OP__C", "4")
+				.Replace("STATE_PM", _context.PosMul.ToString())
+				.Replace("STATE_PA", _context.PosAdd.ToString());
 
 			
 			return vm;
