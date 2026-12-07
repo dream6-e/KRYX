@@ -76,9 +76,15 @@ namespace IronBrew2.Obfuscator.VM_Generation
 		// 取值时整体 +1 偏移（第 0 位从 '1' 开始），解码端按同一张表反查。
 		public const string Base85 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+,-./:;<=>@[]^_";
 
-		// 水印：编码时插进 payload 的一个随机位置，写盘时显示成六个问号，
-		// 解码前再替换回来（水印本身不是数据，替换回来之后按长度摘掉）。
-		public const string PayloadWatermark = "KRYX85";
+		// 水印字符：ɯ（U+026F，UTF-8 = C9 AF，2 字节）。编码时插进 payload 的一个随机位置，
+		// 写盘时显示成六个问号 ??????，解码前再换回来（水印本身不是数据，换回来之后按 #W 摘掉）。
+		// 生成端直接写字节值：Latin-1 写盘装不下 ɯ，而 Lua 源码里的 \201\175 这类转义
+		// 过一遍 darklua 会被改成 Luau 的 \u{26f}（Lua 5.1 不认，会变成字面量），
+		// 所以用 Char(201)..Char(175) 在运行时拼出来，darklua 不会去折叠它。
+		public const string PayloadWatermark = "\u026F";
+		public static readonly string PayloadWatermarkLua = "Char(" + PayloadWatermarkByte1 + ")..Char(" + PayloadWatermarkByte2 + ")";
+		public const int PayloadWatermarkByte1 = 201;   // C9
+		public const int PayloadWatermarkByte2 = 175;   // AF
 		public const string PayloadMask = "??????";
 
 		public static string ToBase85(ulong value)
@@ -438,7 +444,7 @@ local ToNumber = tonumber;";
 
 			if (settings.BytecodeCompress)
 			{
-				vm += "local A='" + Base85 + "'local V={}for h=0,84 do local x=(h+1)%85 V[Sub(A,x+1,x+1)]=h end;local function decompress(b)local W='" + PayloadWatermark + "'local p=b:find('" + PayloadMask + "',1,true)if p then b=Sub(b,1,p-1)..W..Sub(b,p+6)b=Sub(b,1,p-1)..Sub(b,p+#W)end;local c,d,e=\"\",\"\",{}local f=256;local g={}for h=0,f-1 do g[h]=Char(h)end;local i=1;local function k()local l=V[Sub(b,i,i)]i=i+1;local m=0;for h=i,i+l-1 do m=m*85+V[Sub(b,h,h)]end i=i+l;return m end;c=Char(k())e[1]=c;while i<#b do local n=k()if g[n]then d=g[n]else d=c..Sub(c, 1,1)end;g[f]=c..Sub(d, 1,1)e[#e+1],c,f=d,d,f+1 end;return table.concat(e)end;";
+				vm += "local A='" + Base85 + "'local V={}for h=0,84 do local x=(h+1)%85 V[Sub(A,x+1,x+1)]=h end;local function decompress(b)local W=" + PayloadWatermarkLua + " local p=b:find('" + PayloadMask + "',1,true)if p then b=Sub(b,1,p-1)..W..Sub(b,p+6)b=Sub(b,1,p-1)..Sub(b,p+#W)end;local c,d,e=\"\",\"\",{}local f=256;local g={}for h=0,f-1 do g[h]=Char(h)end;local i=1;local function k()local l=V[Sub(b,i,i)]i=i+1;local m=0;for h=i,i+l-1 do m=m*85+V[Sub(b,h,h)]end i=i+l;return m end;c=Char(k())e[1]=c;while i<#b do local n=k()if g[n]then d=g[n]else d=c..Sub(c, 1,1)end;g[f]=c..Sub(d, 1,1)e[#e+1],c,f=d,d,f+1 end;return table.concat(e)end;";
 				vm += "local ByteString=decompress('" + CompressedToString(Compress(bs)) + "');\n";
 			}
 			else
