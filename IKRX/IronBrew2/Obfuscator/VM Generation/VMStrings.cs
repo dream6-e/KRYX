@@ -3,6 +3,7 @@ namespace IronBrew2.Obfuscator.VM_Generation
 	public static class VMStrings
 	{
 		public static string VMP1 = @"
+local ORD = {{2,3,4},{2,4,3},{3,2,4},{3,4,2},{4,2,3},{4,3,2}};
 local BitXOR = bit and bit.bxor or function(a,b)
     local p,c=1,0
     while a>0 and b>0 do

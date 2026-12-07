@@ -44,6 +44,10 @@ namespace IronBrew2.Obfuscator
 
 		public Dictionary<Opcode, VOpcode> InstructionMapping = new Dictionary<Opcode, VOpcode>();
 
+		// 每个虚拟 opcode 的随机 16 位 ID（VIndex -> ID）。序列化和分派都用它，
+		// 这样指令流里看不到连续的 opcode 编号
+		public int[] OpcodeIds;
+
 		public int PrimaryXorKey;
 			
 		public int IXorKey1;

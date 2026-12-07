@@ -505,6 +505,12 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			for (int i = 0; i < virtuals.Count; i++)
 				virtuals[i].VIndex = i;
 
+			// 随机、不重复的 16 位 ID：指令流里不再出现 0..N-1 这种连续编号
+			List<int> idPool = Enumerable.Range(0, 65536).OrderBy(o => r.Next()).Take(virtuals.Count).ToList();
+			_context.OpcodeIds = new int[virtuals.Count];
+			for (int i = 0; i < virtuals.Count; i++)
+				_context.OpcodeIds[i] = idPool[i];
+
 			string vm = "";
 
 			byte[] bs = new Serializer(_context, settings).SerializeLChunk(_context.HeadChunk);
@@ -595,21 +601,28 @@ local ToNumber = tonumber;";
 										local Inst=
 										{{
 											gBits16(),
-											gBits16(),
+											nil,
 											nil,
 											nil
 										}};
 	
+										-- 字段顺序由 opcode ID 决定，和编码端一致
+										local Id = Inst[OP_ENUM];
+										local Ord = ORD[Id % 6 + 1];
+										local N;
+	
 										if (Type == 0) then 
-											Inst[OP_B] = gBits16(); 
-											Inst[OP_C] = gBits16();
+											for N=1,3 do Inst[Ord[N]] = gBits16() end
 										elseif(Type==1) then 
-											Inst[OP_B] = gBits32();
+											if (Id % 2) == 0 then Inst[OP_A]=gBits16() Inst[OP_B]=gBits32()
+											else Inst[OP_B]=gBits32() Inst[OP_A]=gBits16() end
 										elseif(Type==2) then 
-											Inst[OP_B] = gBits32() - (2 ^ 16)
+											if (Id % 2) == 0 then Inst[OP_A]=gBits16() Inst[OP_B]=gBits32() - (2 ^ 16)
+											else Inst[OP_B]=gBits32() - (2 ^ 16) Inst[OP_A]=gBits16() end
 										elseif(Type==3) then 
-											Inst[OP_B] = gBits32() - (2 ^ 16)
-											Inst[OP_C] = gBits16();
+											for N=1,3 do local S=Ord[N]
+												if S == OP_B then Inst[OP_B]=gBits32() - (2 ^ 16) else Inst[S]=gBits16() end
+											end
 										end;
 	
 										if (gBit(Mask, 1, 1) == 1) then Inst[OP_A] = Consts[Inst[OP_A]] end
@@ -662,7 +675,10 @@ local ToNumber = tonumber;";
 			string GetStr(List<int> opcodes)
 			{
 				string str = "";
-				
+
+				// opcode 现在是随机 ID，分派树必须按 ID 排序
+				opcodes = opcodes.OrderBy(o => _context.OpcodeIds[o]).ToList();
+
 				if (opcodes.Count == 1)
 					str += $"{virtuals[opcodes[0]].GetObfuscated(_context)}";
 
@@ -671,24 +687,23 @@ local ToNumber = tonumber;";
 					if (r.Next(2) == 0)
 					{
 						str +=
-							$"if Enum > {virtuals[opcodes[0]].VIndex} then {virtuals[opcodes[1]].GetObfuscated(_context)}";
+							$"if Enum > {_context.OpcodeIds[opcodes[0]]} then {virtuals[opcodes[1]].GetObfuscated(_context)}";
 						str += $"else {virtuals[opcodes[0]].GetObfuscated(_context)}";
 						str += "end;";
 					}
 					else
 					{
 						str +=
-							$"if Enum == {virtuals[opcodes[0]].VIndex} then {virtuals[opcodes[0]].GetObfuscated(_context)}";
+							$"if Enum == {_context.OpcodeIds[opcodes[0]]} then {virtuals[opcodes[0]].GetObfuscated(_context)}";
 						str += $"else {virtuals[opcodes[1]].GetObfuscated(_context)}";
 						str += "end;";
 					}
 				}
 				else
 				{
-					List<int> ordered = opcodes.OrderBy(o => o).ToList();
-					var sorted = new[] { ordered.Take(ordered.Count / 2).ToList(), ordered.Skip(ordered.Count / 2).ToList() };
+					var sorted = new[] { opcodes.Take(opcodes.Count / 2).ToList(), opcodes.Skip(opcodes.Count / 2).ToList() };
 					
-					str += "if Enum <= " + sorted[0].Last() + " then ";
+					str += "if Enum <= " + _context.OpcodeIds[sorted[0].Last()] + " then ";
 					str += GetStr(sorted[0]);
 					str += " else";
 					str += GetStr(sorted[1]);

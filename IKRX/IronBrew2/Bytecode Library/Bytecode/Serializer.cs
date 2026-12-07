@@ -14,6 +14,13 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 		private Random _r = new Random();
 		private Encoding _fuckingLua = Encoding.GetEncoding(28591);
 
+		// 3 个字段（A/B/C）的 6 种排列，索引 = opcodeId % 6
+		private static readonly int[][] FieldOrders =
+		{
+			new[] {0, 1, 2}, new[] {0, 2, 1}, new[] {1, 0, 2},
+			new[] {1, 2, 0}, new[] {2, 0, 1}, new[] {2, 1, 0}
+		};
+
 		public Serializer(ObfuscationContext context, ObfuscationSettings settings)
 		{
 			_context = context;
@@ -82,7 +89,8 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 				{
 					var virtualOpcode = cData.Opcode;
 					
-					opCode = cData.WrittenOpcode?.VIndex ?? virtualOpcode.VIndex;
+					// 写的是随机 16 位 ID，不是连续的 VIndex
+					opCode = _context.OpcodeIds[(cData.WrittenOpcode ?? virtualOpcode).VIndex];
 					virtualOpcode?.Mutate(inst);
 				}
 
@@ -90,28 +98,50 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 				int m = (int)inst.ConstantMask;
 				WriteByte((byte)((t << 1) | (m << 3)));
 				WriteInt16((short)opCode);
-				WriteInt16((short)inst.A);
 				
 				int b = inst.B;
 				int c = inst.C;
 
+				// 字段顺序由 opcode ID 决定（0=A 1=B 2=C），解码端用同一套排列
+				int[] perm = FieldOrders[opCode % 6];
+				bool asc = opCode % 2 == 0;
+
+				void WriteField(int slot)
+				{
+					switch (inst.InstructionType)
+					{
+						case InstructionType.ABC:
+							if (slot == 0) WriteInt16((short)inst.A);
+							else if (slot == 1) WriteInt16((short)b);
+							else WriteInt16((short)c);
+							break;
+						case InstructionType.ABx:
+							if (slot == 0) WriteInt16((short)inst.A);
+							else WriteInt32(b);
+							break;
+						case InstructionType.AsBx:
+							if (slot == 0) WriteInt16((short)inst.A);
+							else WriteInt32(b + (1 << 16));
+							break;
+						case InstructionType.AsBxC:
+							if (slot == 0) WriteInt16((short)inst.A);
+							else if (slot == 1) WriteInt32(b + (1 << 16));
+							else WriteInt16((short)c);
+							break;
+					}
+				}
+
 				switch (inst.InstructionType)
 				{
-					case InstructionType.AsBx:
-						b += 1 << 16;
-						WriteInt32(b);
-						break;
-					case InstructionType.AsBxC:
-						b += 1 << 16;
-						WriteInt32(b);
-						WriteInt16((short)c);
-						break;
 					case InstructionType.ABC:
-						WriteInt16((short)b);
-						WriteInt16((short)c);
+					case InstructionType.AsBxC:
+						foreach (int slot in perm)
+							WriteField(slot);
 						break;
 					case InstructionType.ABx:
-						WriteInt32(b);
+					case InstructionType.AsBx:
+						if (asc) { WriteField(0); WriteField(1); }
+						else { WriteField(1); WriteField(0); }
 						break;
 				}
 				
