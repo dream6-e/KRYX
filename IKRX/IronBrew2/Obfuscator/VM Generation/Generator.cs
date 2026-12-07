@@ -148,6 +148,7 @@ namespace IronBrew2.Obfuscator.VM_Generation
 		// 本轮种子（GenerateVM 先定下来，常量池加密和 base85 都用它）
 		private static string SeedOverride;
 
+
 		public static string CompressedToString(List<int> compressed)
 		{
 			// LZW 码 -> 字节流：每码写成「1 字节有效长度 + 大端有效字节」
@@ -685,44 +686,125 @@ local ToNumber = tonumber;";
 			
 			ComputeInstrs(_context.HeadChunk);
 			
+			// 死叶子预算：整棵树的假分支总数上限，防止产物无节制膨胀
+			int deadBudget = 36;
+
+			string Handler(int idx) => virtuals[idx].GetObfuscated(_context);
+
+			// 恒假条件：形态和真条件一样（都是 Enum 和常数的乘加减），
+			// 但平方/乘积符号决定了它永远不成立
+			string Impossible()
+			{
+				int a = r.Next(0, 65536), b = r.Next(1, 10), c = r.Next(1, 10);
+
+				switch (r.Next(6))
+				{
+					case 0: return $"(Enum-{a})*({a}-Enum)>0";
+					case 1: return $"(Enum-{a})*(Enum-{a})<0";
+					case 2: return $"(Enum-{a})*(Enum-{a})*{b}+{c}<=0";
+					case 3: return $"(Enum-{a})*({a}-Enum)*{b}>={c}";
+					case 4: return $"(Enum-{a})*(Enum-{a})~=(Enum-{a})*(Enum-{a})";
+					default: return $"-(Enum-{a})*(Enum-{a})*{b}>={c}";
+				}
+			}
+
+			// 真条件：把 Enum<T 之类的比较摊成乘加减，多种写法随机挑
+			string Cond(string op, int threshold)
+			{
+				int a = r.Next(1, 10), b = r.Next(1, 10);
+				int k = Math.Min(b, a);
+
+				if (op == "<=")
+				{
+					switch (r.Next(10))
+					{
+						case 0: return $"(Enum-{threshold})*{a}<=0";
+						case 1: return $"({threshold}-Enum)*{a}>=0";
+						case 2: return $"(Enum-{threshold})*{a}<{k}";
+						case 3: return $"Enum*{a}<={threshold}*{a}";
+						case 4: return $"(Enum-{threshold})*{a}*{a}<=0";
+						case 5: return $"not((Enum-{threshold})*{a}>0)";
+						case 6: return $"(Enum*{a}-{threshold}*{a})*{a}<=0";
+						case 7: return $"(Enum-{threshold})*{a}<=0 and (Enum+{b})*(Enum+{b})>=0";
+						case 8: return $"(Enum-{threshold})*{a}<=0 or (Enum-{threshold})*({threshold}-Enum)>0";
+						default: return $"(Enum-{threshold})*{a}<{a}";
+					}
+				}
+
+				if (op == ">")
+				{
+					switch (r.Next(5))
+					{
+						case 0: return $"(Enum-{threshold})*{a}>0";
+						case 1: return $"({threshold}-Enum)*{a}<0";
+						case 2: return $"Enum*{a}>{threshold}*{a}";
+						case 3: return $"not((Enum-{threshold})*{a}<=0)";
+						default: return $"(Enum-{threshold})*{a}>={k}";
+					}
+				}
+
+				switch (r.Next(4))
+				{
+					case 0: return $"(Enum-{threshold})*{a}==0";
+					case 1: return $"Enum*{a}=={threshold}*{a}";
+					case 2: return $"(Enum-{threshold})*(Enum-{threshold})==0";
+					default: return $"not((Enum-{threshold})*{a}~=0)";
+				}
+			}
+
+			// 死叶子：真 handler 的副本，只有那个恒假条件命中才会执行
+			string DeadLeaf()
+			{
+				if (deadBudget <= 0 || r.Next(100) >= 42)
+					return "";
+
+				deadBudget--;
+
+				// 三种形态，但每个分支都必须挂在一个恒假条件下面：
+				// 只要有一个分支能在守卫为假时执行，那就不是死叶子了
+				switch (r.Next(3))
+				{
+					case 0:
+						return $"if {Impossible()} then {Handler(r.Next(virtuals.Count))} end;";
+					case 1:
+						return $"if {Impossible()} then {Handler(r.Next(virtuals.Count))} elseif {Impossible()} then {Handler(r.Next(virtuals.Count))} end;";
+					default:
+						return $"if {Impossible()} then if {Impossible()} then {Handler(r.Next(virtuals.Count))} else {Handler(r.Next(virtuals.Count))} end; end;";
+				}
+			}
+
 			string GetStr(List<int> opcodes)
 			{
-				string str = "";
-
 				// opcode 现在是随机 ID，分派树必须按 ID 排序
 				opcodes = opcodes.OrderBy(o => _context.OpcodeIds[o]).ToList();
 
 				if (opcodes.Count == 1)
-					str += $"{virtuals[opcodes[0]].GetObfuscated(_context)}";
+					return Handler(opcodes[0]);
 
-				else if (opcodes.Count == 2) 
+				if (opcodes.Count == 2)
 				{
-					if (r.Next(2) == 0)
-					{
-						str +=
-							$"if Enum > {_context.OpcodeIds[opcodes[0]]} then {virtuals[opcodes[1]].GetObfuscated(_context)}";
-						str += $"else {virtuals[opcodes[0]].GetObfuscated(_context)}";
-						str += "end;";
-					}
-					else
-					{
-						str +=
-							$"if Enum == {_context.OpcodeIds[opcodes[0]]} then {virtuals[opcodes[0]].GetObfuscated(_context)}";
-						str += $"else {virtuals[opcodes[1]].GetObfuscated(_context)}";
-						str += "end;";
-					}
-				}
-				else
-				{
-					var sorted = new[] { opcodes.Take(opcodes.Count / 2).ToList(), opcodes.Skip(opcodes.Count / 2).ToList() };
-					
-					str += "if Enum <= " + _context.OpcodeIds[sorted[0].Last()] + " then ";
-					str += GetStr(sorted[0]);
-					str += " else";
-					str += GetStr(sorted[1]);
+					int lo = _context.OpcodeIds[opcodes[0]];
+
+					// 两种形态随机：先比相等，或者先比大小
+					return r.Next(2) == 0
+						? $"if {Cond("==", lo)} then {DeadLeaf()}{Handler(opcodes[0])} else {DeadLeaf()}{Handler(opcodes[1])} end;"
+						: $"if {Cond(">", lo)} then {DeadLeaf()}{Handler(opcodes[1])} else {DeadLeaf()}{Handler(opcodes[0])} end;";
 				}
 
-				return str;
+				// 切分点在中点附近随机，左右两半都还在 ID 序上连续，
+				// 阈值取左半段最大 ID，二分性质不变
+				int slack = Math.Max(1, opcodes.Count / 5);
+				int split = Math.Clamp(opcodes.Count / 2 + r.Next(-slack, slack + 1), 1, opcodes.Count - 1);
+
+				List<int> left = opcodes.Take(split).ToList();
+				List<int> right = opcodes.Skip(split).ToList();
+
+				int threshold = _context.OpcodeIds[left[left.Count - 1]];
+
+				// 左小右大 或 右大左小 两种写法随机（都是等价的正/反条件）
+				return r.Next(2) == 0
+					? $"if {Cond(">", threshold)} then {DeadLeaf()}{GetStr(right)} else {DeadLeaf()}{GetStr(left)} end;"
+					: $"if {Cond("<=", threshold)} then {DeadLeaf()}{GetStr(left)} else {DeadLeaf()}{GetStr(right)} end;";
 			}
 
 			vm += GetStr(Enumerable.Range(0, virtuals.Count).ToList());
