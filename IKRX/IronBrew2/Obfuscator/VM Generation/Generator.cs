@@ -71,10 +71,28 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			return compressed;
 		}
 
-		// payload 的文本编码：base85。字母表刻意避开 ' " \\ ? 和空白，
-		// 这样写进 Lua 单引号字符串时一个转义都不用，? 也不会和下面的水印撞车。
-		// 取值时整体 +1 偏移（第 0 位从 '1' 开始），解码端按同一张表反查。
-		public const string Base85 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+,-./:;<=>@[]^_";
+		// payload 的文本编码：真·base85（4 字节 -> 5 字符）。
+		// 字母表每次运行随机打乱，只从可打印 ASCII 里排掉 ' " \\ ? [ ] 和空白：
+		//   * 排除 ' " \\ 和空白 —— 写进 Lua 单引号字符串一个转义都不用；
+		//   * 排除 ? —— ?????? 只可能是水印；
+		//   * 排除 [ ] —— darklua 可能把字面量改成 [[...]]，避开方括号最省心。
+		// 取值时整体 +1 偏移（0 号位从字母表第 2 个字符开始），解码端按同一张表反查。
+		private static readonly string AlphabetPool =
+			"!#$%&()*+,-./0123456789:;<=>@ABCDEFGHIJKLMNOPQRSTUVWXYZ^_`abcdefghijklmnopqrstuvwxyz{|}~";
+		public static readonly string Base85 = ShuffleAlphabet();
+		private static readonly ulong[] Pow85 = { 52200625, 614125, 7225, 85, 1 };
+
+		private static string ShuffleAlphabet()
+		{
+			List<char> pool = AlphabetPool.ToList();
+			Random r = new Random();
+			for (int i = pool.Count - 1; i > 0; i--)
+			{
+				int j = r.Next(i + 1);
+				char tmp = pool[i]; pool[i] = pool[j]; pool[j] = tmp;
+			}
+			return new string(pool.Take(85).ToArray());
+		}
 
 		// 水印字符：ɯ（U+026F，UTF-8 = C9 AF，2 字节）。编码时插进 payload 的一个随机位置，
 		// 写盘时显示成六个问号 ??????，解码前再换回来（水印本身不是数据，换回来之后按 #W 摘掉）。
@@ -93,31 +111,46 @@ namespace IronBrew2.Obfuscator.VM_Generation
 		public const string PayloadWatermarkLua = "mm()";
 		public const string PayloadMask = "??????";
 
-		public static string ToBase85(ulong value)
-		{
-			var sb = new StringBuilder(16);
-			do
-			{
-				sb.Insert(0, Base85[(int)((value % 85 + 1) % 85)]);
-				value /= 85;
-			} while (value != 0);
-			return sb.ToString();
-		}
-
 		public static string CompressedToString(List<int> compressed)
 		{
-			StringBuilder sb = new StringBuilder();
-			foreach (int i in compressed)
+			// LZW 码 -> 字节流：每码写成「1 字节有效长度 + 大端有效字节」
+			List<byte> raw = new List<byte>(compressed.Count * 3);
+			foreach (int code in compressed)
 			{
-				string n = ToBase85((ulong)i);
+				int v = code, n = 1;
+				while (v >= 256) { v >>= 8; n++; }
+				raw.Add((byte)n);
+				for (int k = n - 1; k >= 0; k--)
+					raw.Add((byte)((code >> (8 * k)) & 0xFF));
+			}
 
-				sb.Append(ToBase85((ulong)n.Length));
-				sb.Append(n);
+			// 头上 4 字节放大端长度，尾部补 0 到 4 的倍数（解码端按长度截掉）
+			List<byte> data = new List<byte>(raw.Count + 7);
+			int len = raw.Count;
+			data.Add((byte)(len >> 24));
+			data.Add((byte)((len >> 16) & 0xFF));
+			data.Add((byte)((len >> 8) & 0xFF));
+			data.Add((byte)(len & 0xFF));
+			data.AddRange(raw);
+			while (data.Count % 4 != 0) data.Add(0);
+
+			// 真·base85：4 字节 -> 5 个字符（高位在前）
+			StringBuilder sb = new StringBuilder(data.Count / 4 * 5);
+			for (int i = 0; i < data.Count; i += 4)
+			{
+				ulong val = ((ulong)data[i] << 24) | ((ulong)data[i + 1] << 16)
+				          | ((ulong)data[i + 2] << 8) | data[i + 3];
+				for (int k = 0; k < 5; k++)
+				{
+					ulong d = val / Pow85[k];
+					val -= d * Pow85[k];
+					sb.Append(Base85[(int)((d + 1) % 85)]);
+				}
 			}
 
 			string payload = sb.ToString();
-			Random r = new Random();
-			int pos = payload.Length / 4 + r.Next(Math.Max(1, payload.Length / 2));
+			Random rnd = new Random();
+			int pos = payload.Length / 4 + rnd.Next(Math.Max(1, payload.Length / 2));
 			return payload.Substring(0, pos) + PayloadMask + payload.Substring(pos);
 		}
 
@@ -450,7 +483,18 @@ local ToNumber = tonumber;";
 
 			if (settings.BytecodeCompress)
 			{
-				vm += "local A='" + Base85 + "'local V={}for h=0,84 do local x=(h+1)%85 V[Sub(A,x+1,x+1)]=h end;" + PayloadWatermarkDefs + "local function decompress(b)local W=" + PayloadWatermarkLua + " local p=b:find('" + PayloadMask + "',1,true)if p then b=Sub(b,1,p-1)..W..Sub(b,p+6)b=Sub(b,1,p-1)..Sub(b,p+#W)end;local c,d,e=\"\",\"\",{}local f=256;local g={}for h=0,f-1 do g[h]=Char(h)end;local i=1;local function k()local l=V[Sub(b,i,i)]i=i+1;local m=0;for h=i,i+l-1 do m=m*85+V[Sub(b,h,h)]end i=i+l;return m end;c=Char(k())e[1]=c;while i<#b do local n=k()if g[n]then d=g[n]else d=c..Sub(c, 1,1)end;g[f]=c..Sub(d, 1,1)e[#e+1],c,f=d,d,f+1 end;return table.concat(e)end;";
+				vm += "local A='" + Base85 + "'local V={}for h=0,84 do local x=(h+1)%85 V[Sub(A,x+1,x+1)]=h end;"
+					+ PayloadWatermarkDefs
+					+ "local function decompress(b)local W=" + PayloadWatermarkLua + " local p=b:find('" + PayloadMask + "',1,true)"
+					+ "if p then b=Sub(b,1,p-1)..W..Sub(b,p+6)b=Sub(b,1,p-1)..Sub(b,p+#W)end;"
+					+ "local t={}local i=1;while i<=#b do local v=0;for h=i,i+4 do v=v*85+V[Sub(b,h,h)]end;i=i+5;"
+					+ "t[#t+1]=Char(math.floor(v/16777216)%256)t[#t+1]=Char(math.floor(v/65536)%256)"
+					+ "t[#t+1]=Char(math.floor(v/256)%256)t[#t+1]=Char(v%256)end;"
+					+ "local q=Concat(t);local L=Byte(q,1)*16777216+Byte(q,2)*65536+Byte(q,3)*256+Byte(q,4);q=Sub(q,5,L+4);"
+					+ "local c,d,e='','',{}local f=256;local g={}for h=0,f-1 do g[h]=Char(h)end;i=1;"
+					+ "local function k()local l=Byte(q,i)i=i+1;local m=0;for h=i,i+l-1 do m=m*256+Byte(q,h)end i=i+l;return m end;"
+					+ "c=Char(k())e[1]=c;while i<#q do local n=k()if g[n]then d=g[n]else d=c..Sub(c, 1,1)end;g[f]=c..Sub(d, 1,1)"
+					+ "e[#e+1],c,f=d,d,f+1 end;return Concat(e)end;";
 				vm += "local ByteString=decompress('" + CompressedToString(Compress(bs)) + "');\n";
 			}
 			else
