@@ -142,6 +142,9 @@ namespace IronBrew2.Obfuscator.VM_Generation
 		public const string PayloadWatermarkLua = "mm()";
 		public const string PayloadMask = "??????";
 
+		// 最后一次生成的 payload（Program.cs 用它定位要换成长括号的那段字面量）
+		public static string LastPayload;
+
 		public static string CompressedToString(List<int> compressed)
 		{
 			// LZW 码 -> 字节流：每码写成「1 字节有效长度 + 大端有效字节」
@@ -188,7 +191,9 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			payload = payload.Substring(0, pos) + PayloadMask + payload.Substring(pos);
 
 			// 开头固定挂一个 IKRX 水印：解码端把它切下来当种子，用来重建 base85 字母表
-			return seed + payload;
+			// 记下来：Program.cs 要在 darklua 之后把这段字符串改用 [=[ ... ]=] 长括号包裹
+			LastPayload = seed + payload;
+			return LastPayload;
 		}
 
 		public List<OpMutated> GenerateMutations(List<VOpcode> opcodes)

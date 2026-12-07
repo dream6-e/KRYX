@@ -197,7 +197,22 @@ namespace IronBrew2
 					return false;
 				
 				Console.WriteLine("Watermark...");
-				
+
+				string body = File.ReadAllText(t3, _fuckingLua).Replace("\n", " ");
+
+				// payload 换成 [=[ ... ]=] 长括号：字母表里既没有 [ 也没有 ]，
+				// 所以这段字符串永远不会被提前闭合；darklua 会自己挑引号形式，这里按实际形态统一换掉。
+				string pay = Generator.LastPayload;
+				if (!string.IsNullOrEmpty(pay))
+				{
+					if (body.Contains("[[" + pay + "]]"))
+						body = body.Replace("[[" + pay + "]]", "[=[" + pay + "]=]");
+					else if (body.Contains("'" + pay + "'"))
+						body = body.Replace("'" + pay + "'", "[=[" + pay + "]=]");
+					else if (body.Contains("\"" + pay + "\""))
+						body = body.Replace("\"" + pay + "\"", "[=[" + pay + "]=]");
+				}
+
 				File.WriteAllText(Path.Combine(path, "out.lua"), @"--[[
 IronBrew:tm: obfuscation; Version 2.7.0
 
@@ -234,7 +249,7 @@ IronBrew:tm: obfuscation; Version 2.7.0
 ........................................................................................................................................................................................................
 ]]
 
-" + File.ReadAllText(t3, _fuckingLua).Replace("\n", " "), _fuckingLua);
+" + body, _fuckingLua);
 				return true;
 			}
 			catch (Exception e)
