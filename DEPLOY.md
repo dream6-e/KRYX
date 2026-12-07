@@ -345,14 +345,18 @@ opcode 不会撞到同一状态。
 **状态机形态**
 
 ```lua
-local _s0=0x181E;
-local _q1={[0x36]={[0x35]=function(_)return 0x2CB end,[0x2A]=function(_)return 0x1B9 end}};
-local _v1=0x1E7; local _k1=0x0;
-while ((((_q1[0x36][0x35](_v1)-0x02CB>=0x02CB and 0x02CB or 0x02CB)-0x02CB)-_k1-_k1+_k1)
-       +((_s0~=0x181E) and 476 or 179)-179==297) do
+local yk=0x181E;
+local VP={[0x36]={[0x35]=function(_)return 0x2CB end,[0x2A]=function(_)return 0x1B9 end}};
+local G=0x1E7; local AD=0x0;
+while ((((VP[0x36][0x35](G)-0x02CB>=0x02CB and 0x02CB or 0x02CB)-0x02CB)-AD-AD+AD)
+       +((yk~=0x181E) and 476 or 179)-179==297) do
   if ( ... 同样的乱码 ... ) then ... end;
 end;
 ```
+
+生成的变量名一律是**普通的 1~2 个字母**（`yk` / `VP` / `G` / `AD`），不带下划线；
+分配前会先把源码里出现过的标识符收集起来，逐个避开（机器里的 `local` 会遮蔽外层同名变量，
+撞上就改语义了），同时排除 `in` / `do` / `if` / `or` 这几个两字母关键字。
 
 （上面 `gBits32()-((2^16))` 是被混淆脚本自己的算术，属于业务代码，不是控制流。）
 
@@ -364,11 +368,11 @@ end;
 - 入口处的循环条件也是四选一（`not (sv==X)` / `(sv==X)==false` / `math.max(sv,X)~=math.min(sv,X)` / `(sv<X) or (X<sv)`），
   `X` 是**每台机器随机**的出口哨兵（不再固定是 `0`），且保证不等于任何状态号。
 - **条件统一写成「表达式乱码」**：每台机器头部先声明一套垃圾符号
-  `local _q3={[0x3F]={[0x2F]=function(_)return 0x215 end,[...]=...}}; local _v3=0x1E7; local _k3=0x0;`，
+  `local VP={[0x3F]={[0x2F]=function(_)return 0x215 end,[...]=...}}; local G=0x1E7; local AD=0x0;`，
   然后每个比较都包成 `((核心比较 and A or B)-B+零乱码)==D` 之类的外形，
-  零乱码是 `((_q3[0x3F][0x2F](_v3)-C>=C and C or C)-C)`、`select(0x1,C)-C-_k3` 这类恒等于 0 的表达式。
+  零乱码是 `((VP[0x3F][0x2F](G)-C>=C and C or C)-C)`、`select(0x1,C)-C-AD` 这类恒等于 0 的表达式。
   同一棵树里 8 种外形随机，常量全是十六进制（不用二进制字面量）。
-  计数式循环的边界也是 `for _g=0x00CD,0x00CD`（同一个随机常量，只跑一次）。
+  计数式循环的边界也是 `for Ut=0x00CD,0x00CD`（同一个随机常量，只跑一次）。
 - 整台机器（`local` + `while`）作为**一个原子语句**插入，绝不拆开：`local` 和它的 `while` 一旦落到
   不同分支，局部变量就走出作用域了（这一条是调试时踩到的真坑）。
 
@@ -381,7 +385,7 @@ CPU 时间从 0.18s → 6.9s（HEAD，已有加固链）→ 20s（再加平坦�
 `scripts/verify-ikrx.sh` 里单次运行的 `timeout` 相应从 60s 放宽到 300s。
 
 验证：22 用例 `PASS=19 / PASS*=1 / KNOWN=2 / FAIL=0`；12 条微测试 × 8 个随机种子全过（输出逐字节一致）；
-`sample/demo.obf.lua` 98,471 字节，输出与源码逐字节一致；`IKRX.zip` 干净解包重建后同样一致。
+`sample/demo.obf.lua` 92,315 字节，输出与源码逐字节一致；`IKRX.zip` 干净解包重建后同样一致。
 
 ### 3.6 外层壳：`return select(2, "IKRX", (function(...) ... end)(...))`
 

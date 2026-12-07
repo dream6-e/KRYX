@@ -103,7 +103,7 @@ end
 		public override string GetObfuscated(ObfuscationContext context) =>
 			@"
 local A = Inst[OP_A]
-local Results, Limit = _R(Stk[A](Unpack(Stk, A + 1, Inst[OP_B])))
+local Results, Limit = Rv(Stk[A](Unpack(Stk, A + 1, Inst[OP_B])))
 Top = Limit + A - 1
 local Edx = 0;
 for Idx = A, Top do 
@@ -126,7 +126,7 @@ end;
 		public override string GetObfuscated(ObfuscationContext context) =>
 			@"
 local A = Inst[OP_A]
-local Results, Limit = _R(Stk[A](Stk[A + 1]))
+local Results, Limit = Rv(Stk[A](Stk[A + 1]))
 Top = Limit + A - 1
 local Edx = 0;
 for Idx = A, Top do 
@@ -179,7 +179,7 @@ Stk[A](Stk[A + 1])
 		public override string GetObfuscated(ObfuscationContext context) =>
 			@"
 local A = Inst[OP_A]
-local Results, Limit = _R(Stk[A](Unpack(Stk, A + 1, Top)))
+local Results, Limit = Rv(Stk[A](Unpack(Stk, A + 1, Top)))
 Top = Limit + A - 1
 local Edx = 0;
 for Idx = A, Top do 
@@ -211,7 +211,7 @@ Stk[A](Unpack(Stk, A + 1, Top))
 		public override string GetObfuscated(ObfuscationContext context) =>
 			@"
 local A = Inst[OP_A]
-local Results, Limit = _R(Stk[A]())
+local Results, Limit = Rv(Stk[A]())
 Top = Limit + A - 1
 local Edx = 0;
 for Idx = A, Top do 

@@ -127,7 +127,7 @@ local function gString(Len)
 end;
 
 local gInt = gBits32;
-local function _R(...) return {...}, Select('#', ...) end
+local function Rv(...) return {...}, Select('#', ...) end
 
 local function Deserialize()
     local Instrs = {};
@@ -167,7 +167,7 @@ local function Wrap(Chunk, Upvalues, Env)
 		local Proto  = Proto; 
 		local Params = Params;
 
-		local _R = _R
+		local Rv = Rv
 		local InstrPoint = 1;
 		local Top = -1;
 
@@ -223,7 +223,7 @@ local function Wrap(Chunk, Upvalues, Env)
 			local Proto  = Proto; 
 			local Params = Params;
 
-			local _R = _R
+			local Rv = Rv
 			local Vararg = {};
 
 			local Lupvals	= {};
@@ -251,7 +251,7 @@ local function Wrap(Chunk, Upvalues, Env)
 			end;
 		end;
 
-		A, B = _R(PCall(Loop))
+		A, B = Rv(PCall(Loop))
 		if not A[1] then
 			local line = Chunk[7][InstrPoint] or '?'
 			error('ERROR IN IRONBREW SCRIPT [LINE ' .. line .. ']:' .. A[2])

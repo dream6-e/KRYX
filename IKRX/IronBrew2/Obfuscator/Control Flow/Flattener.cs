@@ -752,8 +752,96 @@ namespace IronBrew2.Obfuscator.Control_Flow
 		public string Flatten(string source)
 		{
 			Block root = Parser.Parse(source);
+			CollectNames(root);
 			Walk(root);
 			return Emit.Block(root);
+		}
+
+		// ---------------------------------------------------------------- 变量名
+
+		// 源码里已经出现过的标识符，生成的局部变量必须避开它们（机器里的 local 会遮蔽外层同名变量）
+		readonly HashSet<string> taken = new HashSet<string>();
+
+		// Lua 关键字不能当变量名（2 个字母的就有 in / do / if / or）
+		static readonly HashSet<string> LuaKeywords = new HashSet<string>
+		{
+			"and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in",
+			"local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while"
+		};
+
+
+		string NewName()
+		{
+			const string L = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+			for (int i = 0; i < 4000; i++)
+			{
+				string n = r.Next(3) == 0
+					? L.Substring(r.Next(52), 1)
+					: L.Substring(r.Next(52), 1) + L.Substring(r.Next(52), 1);
+
+				if (!LuaKeywords.Contains(n) && taken.Add(n)) return n;
+			}
+
+			// 极端情况兜底（正常到不了）
+			string f;
+			do { f = "v" + uid++; } while (!taken.Add(f));
+			return f;
+		}
+
+		void CollectNames(Block b)
+		{
+			foreach (Stat s in b.Stats)
+			{
+				if (s is SLocal)
+				{
+					foreach (string n in ((SLocal)s).Names) taken.Add(n);
+					CollectNames(((SLocal)s).Exprs);
+				}
+				else if (s is SLocalFunc) { SLocalFunc f = (SLocalFunc)s; taken.Add(f.Name); CollectNames(f.Body); }
+				else if (s is SFuncStat) { SFuncStat f = (SFuncStat)s; CollectNames(f.Target); CollectNames(f.Body); }
+				else if (s is SAssign) { CollectNames(((SAssign)s).Targets); CollectNames(((SAssign)s).Exprs); }
+				else if (s is SCall) CollectNames(((SCall)s).Call);
+				else if (s is SDo) CollectNames(((SDo)s).Body);
+				else if (s is SWhile) { CollectNames(((SWhile)s).Cond); CollectNames(((SWhile)s).Body); }
+				else if (s is SRepeat) { CollectNames(((SRepeat)s).Body); CollectNames(((SRepeat)s).Cond); }
+				else if (s is SIf)
+				{
+					SIf f = (SIf)s;
+					foreach (IfClause c in f.Clauses) { CollectNames(c.Cond); CollectNames(c.Body); }
+					if (f.Else != null) CollectNames(f.Else);
+				}
+				else if (s is SForNum) { SForNum f = (SForNum)s; taken.Add(f.Var); CollectNames(f.From); CollectNames(f.To); CollectNames(f.Step); CollectNames(f.Body); }
+				else if (s is SForIn) { SForIn f = (SForIn)s; foreach (string n in f.Vars) taken.Add(n); CollectNames(f.Exprs); CollectNames(f.Body); }
+				else if (s is SReturn) CollectNames(((SReturn)s).Exprs);
+			}
+		}
+
+		void CollectNames(List<Expr> l)
+		{
+			foreach (Expr e in l) CollectNames(e);
+		}
+
+		void CollectNames(Expr e)
+		{
+			if (e == null) return;
+
+			if (e is EName) taken.Add(((EName)e).Name);
+			else if (e is EFunc) CollectNames(((EFunc)e).Body);
+			else if (e is EField) CollectNames(((EField)e).Obj);
+			else if (e is EIndex) { CollectNames(((EIndex)e).Obj); CollectNames(((EIndex)e).Key); }
+			else if (e is ECall) { CollectNames(((ECall)e).Fn); CollectNames(((ECall)e).Args); }
+			else if (e is EMethod) { CollectNames(((EMethod)e).Obj); CollectNames(((EMethod)e).Args); }
+			else if (e is EBin) { CollectNames(((EBin)e).L); CollectNames(((EBin)e).R); }
+			else if (e is EUn) CollectNames(((EUn)e).E);
+			else if (e is EParen) CollectNames(((EParen)e).E);
+			else if (e is ETable) foreach (TableField f in ((ETable)e).Fields) { CollectNames(f.Key); CollectNames(f.Value); }
+		}
+
+		void CollectNames(FuncBody f)
+		{
+			foreach (string n in f.Params) taken.Add(n);
+			CollectNames(f.Body);
 		}
 
 		// ---------------------------------------------------------------- 遍历
@@ -1000,12 +1088,11 @@ namespace IronBrew2.Obfuscator.Control_Flow
 
 			do { exit = r.Next(2, 0x7FFE); } while (used.Contains(exit));
 
-			string sv = "_s" + (uid++);
-			int id = uid;
+			string sv = NewName();
 
-			jt = "_q" + id;
-			ju = "_v" + id;
-			jn = "_k" + id;
+			jt = NewName();
+			ju = NewName();
+			jn = NewName();
 			jk0 = Hex(r.Next(2, 0x40));
 			jk1 = Hex(r.Next(2, 0x40));
 			do { jk2 = Hex(r.Next(2, 0x40)); } while (jk2 == jk1);
@@ -1053,7 +1140,7 @@ namespace IronBrew2.Obfuscator.Control_Flow
 				switch (r.Next(3))
 				{
 					case 0: body = "while " + TrueLit() + " do " + body + " break end;\n"; break;
-					case 1: body = "for _f" + (uid++) + "=" + Once(0) + " do " + body + " end;\n"; break;
+					case 1: body = "for " + NewName() + "=" + Once(0) + " do " + body + " end;\n"; break;
 					default: body = "repeat " + body + " until " + TrueLit() + ";\n"; break;
 				}
 			}
@@ -1076,7 +1163,7 @@ namespace IronBrew2.Obfuscator.Control_Flow
 				case 0: return "if " + Eq(sv, s) + " then " + body + " end;\n";
 				case 1: return "if not (" + Ne(sv, s) + ") then " + body + " end;\n";
 				case 2: return "while " + Eq(sv, s) + " do " + body + " end;\n";
-				case 3: return "for _g" + (uid++) + "=" + Once(0) + " do " + body + " end;\n";
+				case 3: return "for " + NewName() + "=" + Once(0) + " do " + body + " end;\n";
 				case 4: return "repeat " + body + " until " + Ne(sv, s) + ";\n";
 				default: return "if " + Eq(sv, s) + " then " + body + " else " + sv + " = (" + Ne(sv, s) + ") and " + sv + " end;\n";
 			}

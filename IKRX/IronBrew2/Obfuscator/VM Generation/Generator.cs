@@ -450,14 +450,54 @@ namespace IronBrew2.Obfuscator.VM_Generation
 				FoldAdditionalSuperOperators(_c, operators, ref folded);
 		}
 		
+
+		// VM 模板里出现过的所有标识符
+		static HashSet<string> VmIdentifiers()
+		{
+			HashSet<string> set = new HashSet<string>();
+			string all = VMStrings.VMP1 + VMStrings.VMP2 + VMStrings.VMP2_LI + VMStrings.VMP3 + VMStrings.VMP3_LI
+			           + "Enum Inst Stk Instr InstrPoint Proto Params Top Vararg Args PCount Lupvals Chunk";
+
+			foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(all, "[A-Za-z_][A-Za-z0-9_]*"))
+				set.Add(m.Value);
+
+			return set;
+		}
+
+		// Lua 关键字不能当变量名（2 个字母的就有 in / do / if / or）
+		static readonly HashSet<string> LuaKeywords = new HashSet<string>
+		{
+			"and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in",
+			"local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while"
+		};
+
+		// 取一个 1~2 个字母、且模板里没出现过的名字。
+		// opcode handler 的 Lua 片段里用的多是单字母/短名，所以这里只用
+		// 「不太可能撞上的两字母」组合，避开单字母。
+		static string FreshName(HashSet<string> taken)
+		{
+			const string First = "qjvxzwqyjvxzw";
+			const string Rest = "abcdefghijklmnopqrstuvwxyz";
+			Random rr = new Random();
+
+			for (int i = 0; i < 4000; i++)
+			{
+				string n = First.Substring(rr.Next(First.Length), 1) + Rest.Substring(rr.Next(Rest.Length), 1);
+
+				if (!LuaKeywords.Contains(n) && taken.Add(n)) return n;
+			}
+
+			return "qz";
+		}
+
 		public string GenerateVM(ObfuscationSettings settings)
 		{
 			Random r = new Random();
 
-			// 分派树条件用的「垃圾」符号：函数表 + 调用参数 + 数字，声明在 VM 开头
-			string jt = "_R" + r.Next(1, 99).ToString("X2");
-			string ju = "_Y" + r.Next(1, 99).ToString("X2");
-			string jn = "_H" + r.Next(1, 99).ToString("X2");
+			// 分派树条件用的「垃圾」符号：函数表 + 调用参数 + 数字，声明在 VM 开头。
+			// 名字只用 1~2 个字母，且避开 VM 模板里已有的标识符。
+			HashSet<string> vmNames = VmIdentifiers();
+			string jt = FreshName(vmNames), ju = FreshName(vmNames), jn = FreshName(vmNames);
 			string jk0 = "0x" + r.Next(2, 0x40).ToString("X2");
 			string jk1 = "0x" + r.Next(2, 0x40).ToString("X2");
 			string jk2 = "0x" + r.Next(2, 0x40).ToString("X2");
