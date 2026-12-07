@@ -77,6 +77,10 @@ namespace IronBrew2.Obfuscator.VM_Generation
 		// 洗牌种子由固定水印 "IKRX" 派生，所以两边算出来的是同一张表。
 		// 取值时整体 +1 偏移（0 号位从字母表第 2 个字符开始），解码端按同一张表反查。
 		public const string AlphabetSeedText = "IKRX";
+		private const string SeedTailChars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+		private const int SeedTailLength = 4;
+		// payload 开头的水印长度：固定 "IKRX" + 随机尾巴，解码端按这个长度切
+		public static readonly int SeedLength = AlphabetSeedText.Length + SeedTailLength;
 		private static readonly ulong[] Pow85 = { 52200625, 614125, 7225, 85, 1 };
 
 		private static long NextRandom(long s)
@@ -88,7 +92,17 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			return s;
 		}
 
-		private static string BuildAlphabet()
+		private static string MakeSeed()
+		{
+			Random r = new Random();
+			StringBuilder sb = new StringBuilder(SeedLength);
+			sb.Append(AlphabetSeedText);
+			for (int i = 0; i < SeedTailLength; i++)
+				sb.Append(SeedTailChars[r.Next(SeedTailChars.Length)]);
+			return sb.ToString();
+		}
+
+		private static string BuildAlphabet(string seedText)
 		{
 			List<char> pool = new List<char>(88);
 			for (char c = (char)33; c <= (char)126; c++)
@@ -98,7 +112,7 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			}
 
 			long s = 0;
-			foreach (char c in AlphabetSeedText) s = (s * 31 + c) % 2147483647;
+			foreach (char c in seedText) s = (s * 31 + c) % 2147483647;
 			if (s == 0) s = 1;
 
 			for (int i = pool.Count - 1; i > 0; i--)
@@ -110,8 +124,6 @@ namespace IronBrew2.Obfuscator.VM_Generation
 
 			return new string(pool.Take(85).ToArray());
 		}
-
-		public static readonly string Base85 = BuildAlphabet();
 
 		// 水印字符：ɯ（U+026F，UTF-8 = C9 AF，2 字节）。编码时插进 payload 的一个随机位置，
 		// 写盘时显示成六个问号 ??????，解码前再换回来（水印本身不是数据，换回来之后按 #W 摘掉）。
@@ -154,6 +166,9 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			while (data.Count % 4 != 0) data.Add(0);
 
 			// 真·base85：4 字节 -> 5 个字符（高位在前）
+			string seed = MakeSeed();
+			string alphabet = BuildAlphabet(seed);
+
 			StringBuilder sb = new StringBuilder(data.Count / 4 * 5);
 			for (int i = 0; i < data.Count; i += 4)
 			{
@@ -163,7 +178,7 @@ namespace IronBrew2.Obfuscator.VM_Generation
 				{
 					ulong d = val / Pow85[k];
 					val -= d * Pow85[k];
-					sb.Append(Base85[(int)((d + 1) % 85)]);
+					sb.Append(alphabet[(int)((d + 1) % 85)]);
 				}
 			}
 
@@ -173,7 +188,7 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			payload = payload.Substring(0, pos) + PayloadMask + payload.Substring(pos);
 
 			// 开头固定挂一个 IKRX 水印：解码端把它切下来当种子，用来重建 base85 字母表
-			return AlphabetSeedText + payload;
+			return seed + payload;
 		}
 
 		public List<OpMutated> GenerateMutations(List<VOpcode> opcodes)
@@ -506,9 +521,9 @@ local ToNumber = tonumber;";
 			if (settings.BytecodeCompress)
 			{
 				vm += PayloadWatermarkDefs
-					+ "local function decompress(b)local S=Sub(b,1," + AlphabetSeedText.Length + ")b=Sub(b," + (AlphabetSeedText.Length + 1) + ");"
+					+ "local function decompress(b)local S=Sub(b,1," + SeedLength + ")b=Sub(b," + (SeedLength + 1) + ");"
 					+ "local P={}for c=33,126 do if c~=34 and c~=39 and c~=63 and c~=91 and c~=92 and c~=93 then P[#P+1]=Char(c)end end;"
-					+ "local s=0 for k=1,#S do s=(s*31+Byte(S,k))%2147483647 end;"
+					+ "local s=0 for k=1,#S do s=(s*31+Byte(S,k))%2147483647 end if s==0 then s=1 end;"
 					+ "local function nx()local hh=math.floor(s/127773)local ll=s-hh*127773 s=16807*ll-2836*hh if s<0 then s=s+2147483647 end return s end;"
 					+ "for i=#P,2,-1 do local j=nx()%(i)+1 local t=P[i] P[i]=P[j] P[j]=t end;"
 					+ "local A=Concat(P,'',1,85)local V={}for h=0,84 do local x=(h+1)%85 V[Sub(A,x+1,x+1)]=h end;"
