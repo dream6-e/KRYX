@@ -151,7 +151,16 @@ VM 生成的产物里，序列化后的字节码会被 LZW 压缩，再编码成
   所以水印只影响外观，不影响数据。
 - 水印怎么塞进 Lua 源码也有讲究：直接写 `ɯ` 会被 Latin-1 写盘换成 `?`；写 `'\201\175'`
   又会被 darklua 改写成 Luau 的 `'\u{26f}'`（Lua 5.1 不认这个转义，会退化成字面量 `u{26f}`）。
-  所以生成端写的是 `Char(201,175)`（`string.char` 多参数，一次调用出 2 字节），运行时拼出 `ɯ`，darklua 不会去折叠它。
+  所以生成端写成两段闭包转手，运行时才拼出 2 字节的 `ɯ`：
+
+```lua
+local m=function(...) return 201,175 end
+local mm=function(_) local mmm=string.char(m()) return mmm end
+...
+local W=mm()   -- 运行时才得到「ɯ」
+```
+
+darklua 不会折叠函数调用（我们没开 `compute_expression`），这段原样保留，只做重命名。
 - 因为 TOP 层是文本而不是二进制，产物依旧是纯 ASCII，`luac`/编辑器都不会被字节值干扰。
 
 ---
