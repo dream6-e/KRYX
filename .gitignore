@@ -1,0 +1,8 @@
+# 由 scripts/build-ikrx.sh 从 IKRX.zip 解包出来的工作副本
+/IKRX/
+
+# 可选的本地 .NET SDK（DOTNET_PREFIX=$PWD/.dotnet 时）
+/.dotnet/
+
+# Python 缓存
+__pycache__/

@@ -1,0 +1,170 @@
+# IKRX（IronBrew2）在 .NET 8 上的部署与运行记录
+
+> 结论：**已部署成功并跑通端到端正向验证。** 26 个测试用例中 19 个输出逐字节一致、
+> 5 个仅报错文本不同、2 个属于"本来就不可能逐字节一致"的设计内差异，0 失败。
+>
+> 测试环境：Debian 12 / x86_64 / 2 核，.NET SDK **8.0.428**、运行时 **8.0.34**，
+> 参考运行时 Lua **5.1.5**（仓库自带 ELF）。
+
+---
+
+## 1. 一键复原
+
+```bash
+bash scripts/setup-dotnet8.sh   # 拼接 9 个分卷 tarball -> 安装 SDK 8.0.428 到 ~/.dotnet   (~9 s)
+bash scripts/build-ikrx.sh      # 解包 IKRX.zip -> 迁到 net8.0 -> dotnet build -c Release   (~5 s)
+bash scripts/run-ikrx.sh IKRX/Tests/print.lua      # 混淆单个文件，产出 print.obf.lua
+bash scripts/verify-ikrx.sh     # 26 个用例全量回归                                       (~27 s)
+```
+
+脚本是幂等的，重复执行只会跳过已完成的部分。每个脚本都支持用环境变量指定路径：
+
+| 变量 | 默认值 | 作用 |
+|---|---|---|
+| `DOTNET` | `$HOME/.dotnet/dotnet` | 指定 .NET 8 SDK |
+| `IKRX_DIR` | `$PWD/IKRX` | 指定 IKRX 解包目录 |
+| `VERIFY_DIR` | `/tmp/ikrx-verify` | 回归用例的临时工作目录 |
+
+`IKRX/` 是解包出来的工作副本，已加入 `.gitignore`；源包 `IKRX.zip` 仍是唯一事实来源。
+
+---
+
+## 2. 环境基线
+
+| 层 | 位置 | 来源 |
+|---|---|---|
+| .NET SDK 8.0.428 | `~/.dotnet` | 仓库根目录 `dotnet-sdk-8.0.428-linux-x64.1..9.tar.gz`（同一个 tarball 被切成 9 份，按序号 `cat` 拼接后 `gzip -t` 校验通过） |
+| 参考运行时 `lua5.1` / `luac5.1` / `luau` / `luau-compile` | `IKRX/toolchains/bin/` | IKRX.zip 自带 ELF，zip 打包会丢可执行位，脚本里统一 `chmod +x` |
+| Lua 源码压缩器 | `IKRX/Lua/Minifier/luasrcdiet.lua` | IKRX.zip 自带 |
+
+> 注意：这个环境**不需要 nuget.org**。迁移后工程没有任何 `PackageReference`，
+> `dotnet restore` 完全离线完成（实测 0 个包下载）。
+
+---
+
+## 3. 为了在 .NET 8 / Linux 上跑起来，改了哪三处
+
+改动只涉及"编译目标框架"和"外部进程路径"，**没有动任何混淆步骤、参数或输出格式**。
+
+### 3.1 目标框架 `netcoreapp3.1` → `net8.0`
+
+`IronBrew2/IronBrew2.csproj`、`IronBrew2 CLI/IronBrew2 CLI.csproj`。
+.NET 8 SDK 不再附带 netcoreapp3.1 的 targeting pack（需要联网从 NuGet 取），
+而现有 SDK 只有 8.0，所以直接改目标框架。
+
+### 3.2 删掉 `System.Text.Encoding.CodePages` 4.6.0-preview 包引用
+
+该包版本是 2018 年的 preview，nuget.org 在本沙箱不可达；而 .NET 8 的
+`Microsoft.NETCore.App` 共享框架**已经自带** `System.Text.Encoding.CodePages.dll`
+（`System.Text.Encoding.CodePages.dll` 在 `packs/Microsoft.NETCore.App.Ref/8.0.34/ref/net8.0/` 里），
+所以删掉包引用不影响 `Encoding.GetEncoding(28591)`（Latin-1）的编译与运行。
+
+以上两步由 `scripts/patch_ikrx_net8.py` 幂等完成。
+
+### 3.3 `/usr/bin/luac` 与 `/usr/bin/luajit`
+
+`IronBrew2/Program.cs` 在 Unix 上写死：
+
+```csharp
+string OS = Environment.OSVersion.Platform == PlatformID.Unix ? "/usr/bin/" : "";
+```
+
+然后依次调用 `luac`（把 .lua 编译成 Lua 5.1 字节码）和 `luajit`（跑纯 Lua 写的
+`luasrcdiet.lua` 压缩器）。仓库自带的 `toolchains/bin` 里有 `luac5.1` 和 `lua5.1`，
+`scripts/ensure-lua-tools.sh` 用软链接把它们接到 `/usr/bin`：
+
+```
+/usr/bin/luac   -> IKRX/toolchains/bin/luac5.1
+/usr/bin/luajit -> IKRX/toolchains/bin/lua5.1
+```
+
+`luajit` 在这里只承担"执行纯 Lua 5.1 脚本"的角色，官方 Lua 5.1.5 可以完全顶替，
+不影响压缩结果（回归用例里的 output 逐字节比对可以证明这一点）。
+软链接在仓库之外，沙箱重置后重跑一次脚本即可。
+
+---
+
+## 4. 一个容易踩的坑：工作目录
+
+`Program.cs` 在 `cwd` 下建 `temp/`，然后用**相对路径** `../Lua/Minifier/luasrcdiet.lua`
+调压缩器。也就是说 **cwd 的父目录必须存在 `Lua/`**——这正是原包里 `bin/Debug/` 与
+`bin/Debug/Lua/` 同级的原因。
+
+`scripts/run-ikrx.sh` 因此会为每次混淆准备这样一个目录，再在其中的 `run/` 子目录里执行：
+
+```
+IKRX/.work/<文件名>/
+├── Lua -> ../../Lua
+└── run/
+    ├── <文件名>.lua
+    ├── out.lua          # 混淆产物
+    └── temp/            # 中间文件（t0/t2/t3.lua、luac.out）
+```
+
+---
+
+## 5. 端到端验证
+
+### 5.1 单文件冒烟
+
+```console
+$ bash scripts/run-ikrx.sh IKRX/Tests/print.lua
+Checking file...
+Stripping comments...
+Compiling...
+Obfuscating...
+Serializing...
+Created 158 mutations.
+Used 4 mutations.
+...
+Minifying...
+LuaSrcDiet: Puts your Lua 5.1+ source code on a diet
+...
+Watermark...
+Done!
+[run] 产物: /home/user/KRYX/IKRX/Tests/print.obf.lua (9475 字节)
+
+$ IKRX/toolchains/bin/lua5.1 IKRX/Tests/print.lua
+hey gamer
+$ IKRX/toolchains/bin/lua5.1 IKRX/Tests/print.obf.lua
+hey gamer
+```
+
+### 5.2 全量回归（`scripts/verify-ikrx.sh`）
+
+判据沿用项目自己的规则：**混淆产物跑出来的结果必须和源码一致**。比对前对以下
+"天然不可能逐字节相同"的内容做归一化：`[STR_ENCRYPT]` 标记、`0x...` 地址、
+计时数值、报错里的 `文件:行号`。
+
+| 结果 | 数量 | 用例 |
+|---|---|---|
+| `PASS` 完全一致 | 19 | benchmark、benchmark-cflow、bit、close、closure、comparisons、escapestr、getglobal-time、inline、md5、opcodes、print、setlist、sha-assert、sha-time、sha-time-encrypted、strencrypt、table、test |
+| `PASS*` 仅报错文本不同 | 5 | error、metatable、misc、self、spawn —— 这些用例本身就依赖 Roblox 全局（`getrawmetatable`、`game`、`wait`、`spawn`）或 `debug` 信息，混淆后函数名/行号变化导致错误文本不同，语义一致 |
+| `KNOWN` 设计内差异 | 2 | `sha`：哈希的**输入字符串本身**带 `[STR_ENCRYPT]` 前缀，该前缀是"待加密常量"标记，解密后前缀被剥离，哈希必然不同；`vararg`：`#{1,nil,3,4,nil,5}` 是对带空洞的表取长度，Lua 手册明确为未定义行为，6 和 4 都合法 |
+| `FAIL` | 0 | — |
+
+计时类用例（benchmark、sha-time…）混淆后变慢是预期的——VM 解释执行本就比原生字节码慢，
+数值本身被归一化，只比对结构。
+
+---
+
+## 6. 已知限制
+
+1. **仅支持 Lua 5.1 字节码。** 流水线的第一步是 `luac`（Lua 5.1），Luau 语法
+   （类型标注、`continue`、字符串插值等）无法通过这一步；包里的 `luau` / `luau-compile`
+   是给 KRYX（Rust）项目用的参考运行时，本流程未使用。
+2. **`/usr/bin` 软链接在仓库之外。** 沙箱重启后 `~/.dotnet` 和 `/usr/bin/luac`
+   都会消失，重跑 `setup-dotnet8.sh` + `build-ikrx.sh` 即可恢复（后者内部会调用
+   `ensure-lua-tools.sh`）。
+3. **SDK 分卷不能单独解压。** 9 个 `*.tar.gz` 是同一个 gzip 流的分片，只有按序号拼接后
+   才是完整 tarball；脚本用 `cat ...{1,2,...,9}.tar.gz` 保证顺序。
+4. `IKRX.zip` 里的 `IronBrew2 CLI/bin/Debug/` 是 2023 年的 Windows netcoreapp3.1 构建产物
+   （含 `luac.exe` / `luajit.exe`），在 Linux 上不参与构建，可忽略。
+
+---
+
+## 7. 与 KRYX.zip 的关系
+
+`KRYX.zip` 是另一套 Rust 实现的混淆器，包内 `环境部署.md` 讲的是 Rust 工具链
+（1.88.0，走 npm 通道）+ 离线 crates vendor 的部署方式，和本次 .NET 流程互不影响。
+两者共用仓库里同一份 `vendor/` 与 `toolchains/bin/` 参考运行时。
