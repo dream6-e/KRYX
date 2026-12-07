@@ -1,0 +1,503 @@
+# IKRX（IronBrew2）在 .NET 8 上的部署与运行记录
+
+> 结论：**已部署成功并跑通端到端正向验证。** 22 个测试用例中 19 个输出逐字节一致、
+> 1 个仅报错文本不同、2 个属于"本来就不可能逐字节一致"的设计内差异，0 失败。
+> 另有 4 个依赖 Roblox 全局、在标准 Lua 5.1 下根本跑不起来的用例已从 `IKRX.zip` 移除（见 §5.3）。
+>
+> 测试环境：Debian 12 / x86_64 / 2 核，.NET SDK **8.0.428**、运行时 **8.0.34**，
+> 参考运行时 Lua **5.1.5**（仓库自带 ELF），源码压缩器 **darklua 0.19.0**
+> （包内源码 `IKRX/darklua-main/` + 预编译二进制 `IKRX/darklua-bin/darklua`，
+> 已替换掉原来的 LuaSrcDiet，见 §3.4）。
+
+---
+
+## 1. 一键复原
+
+```bash
+bash scripts/setup-dotnet8.sh   # 拼接 9 个分卷 tarball -> 安装 SDK 8.0.428 到 ~/.dotnet   (~9 s)
+bash scripts/build-ikrx.sh      # 解包 IKRX.zip -> 迁到 net8.0 -> dotnet build -c Release   (~5 s)
+bash scripts/run-ikrx.sh IKRX/Tests/print.lua      # 混淆单个文件，产出 print.obf.lua
+bash scripts/verify-ikrx.sh     # 22 个用例全量回归                                       (~25 s)
+bash scripts/build-darklua.sh   # 可选：从源码重建 darklua（默认用包内预编译二进制）
+```
+
+脚本是幂等的，重复执行只会跳过已完成的部分。每个脚本都支持用环境变量指定路径：
+
+| 变量 | 默认值 | 作用 |
+|---|---|---|
+| `DOTNET` | `$HOME/.dotnet/dotnet` | 指定 .NET 8 SDK |
+| `IKRX_DIR` | `$PWD/IKRX` | 指定 IKRX 解包目录 |
+| `VERIFY_DIR` | `/tmp/ikrx-verify` | 回归用例的临时工作目录 |
+
+> 现在整条链路**不需要 Rust**：darklua 以预编译二进制随 `IKRX.zip` 发布。
+> 只有想自己从源码重建时才需要 `scripts/build-darklua.sh`（它会先装 Rust 1.88.0）。
+
+`IKRX/` 既是解包出来的工作副本，也已经**原样入库**（源码、工具链、`darklua-bin`、`IKRX/Tests` 都在），
+可以直接在 GitHub 上浏览或整包下载；`IKRX.zip` 仍保留为源包。构建产物、`darklua-main/target`、
+`.toolchains/`、`.work/` 这类可重建的东西由 `.gitignore` 排除。
+
+混淆效果可以看 **[`sample/`](sample/)**：`demo.lua`（1,212 字节）→ `demo.obf.lua`（19,813 字节），
+两边运行输出逐字节一致。
+
+---
+
+## 2. 环境基线
+
+| 层 | 位置 | 来源 |
+|---|---|---|
+| .NET SDK 8.0.428 | `~/.dotnet` | 仓库根目录 `dotnet-sdk-8.0.428-linux-x64.1..9.tar.gz`（同一个 tarball 被切成 9 份，按序号 `cat` 拼接后 `gzip -t` 校验通过） |
+| 参考运行时 `lua5.1` / `luac5.1` / `luau` / `luau-compile` | `IKRX/toolchains/bin/` | IKRX.zip 自带 ELF，zip 打包会丢可执行位，脚本里统一 `chmod +x` |
+| Lua 源码压缩器 `darklua` 0.19.0 | `IKRX/darklua-bin/darklua`（预编译）+ `IKRX/darklua-main/`（源码） | IKRX.zip 自带；源码构建脚本见 §3.4 |
+
+> 注意：这个环境**不需要 nuget.org**。迁移后工程没有任何 `PackageReference`，
+> `dotnet restore` 完全离线完成（实测 0 个包下载）。
+
+---
+
+## 3. 为了在 .NET 8 / Linux 上跑起来，改了哪三处
+
+改动只涉及"编译目标框架"和"外部进程路径"，**没有动任何混淆步骤、参数或输出格式**。
+
+### 3.1 目标框架 `netcoreapp3.1` → `net8.0`
+
+`IronBrew2/IronBrew2.csproj`、`IronBrew2 CLI/IronBrew2 CLI.csproj`。
+.NET 8 SDK 不再附带 netcoreapp3.1 的 targeting pack（需要联网从 NuGet 取），
+而现有 SDK 只有 8.0，所以直接改目标框架。
+
+### 3.2 删掉 `System.Text.Encoding.CodePages` 4.6.0-preview 包引用
+
+该包版本是 2018 年的 preview，nuget.org 在本沙箱不可达；而 .NET 8 的
+`Microsoft.NETCore.App` 共享框架**已经自带** `System.Text.Encoding.CodePages.dll`
+（`System.Text.Encoding.CodePages.dll` 在 `packs/Microsoft.NETCore.App.Ref/8.0.34/ref/net8.0/` 里），
+所以删掉包引用不影响 `Encoding.GetEncoding(28591)`（Latin-1）的编译与运行。
+
+以上两步由 `scripts/patch_ikrx_net8.py` 幂等完成。
+
+### 3.3 `/usr/bin/luac` 与 `/usr/bin/darklua`
+
+`IronBrew2/Program.cs` 在 Unix 上写死：
+
+```csharp
+string OS = Environment.OSVersion.Platform == PlatformID.Unix ? "/usr/bin/" : "";
+```
+
+然后依次调用 `luac`（把 .lua 编译成 Lua 5.1 字节码）和 `darklua`（源码压缩）。
+`scripts/ensure-lua-tools.sh` 用软链接把它们接到 `/usr/bin`：
+
+```
+/usr/bin/luac    -> IKRX/toolchains/bin/luac5.1
+/usr/bin/darklua -> IKRX/darklua-bin/darklua        （没有预编译二进制时回退到
+                     IKRX/darklua-main/target/release/darklua）
+```
+
+软链接在仓库之外，沙箱重置后重跑一次脚本即可。
+
+### 3.4 源码压缩器：LuaSrcDiet → darklua 0.19.0
+
+原来流水线里有两处调用纯 Lua 写的 **LuaSrcDiet**（`IKRX/Lua/Minifier/luasrcdiet.lua`，
+由 `luajit` 执行）。现已全部换成包内自带的 **darklua 0.19.0**，`Program.cs` 里两处调用点：
+
+| 位置 | 阶段 | 命令（Unix） | 规则 |
+|---|---|---|---|
+| 去注释（`t0.lua`） | 编译前，先把注释里的字符串摘掉 | `darklua process <input> temp/t0.lua --config darklua-strip.json` | `remove_comments` |
+| 压缩（`t3.lua`） | 生成 VM 之后，最终产物压缩 | `darklua process temp/t2.lua temp/t3.lua --config darklua-minify.json` | `remove_comments` + `remove_spaces` + `rename_variables{include_functions:true}` + `generator{dense, column_span:1000000}` |
+
+> **两个必须写在配置里的参数**（踩过的坑）：
+> 1. `generator.column_span` —— 命令行 `--format dense` 会把 column_span 重置回默认的 **80**，
+>    产物被折成上百行，看起来"没压干净"。写进配置后 `t3.lua` 是**单行**（除必要空格外无冗余空白）。
+> 2. `rename_variables.include_functions: true` —— 默认不重命名函数名，VM 模板里的
+>    `local function Wrap / Deserialize / gBits32 / gString / decompress` 会原样留在产物里。
+>    打开后这些名字全部变成短标识符，产物里只剩 `string`/`table`/`bit`/`getfenv`/`_ENV`
+>    这类**必须按名调用**的标准库符号和关键字。
+
+两份配置由 `Program.cs` 在 `cwd` 下写成 `darklua-strip.json` / `darklua-minify.json`
+（纯 ASCII，用 Latin-1 写盘，避免 BOM 影响 darklua 解析）。`Lua/Minifier/` 已随替换从
+`IKRX.zip` 删除，混淆流程本身（`luac` → 反序列化 → 控制流混淆 → VM 生成 → 压缩）没有任何变化。
+
+**为什么 darklua：** 原环境的 `luajit` 只是用来执行纯 Lua 5.1 脚本，而 LuaSrcDiet 在
+`luajit`/标准 Lua 5.1 下的输出稳定性依赖运行时；darklua 是单个原生二进制，规则显式、
+可复现，且 `--format dense` 的压缩率与 LuaSrcDiet 同档（22 个用例产物大小相当）。
+
+**离线重建 darklua（可选）：** 沙箱里 crates.io 不可达，`scripts/build-darklua-offline.py`
+用「`[patch.crates-io]` 指向 `~/.darklua-src` 的 GitHub 源码 + 平台专用包占位 + 依赖图扩容」
+的方式迭代收敛，`scripts/vendor-darklua-deps.py` 负责按 crate 名到 GitHub 取对应版本的
+源码（映射表 `scripts/darklua-crate-hints.json`）。用法：
+
+```bash
+bash scripts/build-darklua.sh            # 装 Rust 1.88.0（tools/bootstrap-rust.sh）+ 离线构建
+bash scripts/build-darklua.sh --max-rounds 40
+```
+
+构建成功后会把二进制 `strip` 后复制到 `IKRX/darklua-bin/darklua`（约 8.5 MB），
+`ensure-lua-tools.sh` 优先用这份预编译二进制，因此**部署侧不需要 Rust**。
+
+### 3.5 payload 编码：随机字母表的 base85（4 字节 → 5 字符）+ `??????` 水印
+
+VM 生成的产物里，序列化后的字节码先被 LZW 压缩，再编码成一串可打印字符塞进
+`decompress('...')`。原版是 base36 变长文本，现在换成真正的 base85 分组编码：
+
+| | 原版 | 现在 |
+|---|---|---|
+| 基数 | 36（`0-9A-Z`） | **85** |
+| 分组 | 每个整数 = `位数` + N 个数字 | **每 4 字节 → 5 个字符**（标准 base85） |
+| 字节流 | 无（直接编码整数） | LZW 码 → `1 字节有效长度 + 大端字节`，前面 4 字节放大端总长度 |
+| 字母表 | 固定 base36 | **每次运行随机打乱**：从可打印 ASCII 里排掉 `' " \ ? [ ]` 和空白，洗牌后取 85 个 |
+| 偏移 | 无 | **+1**：数值 `v` 写成 `alphabet[(v+1) % 85]` |
+| 水印 | 无 | 随机位置插入 `ɯ`（U+026F，UTF-8 `C9 AF`），写盘时显示为 `??????` |
+
+- 排除 `'` `"` `\` 和空白 → payload 放进 Lua 字符串**零转义**；排除 `?` → `??????` 只可能是水印；
+  排除 `[` `]` → payload 用 `[==[ ... ]==]` 长括号包裹时永远不会被提前闭合。
+- 编码前后分布对比：改之前 payload 里 `'3'` 一个字符占 41.8%（因为每个整数都带一个「位数」前缀），
+  现在是均匀 base85：2300 多字符里用满 85 个不同符号。
+- **payload 开场种子**：编码时 `return "IKRX" + <4 位随机字符> + base85串`（共 8 字符），所以产物里 payload
+  头 4 个字符永远是 `IKRX`；解码端 `local S=Sub(b,1,8) b=Sub(b,9)` 把整段切下来当种子 —
+  种子带着随机尾巴，所以**每次混淆的字母表都不同**。
+- **字母表本身不出现在产物里**：两边用同一套 Park–Miller（16807 / 2^31−1，Schrage 拆分保证 double 精确）
+  做 Fisher–Yates，种子 `w=(w*31+Byte(S,k))%2147483647`；产物里只有 ASCII 码范围、排除码位和洗牌逻辑。
+- 种子长度是 `AlphabetSeedText.Length + 4`，编解码两侧共用同一个常量；哈希用的是整段 8 个字符，
+  所以同一份源码反复混淆会得到不同的字母表（实测 `IKRXIllF…` / `IKRXxiFX…` / `IKRXkYpr…`）。
+- `s==0` 在两侧都兜底成 1，避免退化成恒定序列。
+- 解码端先用同一张表反查（`V[Sub(A,x+1,x+1)]=h`）把字符串还原成字节串，按头 4 字节截掉补零，
+  再按 `1 字节长度 + 大端字节` 读回每个 LZW 码；水印在这之前就被换回并按 `#W` 摘掉。
+
+### 3.5.1 指令流加固：随机 opcode ID + 每 opcode 一套字段顺序
+
+`Serializer` 写指令流时做了两处改动（原版是「连续 opcode 编号 + 固定字段布局」）：
+
+| | 原版 | 现在 |
+|---|---|---|
+| opcode 编号 | 直接写 `VIndex`，即 `0..N-1` 连续值 | 每个虚拟 opcode 分配**随机、不重复的 16 位 ID**（`ObfuscationContext.OpcodeIds`），序列化与分派树都用它 |
+| 字段顺序 | `A → B → C` 写死 | 由 `id % 6` 查 6 种排列之一（`A/B/C` 全排列），2 字段类型由 `id % 2` 决定谁在前 |
+| 填充 | 无 | 无（本次未加，长度不变） |
+
+- 解码端在 VM 模板里带同一张 `ORD = {{2,3,4},{2,4,3},{3,2,4},{3,4,2},{4,2,3},{4,3,2}}`，
+  读到 opcode 后按 `Id % 6` 取排列，再逐字段读 —— 编码/解码两端必须同构，否则指令流立刻跑飞。
+- 实测：把编码端改成固定单一排列、解码端不动，产物立刻报错 —— 说明置换是真正生效的，不是空转。
+- 副作用：`OpClosure` 里比较 upvalue 描述符用的 `OP_MOVE` 现在也要用随机 ID 替换
+  （`context.OpcodeIds[i1.VIndex]`），否则闭包捕获 upvalue 会失败。
+
+### 3.5.2 常量池流加密（自研、和 VM 运行时绑定）
+
+常量表里的**数字和字符串**不再是明文，改为一条自定义字节流加密：
+
+| | 原版 | 现在 |
+|---|---|---|
+| 数字常量 | double 位模式 8 字节明文 | 8 字节整段加密 |
+| 字符串常量 | `4 字节长度 + 原始字节`（每字节只跟 `XOR_KEY` 异或） | 长度和内容都走流加密 |
+| 布尔常量 | 1 字节 | 不变（没有信息量） |
+| 密钥来源 | —— | **payload 水印种子 `IKRX+4 位随机`**，`s=(s*33+c)%2147483647` 哈希后作为初态 |
+| 流算法 | —— | Park–Miller（`16807·lo − 2836·hi`），每字节推进一次，密钥字节 = `⌊state / 2^23⌋` |
+| 合成方式 | —— | `密文 = ((明 − k) mod 256) ^ XOR_KEY`，解码端 `明 = ((密 ^ XOR_KEY) + k) mod 256` |
+
+- 纯算术实现（没有位运算），Lua 5.1 不用 `bit` 库也能跑，速度只比直接读多两次浮点运算。
+- 初始状态由**本轮随机种子**派生 → 同一份源码每次混淆，同一段字节的密文都不同；
+  种子本身就在 payload 头部，解码器（`decompress` 的第二个返回值 `PaySeed`）拿到它才算得出密钥。
+- 加解密状态在整条流上**连续推进**（跨 chunk 不重置），所以常量字节的位置和前后文相关。
+- 实测：解出 base85 + LZW 之后，序列化流里搜不到 `KRYX Sample` / `alpha` 等字符串；
+  把解码端哈希乘数从 33 改成 34，产物立刻报 `attempt to compare number with nil` —— 说明这条流真的在起作用。
+
+### 3.5.3 handler 寄存器置换变体（补完 `OpMutated.Registers`）
+
+原作者给每个 opcode 副本留了 `Registers` 字段，但没用起来（`GetObfuscated` 直接返回原 handler）。
+现在每个变异副本会挑一个自己的「逻辑槽 → 物理槽」映射，指令流按物理槽写、handler 按物理槽读：
+
+| | 含义 |
+|---|---|
+| `Registers[逻辑槽] = 物理槽` | A/B/C 三个槽位重新排列 |
+| 指令流侧 | `WriteField(物理槽)`：字段宽度看物理槽的位置，取值取落在该物理槽上的逻辑操作数 |
+| `ConstantMask` | `RA/RB/RC` 位按同一张表搬到物理位（`1<<physOf[i]`），解码端仍按物理位读 |
+| handler 侧 | `OP_A/OP_B/OP_C` → `OP__A/OP__B/OP__C`，最后统一替换成 `Inst[2..4]` 的下标 |
+
+分配规则（在 `SerializeLChunk` 里 `Mutate()` **之后**按**真实**指令类型决定）：
+
+- `ABC`：A/B/C 都是 16 位 → 六种排列随便挑；
+- `AsBxC`：B 是 32 位跳转目标，VM 用 `S == OP_B` 判断 32 位读，所以只能 `{0,1,2}` 或 `{2,1,0}`；
+- `ABx`/`AsBx`：字段宽度不对称 → 保持恒等。
+
+两个必须绕开的坑：
+
+1. **时序**：`Mutate()` 会把 `Le/Lt/Gt/Ge/Eq` 这类从 `ABC` 改成 `AsBxC`（B 变成跳转目标），
+   所以在 `GenerateMutations`/`FoldMutations` 里提前按旧类型分配会把 B 塞进槽 2，
+   运行时 `S == OP_B` 判不出来 → 32 位跳转目标读成 16 位 → `if` 恒假、`while` 死循环。分配必须放到序列化时。
+2. **super operator**：它是把几个子指令的 handler 直接拼在一起的，指令流里存的是 super operator
+   自己的操作数，子指令再置换就错位了 → 被折叠成 super operator 的子指令统一标 `NoPermute`
+   （以及 `Mutate()` 改了指令类型的一律保持恒等）。
+
+实测：`PASS=19 / PASS*=1 / KNOWN=2 / FAIL=0`（22 用例）；12 条微测试（比较、`if`、`while`、`repeat`、
+`for`、表、闭包、字符串方法）全过；`sample/demo.obf.lua` 23,620 字节，输出与源码逐字节一致。
+
+### 3.5.4 分派树：怪条件 + 同形死叶子
+
+原来的分派是「按 ID 排序后二分，`if Enum <= 常量 then … else … end`」——结构太规整，
+顺着「左小右大」就能把每个 ID 对回具体 handler。现在：
+
+| | 原来 | 现在 |
+|---|---|---|
+| 切分点 | 死板的 `Count/2` | 中点 ±20% 随机，树形每次不同 |
+| 常量写法 | 十进制 | 十六进制，随机大小写/位宽/前导零（`0x0097BF` / `0x97bf` / `0x000097BF`） |
+| 比较写法 | `Enum <= 常量` | 25 种怪写法随机挑，见下 |
+| 叶子 | 全是真 handler | 掺死叶子，代码与真 handler **完全一样** |
+
+`<=` 的几种样子（全部等价于 `Enum <= T`）：
+
+```lua
+((Enum<=T) and 0x2ED3 or 0x1EF3)==0x2ED3          -- and/or 取随机常量对再比
+((not (Enum<=T)) and 0x8E29 or 0x35E8)<0x8E29
+((Enum<=T) and Enum or T)==Enum                   -- 夹逼
+math.max(Enum,T)==T          math.min(Enum,T)==Enum
+((Enum<=T) and (Enum<=Enum)) or (Enum~=Enum)
+not((Enum>T) and (T>=T))
+((Enum>T) and 0x8E29 or 0x35E8)<=((Enum<=T) and 0x8E29 or 0x35E8)
+(T>=Enum)==(((0x6FBC)~=(0x2472)) or (Enum~=Enum))
+((Enum<=T) and 0x6FBC or 0x2472)==select(0x1,0x6FBC,0x2572)
+```
+
+`and/or` 后面那对常量也是随机的（1…65535 里取两个不同的值，且保证大小关系符合该形态的需要），
+不再是固定的 `0x1` / `0x0`；同一个数在不同位置还会用不同写法（`0x6FBC` / `0x6fbc` / `0x00006FBC`）。
+
+**所有条件和常量里都没有 `+ - * /`**：常量只用不同大小写/位宽/前导零的十六进制写法，
+比较只用关系运算符、`and`/`or`/`not`、`math.max`/`math.min`、`select`。
+
+`>` / `==` 各有 8 / 6 种同风格写法（`math.max(Enum,T)==Enum and (Enum~=T)`、
+`(Enum~=T)==(Enum~=Enum)`、`math.max(Enum,T)==math.min(Enum,T)` …）。
+
+死叶子的守卫同样是这一套外形，只是**恒假**：
+
+```lua
+(Enum<A) and (A<Enum)               not ((Enum<=A) or (A<=Enum))
+(Enum>A) and (Enum<=A)              (Enum==A) and (Enum~=A)
+((Enum~=Enum) and 0x69FB or 0x5994)>0xD3F6        -- 取值对也是随机的
+math.max(Enum,A)<math.min(Enum,A)   (Enum~=Enum)and(Enum<=A)
+((Enum<=A)==((Enum>A) and 0x69FB or 0x5994))      -- 布尔与数值永不相等
+```
+
+A 取 0…65535（与真 opcode ID 同域），整棵树死叶子上限 36 个；`demo.obf.lua` 由此前的 2.36 万
+涨到约 3.4 万字节。
+
+**两个坑**（都踩过）：
+
+1. `if 恒假 then H1 else H2 end` 的 **else 分支会真的执行**，等于每条指令多跑一个 handler、
+   指令流直接错位。现在三种死叶形态都保证每个分支都挂在恒假条件下面。
+2. 常量曾经写成 `0x3EF9-0x669` 这种拆加减乘的形式，插进 `(Enum-A)` 里就变成 `Enum-0x3EF9-0x669`——
+   `+`/`-` 左结合把式子拆开了，守卫于是「恒假」失效（实测 3.8 万个值命中）。现在常量一律是**单个十六进制字面量**
+   （不同大小写/位宽/前导零），条件本身也不再出现任何 `+ - * /`，这类左结合问题从根上没了。
+
+校验方式是把它当编译器问题处理：让生成器把整棵树 dump 出来（叶子换成 `R=idx`、死叶子换成计数），
+再用 Lua 跑 0…65535 全量，逐个节点核对「真值集 ∩ 全部 ID == 该分支的叶子集合」、死叶子 0 命中。
+
+验证：22 用例 `PASS=19 / PASS*=1 / KNOWN=2 / FAIL=0`；12 条微测试全过；`sample/demo.obf.lua` 输出与源码逐字节一致；
+`IKRX.zip` 干净解包重建后同样一致。
+
+### 3.5.5 状态号派发：指令流里不再有 opcode ID
+
+原来指令流每条写一个 16 位 **opcode ID**，分派树按 ID 比较、字段顺序也按 `ID % 6` / `ID % 2` 决定。
+现在换成一个**运行期才能还原的状态号**：
+
+```
+state  = (perm(id) + idx * PosMul + PosAdd) mod 65536    -- 写入侧
+state  = (stored - (Idx * PosMul + PosAdd)) mod 65536    -- 解码侧（Idx 是 1 起的指令序号）
+perm(v)= (v * StateMul + StateAdd) mod 65536             -- StateMul 取奇数，与 65536 互质 ⇒ 双射
+```
+
+| | 原来 | 现在 |
+|---|---|---|
+| 流里写的 16 位 | opcode ID（同一条指令永远是同一个数） | `状态号 + 位置噪声`，**同一条指令在不同位置写出的字节完全不同** |
+| 分派树比较的 | ID | 状态号（ID 的仿射置换），「常量大小 ↔ opcode」的对应关系没了 |
+| 字段顺序 | `ID % 6` / `ID % 2` | 状态号 `% 6` / `% 2`（解码侧先还原状态号再算） |
+| 闭包 handler | 内联 `OP_MOVE` 的 ID 常量 | 内联它的**状态号** |
+| 每次派发开销 | —— | 一次乘加一次取模（比 3.5.4 的花式条件便宜） |
+
+四个常量（`StateMul/StateAdd/PosMul/PosAdd`）每轮随机，和 payload 种子一起变；`perm` 是双射保证不同
+opcode 不会撞到同一状态。
+
+实测同一条 `LoadBool` 出现在 idx=7/11/16/20 时，写出的 16 位分别是 `64272 / 52380 / 37515 / 25623`，
+而它们还原出来的状态号都是 `29604` —— 位置噪声生效。
+
+**注意**：状态号的映射在解码端是明写的（本来就藏不住），所以这一步买到的是「**流里没有稳定指纹**」，
+不是「映射不可读」；真正挡住静态分析的是 3.5.4 那套怪条件和死叶子。
+
+验证：22 用例 `PASS=19 / PASS*=1 / KNOWN=2 / FAIL=0`；12 条微测试全过；`sample/demo.obf.lua` 输出与源码逐字节一致；
+`IKRX.zip` 干净解包重建后同样一致。
+
+### 3.5.6 控制流平坦化：壳里的代码全部切碎成状态机
+
+前面的加固都在**字节码/指令流**这一侧；这一步换到**源码**这一侧：在壳（3.6）里、darklua 压缩之前，
+把 VM 自己的 Lua 源码整个拆成碎片，用状态机串起来。实现是独立文件
+`IKRX/IronBrew2/Obfuscator/Control Flow/Flattener.cs`（自带 Lua 5.1 词法/语法分析 + AST + 输出）。
+
+流程：`GenerateVM()` 的产物 → `Flattener.Flatten()` → 再套 `return select(2,...)` 壳 → darklua。
+
+**切块规则**
+
+- 只有「本级 ≥ 2 条语句、且本级没有 `local` / `local function` / `break`」的块才切：这三样东西一旦被
+  拆到不同碎片里，作用域或循环语义就变了。不能切的块原样保留，但会继续往里递归（里面的 `if` 体、
+  循环体、函数体照样切）。
+- 每条语句单独成一个碎片；单条件双分支的 `if` 再额外拆出一个**条件碎片**，分支体各自成链。
+  分支体里有 `local` 的 `if` 不拆分支（否则局部变量会掉进别的 `if` 分支的作用域）。
+- 碎片链是**从后往前**接的：`BuildChain(stats, tail)` 里每个碎片的出口直接指向后继，
+  分支链的尾巴天然落到外层后继——不做事后补尾巴，所以嵌套 `if` 也不会跳飞。
+
+**状态机形态**
+
+```lua
+local _s8=0x3E21;
+while (not ((_s8<0x65FA) or (0x65FA<_s8))==false) do
+  if (_s8<=0x0F15) then repeat Inst[3]=(gBits32()-((2^16)));
+      _s8=0x65FA;
+    until ((_s8==0x0F15)==false);
+  else repeat Inst[2]=gBits16();
+      _s8=0x0F15;
+    until (0x3789~=_s8);
+  end;
+end;
+```
+
+（上面 `gBits32()-((2^16))` 是被混淆脚本自己的算术，属于业务代码，不是控制流。）
+
+- **派发是二分 `if/else` 树**，不是 `if st==数字 then elseif ... end` 长链：碎片状态号排序后对半切，
+  比较式随机取 `sv<=k` / `k>=sv` / `not (sv>k)` 三种外形。
+- **叶子形态**每次随机：`if Eq then ... end`、`if not (Ne) then ... end`、`while Eq do ... end`、
+  `for _g<n>=1,1 do ... end`、`repeat ... until Ne`、`if Eq then ... else sv=(Ne) and sv end`。
+- **派发节点再随机外包一层** `while true do ... break end` / `for _f<n>=1,1 do ... end` / `repeat ... until true`。
+- 入口处的循环条件也是四选一（`not (sv==X)` / `(sv==X)==false` / `math.max(sv,X)~=math.min(sv,X)` / `(sv<X) or (X<sv)`），
+  `X` 是**每台机器随机**的出口哨兵（不再固定是 `0`），且保证不等于任何状态号。
+- **条件里没有任何 `+ - * /`**：状态号一律十六进制，比较只用关系运算符、`and`/`or`/`not`、
+  `math.max`/`math.min`、`(cond and A or B)==A`（A/B 随机常量对）、`(cond==false)` 这类外形。
+  计数式循环的边界也是 `for _g=0x00CD,0x00CD`（同一个随机常量，只跑一次）。
+- 整台机器（`local` + `while`）作为**一个原子语句**插入，绝不拆开：`local` 和它的 `while` 一旦落到
+  不同分支，局部变量就走出作用域了（这一条是调试时踩到的真坑）。
+
+**和 3.5.5 的关系**：3.5.5 的状态号活在 VM 指令流里（16 位整数），这一步的状态号是 Lua 局部变量
+（`_s<n>` / `_f<n>` / `_g<n>`，每台机器唯一），两套东西不共用命名空间，也不会互相干扰；
+darklua 之后这些名字还会被 `rename_variables` 统一改掉。
+
+**代价**：每次语句执行要过一次二分派发（约 8~10 次比较）。`sha-time` 这类重计算用例实测
+CPU 时间从 0.18s → 6.9s（HEAD，已有加固链）→ 20s（再加平坦化），即这一步自己约 3 倍；
+`scripts/verify-ikrx.sh` 里单次运行的 `timeout` 相应从 60s 放宽到 300s。
+
+验证：22 用例 `PASS=19 / PASS*=1 / KNOWN=2 / FAIL=0`；12 条微测试 × 8 个随机种子全过（输出逐字节一致）；
+`sample/demo.obf.lua` 59,265 字节，输出与源码逐字节一致；`IKRX.zip` 干净解包重建后同样一致。
+
+### 3.6 外层壳：`return select(2, "IKRX", (function(...) ... end)(...))`
+
+`Program.cs` 在把 VM 写进 `t2.lua` 之前，给整段代码套了一层壳：
+
+```lua
+return select(2,"IKRX",(function(string,table,math,bit,print,getfenv,setmetatable,select,unpack,tonumber)
+    ... 整个 VM + payload ...
+    return Wrap(Deserialize(),{},g())()
+end)(string,table,math,bit,print,getfenv,setmetatable,select,unpack,tonumber))
+```
+
+- **为什么是 `select(2, ...)`**：`"IKRX"` 是诱饵，`select` 从第 2 个参数开始返回，所以外面看起来
+  在「返回一个字符串」，实际返回的是被混淆脚本自己的 `return`；脚本不返回值时这里也不返回。
+- **为什么要包函数**：用到的标准库和全局一次性作为**形参**传进去，函数体里 `string.xxx` / `table.xxx`
+  全是局部变量访问，不再是全局查找；顺带把 `print`、`getfenv` 这些也一起塞进去。
+- 参数表固定为 `string,table,math,bit,print,getfenv,setmetatable,select,unpack,tonumber`；
+  其中 `bit`/`unpack` 在纯 Lua 5.1 下可能是 nil，VM 里本来就做了 `bit and bit.bxor or ...` 兜底。
+- darklua 会把形参重命名（`a,b,c...`），所以产物里看不出这是 `string`/`table`。
+
+---
+
+## 4. 一个容易踩的坑：工作目录
+
+`Program.cs` 把所有中间文件写在 **`cwd`** 下：先在 `cwd` 里编译/混淆，再把 `temp/t2.lua`
+交给 darklua 生成 `temp/t3.lua`，最后落到 `cwd/out.lua`。它不读 `cwd` 之外的文件，
+所以只要在一个干净的空目录里跑即可。
+
+`scripts/run-ikrx.sh` 为每次混淆准备一个独立目录，再在其中的 `run/` 子目录里执行：
+
+```
+IKRX/.work/<文件名>/
+└── run/
+    ├── <文件名>.lua
+    ├── out.lua                 # 混淆产物
+    ├── darklua-strip.json      # 第一遍（去注释）的 darklua 配置
+    ├── darklua-minify.json     # 第二遍（压缩）的 darklua 配置
+    └── temp/                   # 中间文件（t0/t1/t2/t3.lua、luac.out）
+```
+
+---
+
+## 5. 端到端验证
+
+### 5.1 单文件冒烟
+
+```console
+$ bash scripts/run-ikrx.sh IKRX/Tests/print.lua
+Checking file...
+Stripping comments...
+Compiling...
+Obfuscating...
+Serializing...
+Created 158 mutations.
+Used 4 mutations.
+...
+Minifying...
+Watermark...
+Done!
+[run] 产物: /home/user/KRYX/IKRX/Tests/print.obf.lua (9434 字节)
+
+$ IKRX/toolchains/bin/lua5.1 IKRX/Tests/print.lua
+hey gamer
+$ IKRX/toolchains/bin/lua5.1 IKRX/Tests/print.obf.lua
+hey gamer
+```
+
+### 5.2 全量回归（`scripts/verify-ikrx.sh`）
+
+判据沿用项目自己的规则：**混淆产物跑出来的结果必须和源码一致**。比对前对以下
+"天然不可能逐字节相同"的内容做归一化：`[STR_ENCRYPT]` 标记、`0x...` 地址、
+计时数值、报错里的 `文件:行号`。
+
+| 结果 | 数量 | 用例 |
+|---|---|---|
+| `PASS` 完全一致 | 19 | benchmark、benchmark-cflow、bit、close、closure、comparisons、escapestr、getglobal-time、inline、md5、opcodes、print、setlist、sha-assert、sha-time、sha-time-encrypted、strencrypt、table、test |
+| `PASS*` 仅报错文本不同 | 1 | error —— 该用例本身就在走到第 4 行时主动 `error`，混淆后文件名 `out.lua` 与行号、栈帧名字必然不同，语义一致 |
+| `KNOWN` 设计内差异 | 2 | `sha`：哈希的**输入字符串本身**带 `[STR_ENCRYPT]` 前缀，该前缀是"待加密常量"标记，解密后前缀被剥离，哈希必然不同；`vararg`：`#{1,nil,3,4,nil,5}` 是对带空洞的表取长度，Lua 手册明确为未定义行为，6 和 4 都合法 |
+| `FAIL` | 0 | — |
+
+计时类用例（benchmark、sha-time…）混淆后变慢是预期的——VM 解释执行本就比原生字节码慢，
+叠加 3.5.6 的控制流平坦化后再慢 3 倍左右（`sha-time` 从 6.9s CPU 涨到 20s），
+数值本身被归一化，只比对结构；单次运行的 `timeout` 是 300s。
+
+### 5.3 已移除的、无法验证一致性的用例
+
+以下 4 个用例在标准 Lua 5.1 里第一步就抛错，既跑不出可比对的输出，也无法证明"混淆前后一致"，
+已从 `IKRX.zip` 的 `IKRX/Tests/` 中删除（`zip -d`），解包目录同步清理：
+
+| 用例 | 依赖 | 实际报错 |
+|---|---|---|
+| `metatable.lua` | Roblox 的 `getrawmetatable` | `attempt to call global 'getrawmetatable' (a nil value)` |
+| `misc.lua` | 未定义的原生函数（第 12 行） | `attempt to call a nil value` |
+| `self.lua` | Roblox 的 `game` 全局 | `attempt to index global 'game' (a nil value)` |
+| `spawn.lua` | Roblox 的 `wait` / `spawn` | `attempt to call global 'wait' (a nil value)` |
+
+保留的 `sha` / `vararg` 虽然也不能逐字比对，但它们**能正常执行**，差异原因明确且与混淆器缺陷无关，
+所以在回归脚本里以 `KNOWN` 标注而不是删除。
+
+---
+
+## 6. 已知限制
+
+1. **仅支持 Lua 5.1 字节码。** 流水线的第一步是 `luac`（Lua 5.1），Luau 语法
+   （类型标注、`continue`、字符串插值等）无法通过这一步；包里的 `luau` / `luau-compile`
+   是给 KRYX（Rust）项目用的参考运行时，本流程未使用。
+2. **`/usr/bin` 软链接在仓库之外。** 沙箱重启后 `~/.dotnet`、`/usr/bin/luac`、
+   `/usr/bin/darklua` 都会消失，重跑 `setup-dotnet8.sh` + `build-ikrx.sh` 即可恢复
+   （后者内部会调用 `ensure-lua-tools.sh`）。
+3. **SDK 分卷不能单独解压。** 9 个 `*.tar.gz` 是同一个 gzip 流的分片，只有按序号拼接后
+   才是完整 tarball；脚本用 `cat ...{1,2,...,9}.tar.gz` 保证顺序。
+4. `IKRX.zip` 里的 `IronBrew2 CLI/bin/Debug/` 是 2023 年的 Windows netcoreapp3.1 构建产物
+   （含 `luac.exe`，已不含 LuaSrcDiet），在 Linux 上不参与构建，可忽略。
+5. **`IKRX/darklua-bin/darklua` 是针对 linux-x64 / glibc 编的。** 换架构或换 libc 时用
+   `bash scripts/build-darklua.sh` 从 `IKRX/darklua-main/` 重建；darklua 源码依赖
+   （`vendor/` 之外的 crates）由离线脚本从 GitHub 拉取，构建机需要能访问 `github.com`。
+
+---
+
+## 7. 与 KRYX.zip 的关系
+
+`KRYX.zip` 是另一套 Rust 实现的混淆器，包内 `环境部署.md` 讲的是 Rust 工具链
+（1.88.0，走 npm 通道）+ 离线 crates vendor 的部署方式，和本次 .NET 流程互不影响。
+两者共用仓库里同一份 `vendor/` 与 `toolchains/bin/` 参考运行时。

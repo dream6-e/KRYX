@@ -1,0 +1,874 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Reflection.Emit;
+using System.Text;
+using IronBrew2.Bytecode_Library.Bytecode;
+using IronBrew2.Bytecode_Library.IR;
+using IronBrew2.Extensions;
+using IronBrew2.Obfuscator.Opcodes;
+
+namespace IronBrew2.Obfuscator.VM_Generation
+{
+	public class Generator
+	{
+		private ObfuscationContext _context;
+		
+		public Generator(ObfuscationContext context) =>
+			_context = context;
+
+		public bool IsUsed(Chunk chunk, VOpcode virt)
+		{
+			bool isUsed = false;
+			foreach (Instruction ins in chunk.Instructions)
+				if (virt.IsInstruction(ins))
+				{
+					if (!_context.InstructionMapping.ContainsKey(ins.OpCode))
+						_context.InstructionMapping.Add(ins.OpCode, virt);
+
+					ins.CustomData = new CustomInstructionData {Opcode = virt};
+					isUsed = true;
+				}
+
+			foreach (Chunk sChunk in chunk.Functions)
+				isUsed |= IsUsed(sChunk, virt);
+
+			return isUsed;
+		}
+
+		public static List<int> Compress(byte[] uncompressed)
+		{
+			// build the dictionary
+			Dictionary<string, int> dictionary = new Dictionary<string, int>();
+			for (int i = 0; i < 256; i++)
+				dictionary.Add(((char)i).ToString(), i);
+ 
+			string    w          = string.Empty;
+			List<int> compressed = new List<int>();
+ 
+			foreach (byte b in uncompressed)
+			{
+				string wc = w + (char)b;
+				if (dictionary.ContainsKey(wc))
+					w = wc;
+				
+				else
+				{
+					// write w to output
+					compressed.Add(dictionary[w]);
+					// wc is a new sequence; add it to the dictionary
+					dictionary.Add(wc, dictionary.Count);
+					w = ((char) b).ToString();
+				}
+			}
+ 
+			// write remaining output if necessary
+			if (!string.IsNullOrEmpty(w))
+				compressed.Add(dictionary[w]);
+ 
+			return compressed;
+		}
+
+		// payload 的文本编码：真·base85（4 字节 -> 5 字符）。
+		// 字母表**不落盘**：解码端运行时用 Park–Miller LCG 对「可打印 ASCII 去掉
+		// ' " \\ ? [ ] 和空白」这 88 个字符做 Fisher–Yates 洗牌，取前 85 个。
+		// 洗牌种子由固定水印 "IKRX" 派生，所以两边算出来的是同一张表。
+		// 取值时整体 +1 偏移（0 号位从字母表第 2 个字符开始），解码端按同一张表反查。
+		public const string AlphabetSeedText = "IKRX";
+		private const string SeedTailChars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+		private const int SeedTailLength = 4;
+		// payload 开头的水印长度：固定 "IKRX" + 随机尾巴，解码端按这个长度切
+		public static readonly int SeedLength = AlphabetSeedText.Length + SeedTailLength;
+		private static readonly ulong[] Pow85 = { 52200625, 614125, 7225, 85, 1 };
+
+		private static long NextRandom(long s)
+		{
+			long hi = s / 127773;
+			long lo = s - hi * 127773;
+			s = 16807 * lo - 2836 * hi;
+			if (s < 0) s += 2147483647;
+			return s;
+		}
+
+		private static string MakeSeed()
+		{
+			Random r = new Random();
+			StringBuilder sb = new StringBuilder(SeedLength);
+			sb.Append(AlphabetSeedText);
+			for (int i = 0; i < SeedTailLength; i++)
+				sb.Append(SeedTailChars[r.Next(SeedTailChars.Length)]);
+			return sb.ToString();
+		}
+
+		private static string BuildAlphabet(string seedText)
+		{
+			List<char> pool = new List<char>(88);
+			for (char c = (char)33; c <= (char)126; c++)
+			{
+				if (c == '\'' || c == '"' || c == '\\' || c == '?' || c == '[' || c == ']') continue;
+				pool.Add(c);
+			}
+
+			long s = 0;
+			foreach (char c in seedText) s = (s * 31 + c) % 2147483647;
+			if (s == 0) s = 1;
+
+			for (int i = pool.Count - 1; i > 0; i--)
+			{
+				s = NextRandom(s);
+				int j = (int)(s % (i + 1));
+				char tmp = pool[i]; pool[i] = pool[j]; pool[j] = tmp;
+			}
+
+			return new string(pool.Take(85).ToArray());
+		}
+
+		// 水印字符：ɯ（U+026F，UTF-8 = C9 AF，2 字节）。编码时插进 payload 的一个随机位置，
+		// 写盘时显示成六个问号 ??????，解码前再换回来（水印本身不是数据，换回来之后按 #W 摘掉）。
+		// 生成端直接写字节值：Latin-1 写盘装不下 ɯ，而 Lua 源码里的 \201\175 这类转义
+		// 过一遍 darklua 会被改成 Luau 的 \u{26f}（Lua 5.1 不认，会变成字面量），
+		// 所以用 Char(201)..Char(175) 在运行时拼出来，darklua 不会去折叠它。
+		public const string PayloadWatermark = "\u026F";
+		public const int PayloadWatermarkByte1 = 201;   // C9
+		public const int PayloadWatermarkByte2 = 175;   // AF
+
+		// 故意写得绕一点：两个闭包转一道手，字面量里连 201/175 都不挨在一起，
+		// 运行时 mm() 才把 2 字节的 ɯ 拼出来。darklua 不会折叠函数调用，这段原样保留。
+		public static readonly string PayloadWatermarkDefs =
+			"local m=function(...)return " + PayloadWatermarkByte1 + "," + PayloadWatermarkByte2 + " end;" +
+			"local mm=function(_)local mmm=string.char(m())return mmm end;";
+		public const string PayloadWatermarkLua = "mm()";
+		public const string PayloadMask = "??????";
+
+		// 最后一次生成的 payload（Program.cs 用它定位要换成长括号的那段字面量）
+		public static string LastPayload;
+
+		// 本轮种子（GenerateVM 先定下来，常量池加密和 base85 都用它）
+		private static string SeedOverride;
+
+
+		public static string CompressedToString(List<int> compressed)
+		{
+			// LZW 码 -> 字节流：每码写成「1 字节有效长度 + 大端有效字节」
+			List<byte> raw = new List<byte>(compressed.Count * 3);
+			foreach (int code in compressed)
+			{
+				int v = code, n = 1;
+				while (v >= 256) { v >>= 8; n++; }
+				raw.Add((byte)n);
+				for (int k = n - 1; k >= 0; k--)
+					raw.Add((byte)((code >> (8 * k)) & 0xFF));
+			}
+
+			// 头上 4 字节放大端长度，尾部补 0 到 4 的倍数（解码端按长度截掉）
+			List<byte> data = new List<byte>(raw.Count + 7);
+			int len = raw.Count;
+			data.Add((byte)(len >> 24));
+			data.Add((byte)((len >> 16) & 0xFF));
+			data.Add((byte)((len >> 8) & 0xFF));
+			data.Add((byte)(len & 0xFF));
+			data.AddRange(raw);
+			while (data.Count % 4 != 0) data.Add(0);
+
+			// 真·base85：4 字节 -> 5 个字符（高位在前）
+			string seed = SeedOverride ?? MakeSeed();
+			string alphabet = BuildAlphabet(seed);
+
+			StringBuilder sb = new StringBuilder(data.Count / 4 * 5);
+			for (int i = 0; i < data.Count; i += 4)
+			{
+				ulong val = ((ulong)data[i] << 24) | ((ulong)data[i + 1] << 16)
+				          | ((ulong)data[i + 2] << 8) | data[i + 3];
+				for (int k = 0; k < 5; k++)
+				{
+					ulong d = val / Pow85[k];
+					val -= d * Pow85[k];
+					sb.Append(alphabet[(int)((d + 1) % 85)]);
+				}
+			}
+
+			string payload = sb.ToString();
+			Random rnd = new Random();
+			int pos = payload.Length / 4 + rnd.Next(Math.Max(1, payload.Length / 2));
+			payload = payload.Substring(0, pos) + PayloadMask + payload.Substring(pos);
+
+			// 开头固定挂一个 IKRX 水印：解码端把它切下来当种子，用来重建 base85 字母表
+			// 记下来：Program.cs 要在 darklua 之后把这段字符串改用 [=[ ... ]=] 长括号包裹
+			LastPayload = seed + payload;
+			return LastPayload;
+		}
+
+		public List<OpMutated> GenerateMutations(List<VOpcode> opcodes)
+		{
+			Random r = new Random();
+			List<OpMutated> mutated = new List<OpMutated>();
+
+			foreach (VOpcode opc in opcodes)
+			{
+				if (opc is OpSuperOperator)
+					continue;
+
+				for (int i = 0; i < r.Next(35, 50); i++)
+				{
+					OpMutated mut = new OpMutated();
+
+					// Registers 等指令真正折叠到它身上时，在 SerializeLChunk 里按类型再分配
+					mut.Mutated = opc;
+						
+					mutated.Add(mut);
+				}
+			}
+
+			mutated.Shuffle();
+			return mutated;
+		}
+
+		public void FoldMutations(List<OpMutated> mutations, HashSet<OpMutated> used, Chunk chunk)
+		{
+			bool[] skip = new bool[chunk.Instructions.Count + 1];
+			
+			for (int i = 0; i < chunk.Instructions.Count; i++)
+			{
+				Instruction opc = chunk.Instructions[i];
+
+				switch (opc.OpCode)
+				{
+					case Opcode.Closure:
+						for (int j = 1; j <= ((Chunk) opc.RefOperands[0]).UpvalueCount; j++)
+							skip[i + j] = true;
+
+						break;
+				}
+			}
+			
+			for (int i = 0; i < chunk.Instructions.Count; i++)
+			{
+				if (skip[i])
+					continue;
+				
+				Instruction opc = chunk.Instructions[i];
+				CustomInstructionData data = opc.CustomData;
+				
+				foreach (OpMutated mut in mutations)
+					if (data.Opcode == mut.Mutated && data.WrittenOpcode == null)
+					{
+						if (!used.Contains(mut))
+							used.Add(mut);
+
+						data.Opcode = mut;
+						break;
+					}
+			}
+			
+			foreach (Chunk _c in chunk.Functions)
+				FoldMutations(mutations, used, _c);
+		}
+
+		public List<OpSuperOperator> GenerateSuperOperators(Chunk chunk, int maxSize, int minSize = 5)
+		{
+			List<OpSuperOperator> results = new List<OpSuperOperator>();
+			Random                r       = new Random();
+
+			bool[] skip = new bool[chunk.Instructions.Count + 1];
+
+			for (int i = 0; i < chunk.Instructions.Count - 1; i++)
+			{
+				switch (chunk.Instructions[i].OpCode)
+				{
+					case Opcode.Closure:
+					{
+						skip[i] = true;
+						for (int j = 0; j < ((Chunk) chunk.Instructions[i].RefOperands[0]).UpvalueCount; j++)
+							skip[i + j + 1] = true;
+							
+						break;
+					}
+
+					case Opcode.Eq:
+					case Opcode.Lt:
+					case Opcode.Le:
+					case Opcode.Test:
+					case Opcode.TestSet:
+					case Opcode.TForLoop:
+					case Opcode.SetList:
+					case Opcode.LoadBool when chunk.Instructions[i].C != 0:
+						skip[i + 1] = true;
+						break;
+
+					case Opcode.ForLoop:
+					case Opcode.ForPrep:
+					case Opcode.Jmp:
+						chunk.Instructions[i].UpdateRegisters();
+						
+						skip[i + 1] = true;
+						skip[i + chunk.Instructions[i].B + 1] = true;
+						break;
+				}
+				
+				if (chunk.Instructions[i].CustomData.WrittenOpcode is OpSuperOperator su && su.SubOpcodes != null)
+					for (int j = 0; j < su.SubOpcodes.Length; j++)
+						skip[i + j] = true;
+			}
+			
+			int c = 0;
+			while (c < chunk.Instructions.Count)
+			{
+				int targetCount = maxSize;
+				OpSuperOperator superOperator = new OpSuperOperator {SubOpcodes = new VOpcode[targetCount]};
+
+				bool d     = true;
+				int cutoff = targetCount;
+
+				for (int j = 0; j < targetCount; j++)
+					if (c + j > chunk.Instructions.Count - 1 || skip[c + j])
+					{
+						cutoff = j; 
+						d = false;
+						break;
+					}
+
+				if (!d)
+				{
+					if (cutoff < minSize)
+					{
+						c += cutoff + 1;	
+						continue;
+					}
+						
+					targetCount = cutoff;	
+					superOperator = new OpSuperOperator {SubOpcodes = new VOpcode[targetCount]};
+				}
+				
+				for (int j = 0; j < targetCount; j++)
+					superOperator.SubOpcodes[j] =
+						chunk.Instructions[c + j].CustomData.Opcode;
+
+				results.Add(superOperator);
+				c += targetCount + 1;
+			}
+
+			foreach (var _c in chunk.Functions)
+				results.AddRange(GenerateSuperOperators(_c, maxSize));
+			
+			return results;
+		}
+
+		public void FoldAdditionalSuperOperators(Chunk chunk, List<OpSuperOperator> operators, ref int folded)
+		{
+			bool[] skip = new bool[chunk.Instructions.Count + 1];
+			for (int i = 0; i < chunk.Instructions.Count - 1; i++)
+			{
+				switch (chunk.Instructions[i].OpCode)
+				{
+					case Opcode.Closure:
+					{
+						skip[i] = true;
+						for (int j = 0; j < ((Chunk) chunk.Instructions[i].RefOperands[0]).UpvalueCount; j++)
+							skip[i + j + 1] = true;
+							
+						break;
+					}
+
+					case Opcode.Eq:
+					case Opcode.Lt:
+					case Opcode.Le:
+					case Opcode.Test:
+					case Opcode.TestSet:
+					case Opcode.TForLoop:
+					case Opcode.SetList:
+					case Opcode.LoadBool when chunk.Instructions[i].C != 0:
+						skip[i + 1] = true;
+						break;
+
+					case Opcode.ForLoop:
+					case Opcode.ForPrep:
+					case Opcode.Jmp:
+						chunk.Instructions[i].UpdateRegisters();
+						skip[i + 1] = true;
+						skip[i + chunk.Instructions[i].B + 1] = true;
+						break;
+				}
+				
+				if (chunk.Instructions[i].CustomData.WrittenOpcode is OpSuperOperator su && su.SubOpcodes != null)
+					for (int j = 0; j < su.SubOpcodes.Length; j++)
+						skip[i + j] = true;
+			}
+			
+			int c = 0;
+			while (c < chunk.Instructions.Count)
+			{
+				if (skip[c])
+				{
+					c++;
+					continue;
+				}
+
+				bool used = false;
+
+				foreach (OpSuperOperator op in operators)
+				{
+					int targetCount = op.SubOpcodes.Length;
+					bool cu = true;
+					for (int j = 0; j < targetCount; j++)
+					{
+						if (c + j > chunk.Instructions.Count - 1 || skip[c + j])
+						{
+							cu = false;
+							break;
+						}
+					}
+
+					if (!cu)
+						continue;
+
+
+					List<Instruction> taken = chunk.Instructions.Skip(c).Take(targetCount).ToList();
+					if (op.IsInstruction(taken))
+					{
+						for (int j = 0; j < targetCount; j++)
+						{
+							skip[c + j] = true;
+							chunk.Instructions[c + j].CustomData.WrittenOpcode = new OpSuperOperator {VIndex = 0};
+						}
+
+						chunk.Instructions[c].CustomData.WrittenOpcode = op;
+
+						used = true;
+						break;
+					}
+				}
+
+				if (!used)
+					c++;
+				else
+					folded++;
+			}
+
+			foreach (var _c in chunk.Functions)
+				FoldAdditionalSuperOperators(_c, operators, ref folded);
+		}
+		
+		public string GenerateVM(ObfuscationSettings settings)
+		{
+			Random r = new Random();
+
+			List<VOpcode> virtuals = Assembly.GetExecutingAssembly().GetTypes()
+			                                 .Where(t => t.IsSubclassOf(typeof(VOpcode)))
+			                                 .Select(Activator.CreateInstance)
+			                                 .Cast<VOpcode>()
+			                                 .Where(t => IsUsed(_context.HeadChunk, t))
+			                                 .ToList();
+
+			
+			if (settings.Mutate)
+			{
+				List<OpMutated> muts = GenerateMutations(virtuals).Take(settings.MaxMutations).ToList();
+				
+				Console.WriteLine("Created " + muts.Count + " mutations.");
+				
+				HashSet<OpMutated> used = new HashSet<OpMutated>();
+				FoldMutations(muts, used, _context.HeadChunk);
+				
+				Console.WriteLine("Used " + used.Count + " mutations.");
+				
+				virtuals.AddRange(used);
+			}
+			
+			if (settings.SuperOperators)
+			{
+				int folded = 0;
+				
+				var megaOperators = GenerateSuperOperators(_context.HeadChunk, 80, 60).OrderBy(t => r.Next())
+					.Take(settings.MaxMegaSuperOperators).ToList();
+				
+				Console.WriteLine("Created " + megaOperators.Count + " mega super operators.");
+				
+				// super operator 是把子指令的 handler 直接拼在一起的，指令流里存的是
+				// super operator 自己的操作数，所以子指令不能做寄存器置换
+				foreach (OpSuperOperator so in megaOperators)
+					foreach (VOpcode sub in so.SubOpcodes)
+						sub.NoPermute = true;
+
+				virtuals.AddRange(megaOperators);
+				
+				FoldAdditionalSuperOperators(_context.HeadChunk, megaOperators, ref folded);
+				
+				var miniOperators = GenerateSuperOperators(_context.HeadChunk, 10).OrderBy(t => r.Next())
+					.Take(settings.MaxMiniSuperOperators).ToList();
+				
+				Console.WriteLine("Created " + miniOperators.Count + " mini super operators.");
+				
+				foreach (OpSuperOperator so in miniOperators)
+					foreach (VOpcode sub in so.SubOpcodes)
+						sub.NoPermute = true;
+
+				virtuals.AddRange(miniOperators);
+				
+				FoldAdditionalSuperOperators(_context.HeadChunk, miniOperators, ref folded);
+				
+				Console.WriteLine("Folded " + folded + " instructions into super operators.");
+			}
+			
+			virtuals.Shuffle();
+			
+			for (int i = 0; i < virtuals.Count; i++)
+				virtuals[i].VIndex = i;
+
+			// 随机、不重复的 16 位 ID：指令流里不再出现 0..N-1 这种连续编号
+			List<int> idPool = Enumerable.Range(0, 65536).OrderBy(o => r.Next()).Take(virtuals.Count).ToList();
+			_context.OpcodeIds = new int[virtuals.Count];
+			for (int i = 0; i < virtuals.Count; i++)
+				_context.OpcodeIds[i] = idPool[i];
+
+			// 先定下本轮种子：常量池流加密的初始状态由它派生，序列化时就要用
+			// 状态号置换：state=(id*mul+add)%65536，mul 取奇数保证双射
+			_context.StateMul = r.Next(0, 32768) * 2 + 1;
+			_context.StateAdd = r.Next(0, 65536);
+			_context.PosMul   = r.Next(0, 32768) * 2 + 1;
+			_context.PosAdd   = r.Next(0, 65536);
+
+			_context.PaySeed = SeedOverride = MakeSeed();
+
+			string vm = "";
+
+			byte[] bs = new Serializer(_context, settings).SerializeLChunk(_context.HeadChunk);
+			
+			vm += @"
+local Byte         = string.byte;
+local Char         = string.char;
+local Sub          = string.sub;
+local Concat       = table.concat;
+local Insert       = table.insert;
+local LDExp        = math.ldexp;
+local GetFEnv      = getfenv or function() return _ENV end;
+local Setmetatable = setmetatable;
+local Select       = select;
+
+local Unpack = unpack or table.unpack;
+local ToNumber = tonumber;";
+
+			if (settings.BytecodeCompress)
+			{
+				vm += PayloadWatermarkDefs
+					+ "local function decompress(b)local S=Sub(b,1," + SeedLength + ")b=Sub(b," + (SeedLength + 1) + ");"
+					+ "local P={}for c=33,126 do if c~=34 and c~=39 and c~=63 and c~=91 and c~=92 and c~=93 then P[#P+1]=Char(c)end end;"
+					+ "local s=0 for k=1,#S do s=(s*31+Byte(S,k))%2147483647 end if s==0 then s=1 end;"
+					+ "local function nx()local hh=math.floor(s/127773)local ll=s-hh*127773 s=16807*ll-2836*hh if s<0 then s=s+2147483647 end return s end;"
+					+ "for i=#P,2,-1 do local j=nx()%(i)+1 local t=P[i] P[i]=P[j] P[j]=t end;"
+					+ "local A=Concat(P,'',1,85)local V={}for h=0,84 do local x=(h+1)%85 V[Sub(A,x+1,x+1)]=h end;"
+					+ "local W=" + PayloadWatermarkLua + " local p=string.find(b,'" + PayloadMask + "',1,true)"
+					+ "if p then b=Sub(b,1,p-1)..W..Sub(b,p+6)b=Sub(b,1,p-1)..Sub(b,p+#W)end;"
+					+ "local t={}local i=1;while i<=#b do local v=0;for h=i,i+4 do v=v*85+V[Sub(b,h,h)]end;i=i+5;"
+					+ "t[#t+1]=Char(math.floor(v/16777216)%256)t[#t+1]=Char(math.floor(v/65536)%256)"
+					+ "t[#t+1]=Char(math.floor(v/256)%256)t[#t+1]=Char(v%256)end;"
+					+ "local q=Concat(t);local L=Byte(q,1)*16777216+Byte(q,2)*65536+Byte(q,3)*256+Byte(q,4);q=Sub(q,5,L+4);"
+					+ "local c,d,e='','',{}local f=256;local g={}for h=0,f-1 do g[h]=Char(h)end;i=1;"
+					+ "local function k()local l=Byte(q,i)i=i+1;local m=0;for h=i,i+l-1 do m=m*256+Byte(q,h)end i=i+l;return m end;"
+					+ "c=Char(k())e[1]=c;while i<#q do local n=k()if g[n]then d=g[n]else d=c..Sub(c, 1,1)end;g[f]=c..Sub(d, 1,1)"
+					+ "e[#e+1],c,f=d,d,f+1 end;return Concat(e),S end;";
+				vm += "local ByteString,PaySeed=decompress('" + CompressedToString(Compress(bs)) + "');\n";
+			}
+			else
+			{
+				vm += "ByteString='";
+
+				StringBuilder sb = new StringBuilder();
+				foreach (byte b in bs)
+				{
+					sb.Append('\\');
+					sb.Append(b);
+				}
+
+				vm += sb + "';\nlocal PaySeed='" + _context.PaySeed + "';\n";
+			}
+
+			int maxConstants = 0;
+
+			void ComputeConstants(Chunk c)
+			{
+				if (c.Constants.Count > maxConstants)
+					maxConstants = c.Constants.Count;
+				
+				foreach (Chunk _c in c.Functions)
+					ComputeConstants(_c);
+			}
+			
+			ComputeConstants(_context.HeadChunk);
+
+			vm += VMStrings.VMP1
+				.Replace("XOR_KEY", _context.PrimaryXorKey.ToString())
+				.Replace("CONST_BOOL", _context.ConstantMapping[1].ToString())
+				.Replace("CONST_FLOAT", _context.ConstantMapping[2].ToString())
+				.Replace("CONST_STRING", _context.ConstantMapping[3].ToString());
+			
+			for (int i = 0; i < (int) ChunkStep.StepCount; i++)
+			{
+				switch (_context.ChunkSteps[i])
+				{
+					case ChunkStep.ParameterCount:
+						vm += "Chunk[3] = gBits8();";
+						break;
+					case ChunkStep.Instructions:
+						vm +=
+							$@"for Idx=1,gBits32() do 
+									local Descriptor = gBits8();
+									if (gBit(Descriptor, 1, 1) == 0) then
+										local Type = gBit(Descriptor, 2, 3);
+										local Mask = gBit(Descriptor, 4, 6);
+										
+										local Inst=
+										{{
+											gBits16(),
+											nil,
+											nil,
+											nil
+										}};
+	
+										-- 流里存的是「状态号 + 位置噪声」，先还原成状态号
+										Inst[OP_ENUM] = (Inst[OP_ENUM] - ((Idx * STATE_PM + STATE_PA) % 65536)) % 65536;
+										-- 字段顺序由状态号决定，和编码端一致
+										local Id = Inst[OP_ENUM];
+										local Ord = ORD[Id % 6 + 1];
+										local N;
+	
+										if (Type == 0) then 
+											for N=1,3 do Inst[Ord[N]] = gBits16() end
+										elseif(Type==1) then 
+											if (Id % 2) == 0 then Inst[OP_A]=gBits16() Inst[OP_B]=gBits32()
+											else Inst[OP_B]=gBits32() Inst[OP_A]=gBits16() end
+										elseif(Type==2) then 
+											if (Id % 2) == 0 then Inst[OP_A]=gBits16() Inst[OP_B]=gBits32() - (2 ^ 16)
+											else Inst[OP_B]=gBits32() - (2 ^ 16) Inst[OP_A]=gBits16() end
+										elseif(Type==3) then 
+											for N=1,3 do local S=Ord[N]
+												if S == OP_B then Inst[OP_B]=gBits32() - (2 ^ 16) else Inst[S]=gBits16() end
+											end
+										end;
+	
+										if (gBit(Mask, 1, 1) == 1) then Inst[OP_A] = Consts[Inst[OP_A]] end
+										if (gBit(Mask, 2, 2) == 1) then Inst[OP_B] = Consts[Inst[OP_B]] end
+										if (gBit(Mask, 3, 3) == 1) then Inst[OP_C] = Consts[Inst[OP_C]] end
+										
+										Instrs[Idx] = Inst;
+									end
+								end;";
+						break;
+					case ChunkStep.Functions:
+						vm += "for Idx=1,gBits32() do Functions[Idx-1]=Deserialize();end;";
+						break;
+					case ChunkStep.LineInfo:
+						if (settings.PreserveLineInfo)
+							vm += "for Idx=1,gBits32() do Lines[Idx]=gBits32();end;";
+						break;
+				}
+			}
+
+			vm += "return Chunk;end;";
+			vm += settings.PreserveLineInfo ? VMStrings.VMP2_LI : VMStrings.VMP2;
+
+			int maxFunc = 0;
+
+			void ComputeFuncs(Chunk c)
+			{
+				if (c.Functions.Count > maxFunc)
+					maxFunc = c.Functions.Count;
+				
+				foreach (Chunk _c in c.Functions)
+					ComputeFuncs(_c);
+			}
+			
+			ComputeFuncs(_context.HeadChunk);
+
+			int maxInstrs = 0;
+
+			void ComputeInstrs(Chunk c)
+			{
+				if (c.Instructions.Count > maxInstrs)
+					maxInstrs = c.Instructions.Count;
+				
+				foreach (Chunk _c in c.Functions)
+					ComputeInstrs(_c);
+			}
+			
+			ComputeInstrs(_context.HeadChunk);
+			
+			// 死叶子预算：整棵树的假分支总数上限，防止产物无节制膨胀
+			int deadBudget = 36;
+
+			string Handler(int idx) => virtuals[idx].GetObfuscated(_context);
+
+			// 常量一律用十六进制写：大小写、位宽、前导零随机，不出现任何加减乘除
+			string Num(int v)
+			{
+				switch (r.Next(8))
+				{
+					case 0: return "0x" + v.ToString("X");
+					case 1: return "0x" + v.ToString("X4");
+					case 2: return "0x00" + v.ToString("X4");
+					case 3: return "0x" + v.ToString("X6");
+					case 4: return "0x" + v.ToString("x");
+					case 5: return "0x000" + v.ToString("X4");
+					case 6: return v.ToString();
+					default: return "0x" + v.ToString("X");
+				}
+			}
+
+			// 一对不同的随机常量（A > B），代替固定的 0x1 / 0x0，
+			// and/or 取值后再比，既等价又看不出套路
+			void Pair(out int hi, out int lo)
+			{
+				hi = r.Next(1, 65536);
+				do { lo = r.Next(1, 65536); } while (lo == hi);
+				if (lo > hi) { int tmp = hi; hi = lo; lo = tmp; }
+			}
+
+			// 恒假条件：和真条件同一套外形（十六进制、and/or 取值、math、not），
+			// 但互斥比较、max<min、恒假子式这些性质决定了它永远不成立；
+			// 全程不用加减乘除。
+			string Impossible()
+			{
+				int a = r.Next(0, 65536);
+				string A = Num(a);
+				Pair(out int hi, out int lo);
+				string h = Num(hi), l = Num(lo), h2 = Num(hi);
+
+				switch (r.Next(8))
+				{
+					case 0: return $"((Enum<{A}) and ({A}<Enum))";
+					case 1: return $"not ((Enum<={A}) or ({A}<=Enum))";
+					case 2: return $"((Enum>{A}) and (Enum<={A}))";
+					case 3: return $"((Enum~=Enum) and {h} or {l})>{h2}";
+					case 4: return $"(Enum~=Enum) and (Enum<={A})";
+					case 5: return $"math.max(Enum,{A})<math.min(Enum,{A})";
+					case 6: return $"((Enum<={A})==((Enum>{A}) and {h} or {l}))";
+					default: return $"((Enum=={A}) and (Enum~={A}))";
+				}
+			}
+
+			// 真条件：同样的怪写法，等价于 Enum<=T / Enum>T / Enum==T
+			string Cond(string op, int threshold)
+			{
+				string t1 = Num(threshold), t2 = Num(threshold), t3 = Num(threshold);
+				Pair(out int hi, out int lo);
+				string a = Num(hi), a2 = Num(hi), b = Num(lo), b2 = Num(lo);
+
+				if (op == "<=")
+				{
+					switch (r.Next(11))
+					{
+						case 0: return $"((Enum<={t1}) and {a} or {b})=={a2}";
+						case 1: return $"((not (Enum<={t1})) and {a} or {b})<{a2}";
+						case 2: return $"((Enum<={t1}) and Enum or {t2})==Enum";
+						case 3: return $"((Enum<={t1}) and {a} or {b})>{b2}";
+						case 4: return $"math.max(Enum,{t1})=={t2}";
+						case 5: return $"math.min(Enum,{t1})==Enum";
+						case 6: return $"((Enum<={t1}) and (Enum<=Enum)) or (Enum~=Enum)";
+						case 7: return $"not((Enum>{t1}) and ({t2}>={t3}))";
+						case 8: return $"((Enum>{t1}) and {a} or {b})<=((Enum<={t2}) and {a2} or {b2})";
+						case 9: return $"({t1}>=Enum)==((({a})~=({b2})) or (Enum~=Enum))";
+						default: return $"((Enum<={t1}) and {a} or {b})==select(0x1,{a2},{b2})";
+					}
+				}
+
+				if (op == ">")
+				{
+					switch (r.Next(8))
+					{
+						case 0: return $"((Enum>{t1}) and {a} or {b})=={a2}";
+						case 1: return $"((Enum<={t1}) and {a} or {b})=={b2}";
+						case 2: return $"(Enum~={t1})and(Enum>{t2})";
+						case 3: return $"((Enum>={t1}) and (Enum~={t2})) and (Enum>={t3})";
+						case 4: return $"(math.max(Enum,{t1})==Enum) and (Enum~={t2})";
+						case 5: return $"((Enum<={t1}) and {a} or {b})<((Enum>{t2}) and {a2} or {b2})";
+						case 6: return $"math.min(Enum,{t1})<Enum";
+						default: return $"not((Enum<={t1}) and ({t2}>={t3}))";
+					}
+				}
+
+				switch (r.Next(6))
+				{
+					case 0: return $"((Enum=={t1}) and {a} or {b})=={a2}";
+					case 1: return $"math.max(Enum,{t1})==math.min(Enum,{t2})";
+					case 2: return $"not((Enum~={t1}) and (Enum>=Enum))";
+					case 3: return $"((Enum<={t1}) and Enum or {t2})==Enum and (Enum>={t3})";
+					case 4: return $"(Enum~={t1})==(Enum~=Enum)";
+					default: return $"not ((Enum<{t1}) or ({t2}<Enum))";
+				}
+			}
+
+			// 死叶子：真 handler 的副本，只有那个恒假条件命中才会执行
+			string DeadLeaf()
+			{
+				if (deadBudget <= 0 || r.Next(100) >= 42)
+					return "";
+
+				deadBudget--;
+
+				// 三种形态，但每个分支都必须挂在一个恒假条件下面：
+				// 只要有一个分支能在守卫为假时执行，那就不是死叶子了
+				switch (r.Next(3))
+				{
+					case 0:
+						return $"if {Impossible()} then {Handler(r.Next(virtuals.Count))} end;";
+					case 1:
+						return $"if {Impossible()} then {Handler(r.Next(virtuals.Count))} elseif {Impossible()} then {Handler(r.Next(virtuals.Count))} end;";
+					default:
+						return $"if {Impossible()} then if {Impossible()} then {Handler(r.Next(virtuals.Count))} else {Handler(r.Next(virtuals.Count))} end; end;";
+				}
+			}
+
+			string GetStr(List<int> opcodes)
+			{
+				// opcode 现在是随机 ID，分派树必须按 ID 排序
+				opcodes = opcodes.OrderBy(o => _context.StateOf(_context.OpcodeIds[o])).ToList();
+
+				if (opcodes.Count == 1)
+					return Handler(opcodes[0]);
+
+				if (opcodes.Count == 2)
+				{
+					int lo = _context.StateOf(_context.OpcodeIds[opcodes[0]]);
+
+					// 两种形态随机：先比相等，或者先比大小
+					return r.Next(2) == 0
+						? $"if {Cond("==", lo)} then {DeadLeaf()}{Handler(opcodes[0])} else {DeadLeaf()}{Handler(opcodes[1])} end;"
+						: $"if {Cond(">", lo)} then {DeadLeaf()}{Handler(opcodes[1])} else {DeadLeaf()}{Handler(opcodes[0])} end;";
+				}
+
+				// 切分点在中点附近随机，左右两半都还在 ID 序上连续，
+				// 阈值取左半段最大 ID，二分性质不变
+				int slack = Math.Max(1, opcodes.Count / 5);
+				int split = Math.Clamp(opcodes.Count / 2 + r.Next(-slack, slack + 1), 1, opcodes.Count - 1);
+
+				List<int> left = opcodes.Take(split).ToList();
+				List<int> right = opcodes.Skip(split).ToList();
+
+				int threshold = _context.StateOf(_context.OpcodeIds[left[left.Count - 1]]);
+
+				// 左小右大 或 右大左小 两种写法随机（都是等价的正/反条件）
+				return r.Next(2) == 0
+					? $"if {Cond(">", threshold)} then {DeadLeaf()}{GetStr(right)} else {DeadLeaf()}{GetStr(left)} end;"
+					: $"if {Cond("<=", threshold)} then {DeadLeaf()}{GetStr(left)} else {DeadLeaf()}{GetStr(right)} end;";
+			}
+
+			vm += GetStr(Enumerable.Range(0, virtuals.Count).ToList());
+			vm += settings.PreserveLineInfo ? VMStrings.VMP3_LI : VMStrings.VMP3;
+
+			vm = vm.Replace("OP_ENUM", "1")
+				.Replace("OP_A", "2")
+				.Replace("OP_B", "3")
+				.Replace("OP_C", "4")
+				// 变异副本用的物理槽占位符（必须在上面三个之后替换）
+				.Replace("OP__A", "2")
+				.Replace("OP__B", "3")
+				.Replace("OP__C", "4")
+				.Replace("STATE_PM", _context.PosMul.ToString())
+				.Replace("STATE_PA", _context.PosAdd.ToString());
+
+			
+			return vm;
+		}
+	}
+}

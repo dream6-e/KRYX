@@ -1,0 +1,42 @@
+# 混淆示例
+
+`demo.lua` → `demo.obf.lua`，由仓库里的 IronBrew2（.NET 8）+ darklua 生成。
+
+```bash
+bash scripts/setup-dotnet8.sh                  # 一次性：装 .NET 8.0.428
+bash scripts/build-ikrx.sh                     # 解包 + 构建（内部会装好 /usr/bin/luac、/usr/bin/darklua）
+bash scripts/run-ikrx.sh sample/demo.lua sample/demo.obf.lua
+```
+
+## 对比
+
+| | 文件 | 大小 |
+|---|---|---|
+| 源码 | `demo.lua` | 1,212 字节 |
+| 混淆产物 | `demo.obf.lua` | 约 5.9 万字节（分派树含随机死叶子、壳内代码做了控制流平坦化，每次略有浮动） |
+
+两边的输出逐字节一致：
+
+```console
+$ IKRX/toolchains/bin/lua5.1 sample/demo.lua
+KRYX Sample v1.0.0
+counter:        11      16      17
+sum:    15
+join:   alpha-beta-gamma
+squares:        1,4,9,16,25
+sentence:       the quick brown fox
+done
+
+$ IKRX/toolchains/bin/lua5.1 sample/demo.obf.lua
+（同上，逐字节一致）
+```
+
+`demo.lua` 特意覆盖了字符串常量、闭包、可变参数（`select`）、表拼接、数值循环、
+`ipairs` 遍历、`string.format` / `gsub` 等常见写法，用来验证常量加密与 VM 生成没有破坏语义。
+
+payload 是一串 base85 字符（自定义 85 字符表、+1 偏移），中间嵌一个显示成 `??????` 的水印，
+运行时才换回 `ɯ` 并解码；产物正文是**单行**（去掉换行与冗余空白），变量与 VM 内部函数名全部重命名；
+只剩 `string`/`table`/`bit`/`getfenv`/`_ENV` 这类必须按名调用的标准库符号。
+
+> 产物体积变大是 IronBrew2 的正常代价：它把字节码重写成自己的 VM 指令，再叠一层字符串解密，
+> 并把 VM 自身的源码整段平坦化成状态机，所以小文件膨胀率很高；文件越大，膨胀率越低。
