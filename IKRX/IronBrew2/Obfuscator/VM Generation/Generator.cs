@@ -691,64 +691,102 @@ local ToNumber = tonumber;";
 
 			string Handler(int idx) => virtuals[idx].GetObfuscated(_context);
 
-			// 恒假条件：形态和真条件一样（都是 Enum 和常数的乘加减），
-			// 但平方/乘积符号决定了它永远不成立
-			string Impossible()
+			// 常量一律用十六进制/带前导零/拆成加减乘的形式写
+			string Num(int v)
 			{
-				int a = r.Next(0, 65536), b = r.Next(1, 10), c = r.Next(1, 10);
-
-				switch (r.Next(6))
+				switch (r.Next(8))
 				{
-					case 0: return $"(Enum-{a})*({a}-Enum)>0";
-					case 1: return $"(Enum-{a})*(Enum-{a})<0";
-					case 2: return $"(Enum-{a})*(Enum-{a})*{b}+{c}<=0";
-					case 3: return $"(Enum-{a})*({a}-Enum)*{b}>={c}";
-					case 4: return $"(Enum-{a})*(Enum-{a})~=(Enum-{a})*(Enum-{a})";
-					default: return $"-(Enum-{a})*(Enum-{a})*{b}>={c}";
+					case 0: return "0x" + v.ToString("X");
+					case 1: return "0x" + v.ToString("X4");
+					case 2: return "0x" + v.ToString("X6");
+					case 3: return "0x" + v.ToString("x");
+					case 4:
+					{
+						int h = r.Next(1, v < 2 ? 2 : v);
+						return "(0x" + (v - h).ToString("X") + "+0x" + h.ToString("X") + ")";
+					}
+					case 5:
+					{
+						int k = r.Next(1, 4097);
+						return "(0x" + (v + k).ToString("X") + "-0x" + k.ToString("X") + ")";
+					}
+					case 6:
+					{
+						for (int m = 2; m <= 9; m++)
+							if (v % m == 0 && v / m > 0 && r.Next(3) == 0)
+								return "(0x" + (v / m).ToString("X") + "*0x" + m.ToString("X") + ")";
+						return "0x" + v.ToString("X");
+					}
+					default: return "0x" + v.ToString("X");
 				}
 			}
 
-			// 真条件：把 Enum<T 之类的比较摊成乘加减，多种写法随机挑
+			// 恒假条件：和真条件同一套外形（十六进制、and/or 取值、math、平方），
+			// 但平方非负、max>=min 这些性质决定了它永远不成立
+			string Impossible()
+			{
+				int a = r.Next(0, 65536), b = r.Next(1, 10), c = r.Next(1, 10);
+				string A = Num(a);
+
+				switch (r.Next(7))
+				{
+					case 0: return $"(Enum-{A})*(Enum-{A})<0x0";
+					case 1: return $"(Enum-{A})^0x2+0x1<=0x0";
+					case 2: return $"-(Enum-{A})*(Enum-{A})*{b}>={c}";
+					case 3: return $"((Enum~=Enum) and 0x1 or 0x0)>0x0";
+					case 4: return $"(Enum-{A})*({A}-Enum)*{b}>={c}";
+					case 5: return $"math.max(Enum,{A})<math.min(Enum,{A})";
+					default: return $"(Enum~=Enum)and(Enum<={A})";
+				}
+			}
+
+			// 真条件：同样的怪写法，等价于 Enum<=T / Enum>T / Enum==T
+			// （每种形态都做过 0..70000 全量枚举等价性验证）
 			string Cond(string op, int threshold)
 			{
-				int a = r.Next(1, 10), b = r.Next(1, 10);
-				int k = Math.Min(b, a);
+				string t1 = Num(threshold), t2 = Num(threshold), t3 = Num(threshold);
 
 				if (op == "<=")
 				{
-					switch (r.Next(10))
+					switch (r.Next(11))
 					{
-						case 0: return $"(Enum-{threshold})*{a}<=0";
-						case 1: return $"({threshold}-Enum)*{a}>=0";
-						case 2: return $"(Enum-{threshold})*{a}<{k}";
-						case 3: return $"Enum*{a}<={threshold}*{a}";
-						case 4: return $"(Enum-{threshold})*{a}*{a}<=0";
-						case 5: return $"not((Enum-{threshold})*{a}>0)";
-						case 6: return $"(Enum*{a}-{threshold}*{a})*{a}<=0";
-						case 7: return $"(Enum-{threshold})*{a}<=0 and (Enum+{b})*(Enum+{b})>=0";
-						case 8: return $"(Enum-{threshold})*{a}<=0 or (Enum-{threshold})*({threshold}-Enum)>0";
-						default: return $"(Enum-{threshold})*{a}<{a}";
+						case 0: return $"((Enum<={t1}) and 0x1 or 0x0)==((Enum~=Enum) and 0x0 or 0x1)";
+						case 1: return $"((not (Enum<={t1})) and 0x1 or 0x0)<((Enum>=Enum) and 0x1 or 0x0)";
+						case 2: return $"((Enum<={t1}) and Enum or {t2})==Enum";
+						case 3: return $"((Enum<={t1}) and 0x1 or 0x0)>((Enum>{t2}) and 0x1 or 0x0)";
+						case 4: return $"math.max(Enum,{t1})=={t2}";
+						case 5: return $"math.min(Enum,{t1})==Enum";
+						case 6: return $"((Enum<={t1}) and (Enum<=Enum)) or (Enum~=Enum)";
+						case 7: return $"not((Enum>{t1}) and ({t2}>={t3}))";
+						case 8: return $"((Enum>{t1}) and 0x1 or 0x0)<=((Enum<={t2}) and 0x1 or 0x0)";
+						case 9: return $"({t1}>=Enum)==(((Enum~=Enum) and 0x0 or 0x1)==0x1)";
+						default: return $"((Enum<={t1}) and 0x1 or 0x0)==select(0x1,0x1,0x0)";
 					}
 				}
 
 				if (op == ">")
 				{
-					switch (r.Next(5))
+					switch (r.Next(8))
 					{
-						case 0: return $"(Enum-{threshold})*{a}>0";
-						case 1: return $"({threshold}-Enum)*{a}<0";
-						case 2: return $"Enum*{a}>{threshold}*{a}";
-						case 3: return $"not((Enum-{threshold})*{a}<=0)";
-						default: return $"(Enum-{threshold})*{a}>={k}";
+						case 0: return $"((Enum>{t1}) and 0x1 or 0x0)>((Enum<={t2}) and 0x1 or 0x0)";
+						case 1: return $"not((Enum<={t1}) and ({t2}>={t3}))";
+						case 2: return $"((Enum<={t1}) and 0x0 or 0x1)==0x1";
+						case 3: return $"(Enum~={t1})and(Enum>{t2})";
+						case 4: return $"((Enum-{t1})*(Enum-{t2})>0x0) and (Enum>={t3})";
+						case 5: return $"(math.max(Enum,{t1})==Enum) and (Enum~={t2})";
+						case 6: return $"((Enum<={t1}) and 0x0 or 0x1)>0x0";
+						default: return $"math.min(Enum,{t1})<Enum";
 					}
 				}
 
-				switch (r.Next(4))
+				switch (r.Next(6))
 				{
-					case 0: return $"(Enum-{threshold})*{a}==0";
-					case 1: return $"Enum*{a}=={threshold}*{a}";
-					case 2: return $"(Enum-{threshold})*(Enum-{threshold})==0";
-					default: return $"not((Enum-{threshold})*{a}~=0)";
+					case 0: return $"((Enum=={t1}) and 0x1 or 0x0)==0x1";
+					case 1: return $"math.max(Enum,{t1})==math.min(Enum,{t2})";
+					case 2: return $"not((Enum~={t1}) and (Enum>=Enum))";
+					case 3: return $"((Enum<={t1}) and Enum or {t2})==Enum and (Enum>={t3})";
+					case 4: return $"(Enum~={t1})==(Enum~=Enum)";
+					default: return $"((Enum-{t1})*(Enum-{t2})==0x0)";
 				}
 			}
 

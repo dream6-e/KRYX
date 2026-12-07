@@ -226,35 +226,56 @@ VM 生成的产物里，序列化后的字节码先被 LZW 压缩，再编码成
 实测：`PASS=19 / PASS*=1 / KNOWN=2 / FAIL=0`（22 用例）；12 条微测试（比较、`if`、`while`、`repeat`、
 `for`、表、闭包、字符串方法）全过；`sample/demo.obf.lua` 23,620 字节，输出与源码逐字节一致。
 
-### 3.5.4 分派树：算术化条件 + 同形死叶子
+### 3.5.4 分派树：怪条件 + 同形死叶子
 
-原来的分派是「按 ID 排序后二分，`if Enum <= 常量 then … else … end`」——结构太规整，反编译的人顺着
-「左小右大」就能把每个 ID 对回具体 handler。现在改成：
+原来的分派是「按 ID 排序后二分，`if Enum <= 常量 then … else … end`」——结构太规整，
+顺着「左小右大」就能把每个 ID 对回具体 handler。现在：
 
 | | 原来 | 现在 |
 |---|---|---|
-| 切分点 | 死板的 `Count/2` | 中点 ±20% 随机（30%~70%），树的形状每次都不一样 |
-| 比较写法 | `Enum <= 常量` | 10 种等价写法随机：`(Enum-T)*a<=0`、`(T-Enum)*a>=0`、`(Enum*T)*a` 相减、`Enum*a<=T*a`、`(Enum-T)*a*a<=0`、`(Enum-T)*a<k`、`not((Enum-T)*a>0)`、带恒真 / 恒假后缀的 `and` / `or` 组合…… |
-| 等值判定 | `Enum == 常量` | `(Enum-T)*a==0`、`Enum*a==T*a`、`(Enum-T)²==0`、`not((Enum-T)*a~=0)` |
-| 叶子 | 全是真 handler | 掺入死叶子，形态与真 handler **完全一样**（直接复制某个 handler 的代码） |
+| 切分点 | 死板的 `Count/2` | 中点 ±20% 随机，树形每次不同 |
+| 常量写法 | 十进制 | 十六进制，随机带前导零（`0x0097BF`）、拆成 `(0x3EF9-0x669)` / `(0x1E7B+0x99F5)` / `(0x12A7*0x8)` |
+| 比较写法 | `Enum <= 常量` | 25 种怪写法随机挑，见下 |
+| 叶子 | 全是真 handler | 掺死叶子，代码与真 handler **完全一样** |
 
-死叶子的守卫是**恒假但看起来像真运算**的表达式，例如：
+`<=` 的几种样子（全部等价于 `Enum <= T`）：
 
+```lua
+((Enum<=T) and 0x1 or 0x0)==((Enum~=Enum) and 0x0 or 0x1)   -- and/or 取 0/1 再比
+((not (Enum<=T)) and 0x1 or 0x0)<((Enum>=Enum) and 0x1 or 0x0)
+((Enum<=T) and Enum or T)==Enum                              -- 夹逼
+math.max(Enum,T)==T          math.min(Enum,T)==Enum
+((Enum<=T) and (Enum<=Enum)) or (Enum~=Enum)
+not((Enum>T) and (T>=T))
+((Enum>T) and 0x1 or 0x0)<=((Enum<=T) and 0x1 or 0x0)
+(T>=Enum)==(((Enum~=Enum) and 0x0 or 0x1)==0x1)
+((Enum<=T) and 0x1 or 0x0)==select(0x1,0x1,0x0)
 ```
-(Enum-A)*(A-Enum)>0          -- 乘积恒 ≤0
-(Enum-A)*(Enum-A)<0          -- 平方恒 ≥0
-(Enum-A)*(Enum-A)*B+C<=0     -- 平方×正数+正数 恒 >0
--(Enum-A)*(Enum-A)*B>=C
-(Enum-A)*(Enum-A)~=(Enum-A)*(Enum-A)
+
+`>` / `==` 各有 8 / 6 种同风格写法（`math.max(Enum,T)==Enum and (Enum~=T)`、
+`(Enum~=T)==(Enum~=Enum)`、`math.max(Enum,T)==math.min(Enum,T)` …）。
+
+死叶子的守卫同样是这一套外形，只是**恒假**：
+
+```lua
+(Enum-A)*(Enum-A)<0x0            (Enum-A)^0x2+0x1<=0x0
+-(Enum-A)*(Enum-A)*B>=C          (Enum-A)*(A-Enum)*B>=C
+((Enum~=Enum) and 0x1 or 0x0)>0x0   math.max(Enum,A)<math.min(Enum,A)
+(Enum~=Enum)and(Enum<=A)
 ```
 
-常量 A 取 0…65535（和真 opcode ID 同一取值范围），所以「A 是不是个假常量」也看不出来。
-整棵树里死叶子上限 36 个，产物 `demo.obf.lua` 23,620 → 约 3.2 万字节（每次随机略有浮动）。
+A 取 0…65535（与真 opcode ID 同域），整棵树死叶子上限 36 个；`demo.obf.lua` 由此前的 2.36 万
+涨到约 3.4 万字节。
 
-**踩过的坑**：死叶子最初写成 `if 恒假 then H1 else H2 end` —— 守卫为假时 **else 分支的 H2 会真的执行**，
-于是每条指令都多跑一个 handler，指令流直接错位（表现为 `attempt to compare nil with number` 这类随机报错）。
-现在三种形态都保证每个分支都挂在恒假条件下面：
-`if g then H end` / `if g1 then H1 elseif g2 then H2 end` / `if g1 then if g2 then H1 else H2 end end`。
+**两个坑**（都踩过）：
+
+1. `if 恒假 then H1 else H2 end` 的 **else 分支会真的执行**，等于每条指令多跑一个 handler、
+   指令流直接错位。现在三种死叶形态都保证每个分支都挂在恒假条件下面。
+2. `Num()` 会生成 `0x3EF9-0x669` 这种常量，插进 `(Enum-A)` 里就变成 `Enum-0x3EF9-0x669`——
+   `+`/`-` 左结合把式子拆开了，守卫于是「恒假」失效（实测 3.8 万个值命中）。现在这类常量一律带括号。
+
+校验方式是把它当编译器问题处理：让生成器把整棵树 dump 出来（叶子换成 `R=idx`、死叶子换成计数），
+再用 Lua 跑 0…65535 全量，逐个节点核对「真值集 ∩ 全部 ID == 该分支的叶子集合」、死叶子 0 命中。
 
 验证：22 用例 `PASS=19 / PASS*=1 / KNOWN=2 / FAIL=0`；12 条微测试全过；`sample/demo.obf.lua` 输出与源码逐字节一致；
 `IKRX.zip` 干净解包重建后同样一致。
