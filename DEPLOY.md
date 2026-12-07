@@ -100,7 +100,15 @@ string OS = Environment.OSVersion.Platform == PlatformID.Unix ? "/usr/bin/" : ""
 | 位置 | 阶段 | 命令（Unix） | 规则 |
 |---|---|---|---|
 | 去注释（`t0.lua`） | 编译前，先把注释里的字符串摘掉 | `darklua process <input> temp/t0.lua --config darklua-strip.json` | `remove_comments` |
-| 压缩（`t3.lua`） | 生成 VM 之后，最终产物压缩 | `darklua process temp/t2.lua temp/t3.lua --config darklua-minify.json --format dense` | `remove_comments` + `remove_spaces` + `rename_variables` |
+| 压缩（`t3.lua`） | 生成 VM 之后，最终产物压缩 | `darklua process temp/t2.lua temp/t3.lua --config darklua-minify.json` | `remove_comments` + `remove_spaces` + `rename_variables{include_functions:true}` + `generator{dense, column_span:1000000}` |
+
+> **两个必须写在配置里的参数**（踩过的坑）：
+> 1. `generator.column_span` —— 命令行 `--format dense` 会把 column_span 重置回默认的 **80**，
+>    产物被折成上百行，看起来"没压干净"。写进配置后 `t3.lua` 是**单行**（除必要空格外无冗余空白）。
+> 2. `rename_variables.include_functions: true` —— 默认不重命名函数名，VM 模板里的
+>    `local function Wrap / Deserialize / gBits32 / gString / decompress` 会原样留在产物里。
+>    打开后这些名字全部变成短标识符，产物里只剩 `string`/`table`/`bit`/`getfenv`/`_ENV`
+>    这类**必须按名调用**的标准库符号和关键字。
 
 两份配置由 `Program.cs` 在 `cwd` 下写成 `darklua-strip.json` / `darklua-minify.json`
 （纯 ASCII，用 Latin-1 写盘，避免 BOM 影响 darklua 解析）。`Lua/Minifier/` 已随替换从
@@ -162,7 +170,7 @@ Used 4 mutations.
 Minifying...
 Watermark...
 Done!
-[run] 产物: /home/user/KRYX/IKRX/Tests/print.obf.lua (9689 字节)
+[run] 产物: /home/user/KRYX/IKRX/Tests/print.obf.lua (9434 字节)
 
 $ IKRX/toolchains/bin/lua5.1 IKRX/Tests/print.lua
 hey gamer

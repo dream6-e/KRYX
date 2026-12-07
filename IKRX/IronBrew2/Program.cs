@@ -155,8 +155,13 @@ namespace IronBrew2
 
 				// 第二遍是真正的压缩：去注释 + 去空白 + 局部变量重命名，输出 dense 格式。
 				string minifyCfg = Path.Combine(path, "darklua-minify.json");
+				// generator 必须写在配置里：命令行的 --format 会把 column_span 重置回默认的 80，
+				// 那样输出会被折成多行，压不干净。include_functions 让 VM 模板里的
+				// local function（Wrap / Deserialize / gBits32 …）一起改名。
 				File.WriteAllText(minifyCfg,
-					"{\"rules\":[\"remove_comments\",\"remove_spaces\",\"rename_variables\"]}", _fuckingLua);
+					"{\"generator\":{\"name\":\"dense\",\"column_span\":1000000}," +
+					"\"rules\":[\"remove_comments\",\"remove_spaces\"," +
+					"{\"rule\":\"rename_variables\",\"include_functions\":true}]}", _fuckingLua);
 
 				Console.WriteLine("Minifying...");
 
@@ -165,7 +170,7 @@ namespace IronBrew2
 					       StartInfo =
 					       {
 						       FileName  = $"{OS}darklua",
-						       Arguments = $"process \"{t2}\" \"{t3}\" --config \"{minifyCfg}\" --format dense",
+						       Arguments = $"process \"{t2}\" \"{t3}\" --config \"{minifyCfg}\"",
 						       UseShellExecute        = false,
 						       RedirectStandardError  = true,
 						       RedirectStandardOutput = true
