@@ -13,7 +13,7 @@ bash scripts/run-ikrx.sh sample/demo.lua sample/demo.obf.lua
 | | 文件 | 大小 |
 |---|---|---|
 | 源码 | `demo.lua` | 1,212 字节 |
-| 混淆产物 | `demo.obf.lua` | 19,338 字节 |
+| 混淆产物 | `demo.obf.lua` | 19,980 字节 |
 
 两边的输出逐字节一致：
 
@@ -34,7 +34,8 @@ $ IKRX/toolchains/bin/lua5.1 sample/demo.obf.lua
 `demo.lua` 特意覆盖了字符串常量、闭包、可变参数（`select`）、表拼接、数值循环、
 `ipairs` 遍历、`string.format` / `gsub` 等常见写法，用来验证常量加密与 VM 生成没有破坏语义。
 
-产物正文是**单行**（去掉换行与冗余空白），变量与 VM 内部函数名全部重命名；
+payload 是一串 base85 字符（自定义 85 字符表、+1 偏移），中间嵌一个显示成 `??????` 的水印，
+运行时才换回 `KRYX85` 并解码；产物正文是**单行**（去掉换行与冗余空白），变量与 VM 内部函数名全部重命名；
 只剩 `string`/`table`/`bit`/`getfenv`/`_ENV` 这类必须按名调用的标准库符号。
 
 > 产物体积变大是 IronBrew2 的正常代价：它把字节码重写成自己的 VM 指令，再叠一层字符串解密，
