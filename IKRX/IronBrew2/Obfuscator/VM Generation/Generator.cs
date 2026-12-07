@@ -170,7 +170,10 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			string payload = sb.ToString();
 			Random rnd = new Random();
 			int pos = payload.Length / 4 + rnd.Next(Math.Max(1, payload.Length / 2));
-			return payload.Substring(0, pos) + PayloadMask + payload.Substring(pos);
+			payload = payload.Substring(0, pos) + PayloadMask + payload.Substring(pos);
+
+			// 开头固定挂一个 IKRX 水印：解码端把它切下来当种子，用来重建 base85 字母表
+			return AlphabetSeedText + payload;
 		}
 
 		public List<OpMutated> GenerateMutations(List<VOpcode> opcodes)
@@ -502,13 +505,14 @@ local ToNumber = tonumber;";
 
 			if (settings.BytecodeCompress)
 			{
-				vm += "local P={}for c=33,126 do if c~=34 and c~=39 and c~=63 and c~=91 and c~=92 and c~=93 then P[#P+1]=Char(c)end end;"
-					+ "local s=0 for k=1,4 do s=(s*31+Byte('" + AlphabetSeedText + "',k))%2147483647 end;"
+				vm += PayloadWatermarkDefs
+					+ "local function decompress(b)local S=Sub(b,1," + AlphabetSeedText.Length + ")b=Sub(b," + (AlphabetSeedText.Length + 1) + ");"
+					+ "local P={}for c=33,126 do if c~=34 and c~=39 and c~=63 and c~=91 and c~=92 and c~=93 then P[#P+1]=Char(c)end end;"
+					+ "local s=0 for k=1,#S do s=(s*31+Byte(S,k))%2147483647 end;"
 					+ "local function nx()local hh=math.floor(s/127773)local ll=s-hh*127773 s=16807*ll-2836*hh if s<0 then s=s+2147483647 end return s end;"
 					+ "for i=#P,2,-1 do local j=nx()%(i)+1 local t=P[i] P[i]=P[j] P[j]=t end;"
 					+ "local A=Concat(P,'',1,85)local V={}for h=0,84 do local x=(h+1)%85 V[Sub(A,x+1,x+1)]=h end;"
-					+ PayloadWatermarkDefs
-					+ "local function decompress(b)local W=" + PayloadWatermarkLua + " local p=b:find('" + PayloadMask + "',1,true)"
+					+ "local W=" + PayloadWatermarkLua + " local p=b:find('" + PayloadMask + "',1,true)"
 					+ "if p then b=Sub(b,1,p-1)..W..Sub(b,p+6)b=Sub(b,1,p-1)..Sub(b,p+#W)end;"
 					+ "local t={}local i=1;while i<=#b do local v=0;for h=i,i+4 do v=v*85+V[Sub(b,h,h)]end;i=i+5;"
 					+ "t[#t+1]=Char(math.floor(v/16777216)%256)t[#t+1]=Char(math.floor(v/65536)%256)"

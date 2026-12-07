@@ -13,7 +13,7 @@ bash scripts/run-ikrx.sh sample/demo.lua sample/demo.obf.lua
 | | 文件 | 大小 |
 |---|---|---|
 | 源码 | `demo.lua` | 1,212 字节 |
-| 混淆产物 | `demo.obf.lua` | 22,375 字节 |
+| 混淆产物 | `demo.obf.lua` | 22,116 字节 |
 
 两边的输出逐字节一致：
 
