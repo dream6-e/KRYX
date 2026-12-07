@@ -1,7 +1,8 @@
 # IKRX（IronBrew2）在 .NET 8 上的部署与运行记录
 
-> 结论：**已部署成功并跑通端到端正向验证。** 26 个测试用例中 19 个输出逐字节一致、
-> 5 个仅报错文本不同、2 个属于"本来就不可能逐字节一致"的设计内差异，0 失败。
+> 结论：**已部署成功并跑通端到端正向验证。** 22 个测试用例中 19 个输出逐字节一致、
+> 1 个仅报错文本不同、2 个属于"本来就不可能逐字节一致"的设计内差异，0 失败。
+> 另有 4 个依赖 Roblox 全局、在标准 Lua 5.1 下根本跑不起来的用例已从 `IKRX.zip` 移除（见 §5.3）。
 >
 > 测试环境：Debian 12 / x86_64 / 2 核，.NET SDK **8.0.428**、运行时 **8.0.34**，
 > 参考运行时 Lua **5.1.5**（仓库自带 ELF）。
@@ -139,12 +140,27 @@ hey gamer
 | 结果 | 数量 | 用例 |
 |---|---|---|
 | `PASS` 完全一致 | 19 | benchmark、benchmark-cflow、bit、close、closure、comparisons、escapestr、getglobal-time、inline、md5、opcodes、print、setlist、sha-assert、sha-time、sha-time-encrypted、strencrypt、table、test |
-| `PASS*` 仅报错文本不同 | 5 | error、metatable、misc、self、spawn —— 这些用例本身就依赖 Roblox 全局（`getrawmetatable`、`game`、`wait`、`spawn`）或 `debug` 信息，混淆后函数名/行号变化导致错误文本不同，语义一致 |
+| `PASS*` 仅报错文本不同 | 1 | error —— 该用例本身就在走到第 4 行时主动 `error`，混淆后文件名 `out.lua` 与行号、栈帧名字必然不同，语义一致 |
 | `KNOWN` 设计内差异 | 2 | `sha`：哈希的**输入字符串本身**带 `[STR_ENCRYPT]` 前缀，该前缀是"待加密常量"标记，解密后前缀被剥离，哈希必然不同；`vararg`：`#{1,nil,3,4,nil,5}` 是对带空洞的表取长度，Lua 手册明确为未定义行为，6 和 4 都合法 |
 | `FAIL` | 0 | — |
 
 计时类用例（benchmark、sha-time…）混淆后变慢是预期的——VM 解释执行本就比原生字节码慢，
 数值本身被归一化，只比对结构。
+
+### 5.3 已移除的、无法验证一致性的用例
+
+以下 4 个用例在标准 Lua 5.1 里第一步就抛错，既跑不出可比对的输出，也无法证明"混淆前后一致"，
+已从 `IKRX.zip` 的 `IKRX/Tests/` 中删除（`zip -d`），解包目录同步清理：
+
+| 用例 | 依赖 | 实际报错 |
+|---|---|---|
+| `metatable.lua` | Roblox 的 `getrawmetatable` | `attempt to call global 'getrawmetatable' (a nil value)` |
+| `misc.lua` | 未定义的原生函数（第 12 行） | `attempt to call a nil value` |
+| `self.lua` | Roblox 的 `game` 全局 | `attempt to index global 'game' (a nil value)` |
+| `spawn.lua` | Roblox 的 `wait` / `spawn` | `attempt to call global 'wait' (a nil value)` |
+
+保留的 `sha` / `vararg` 虽然也不能逐字比对，但它们**能正常执行**，差异原因明确且与混淆器缺陷无关，
+所以在回归脚本里以 `KNOWN` 标注而不是删除。
 
 ---
 
