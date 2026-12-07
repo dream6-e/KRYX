@@ -21,11 +21,33 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 			new[] {1, 2, 0}, new[] {2, 0, 1}, new[] {2, 1, 0}
 		};
 
+		// 常量池流加密的状态（Park–Miller LCG，和 VM 侧完全同构）
+		private long _constState;
+
 		public Serializer(ObfuscationContext context, ObfuscationSettings settings)
 		{
 			_context = context;
 			_settings = settings;
+
+			string seed = context.PaySeed ?? "IKRX0000";
+			foreach (char c in seed)
+				_constState = (_constState * 33 + c) % 2147483647;
+			if (_constState == 0)
+				_constState = 1;
 		}
+
+		// 下一个密钥字节：0..255
+		private byte NextConstKey()
+		{
+			long hi = _constState / 127773;
+			long lo = _constState - hi * 127773;
+			_constState = 16807 * lo - 2836 * hi;
+			if (_constState < 0)
+				_constState += 2147483647;
+			return (byte)(_constState / 8388608);
+		}
+
+
 		
 		public byte[] SerializeLChunk(Chunk chunk, bool factorXor = true)
 		{
@@ -37,6 +59,13 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 					b ^= (byte) (_context.PrimaryXorKey);
 				
 				bytes.Add(b);
+			}
+
+			// 常量字节：先模 256 相减做流加密，再交给 WriteByte 叠原来那层 XOR
+			void WriteConstBytes(byte[] raw)
+			{
+				foreach (byte b in raw)
+					WriteByte((byte)((((b - NextConstKey()) % 256) + 256) % 256));
 			}
 
 			void Write(byte[] b, bool checkEndian = true)
@@ -159,11 +188,16 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 						WriteBool(c.Data);
 						break;
 					case ConstantType.Number:
-						WriteNumber(c.Data);	
+						// double 位模式整段走流加密
+						WriteConstBytes(BitConverter.GetBytes((double)c.Data));
 						break;
 					case ConstantType.String:
-						WriteString(c.Data);
+					{
+						byte[] sb = _fuckingLua.GetBytes((string)c.Data);
+						WriteConstBytes(BitConverter.GetBytes(sb.Length));
+						WriteConstBytes(sb);
 						break;
+					}
 				}
 			}
 			

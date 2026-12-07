@@ -48,6 +48,10 @@ namespace IronBrew2.Obfuscator
 		// 这样指令流里看不到连续的 opcode 编号
 		public int[] OpcodeIds;
 
+		// 本轮 payload 的水印种子（"IKRX" + 4 位随机）：既用来派生 base85 字母表，
+		// 也用来派生常量池的流加密初始状态
+		public string PaySeed;
+
 		public int PrimaryXorKey;
 			
 		public int IXorKey1;

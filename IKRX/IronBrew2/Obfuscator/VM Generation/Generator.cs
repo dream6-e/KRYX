@@ -145,6 +145,9 @@ namespace IronBrew2.Obfuscator.VM_Generation
 		// 最后一次生成的 payload（Program.cs 用它定位要换成长括号的那段字面量）
 		public static string LastPayload;
 
+		// 本轮种子（GenerateVM 先定下来，常量池加密和 base85 都用它）
+		private static string SeedOverride;
+
 		public static string CompressedToString(List<int> compressed)
 		{
 			// LZW 码 -> 字节流：每码写成「1 字节有效长度 + 大端有效字节」
@@ -169,7 +172,7 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			while (data.Count % 4 != 0) data.Add(0);
 
 			// 真·base85：4 字节 -> 5 个字符（高位在前）
-			string seed = MakeSeed();
+			string seed = SeedOverride ?? MakeSeed();
 			string alphabet = BuildAlphabet(seed);
 
 			StringBuilder sb = new StringBuilder(data.Count / 4 * 5);
@@ -511,6 +514,9 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			for (int i = 0; i < virtuals.Count; i++)
 				_context.OpcodeIds[i] = idPool[i];
 
+			// 先定下本轮种子：常量池流加密的初始状态由它派生，序列化时就要用
+			_context.PaySeed = SeedOverride = MakeSeed();
+
 			string vm = "";
 
 			byte[] bs = new Serializer(_context, settings).SerializeLChunk(_context.HeadChunk);
@@ -547,8 +553,8 @@ local ToNumber = tonumber;";
 					+ "local c,d,e='','',{}local f=256;local g={}for h=0,f-1 do g[h]=Char(h)end;i=1;"
 					+ "local function k()local l=Byte(q,i)i=i+1;local m=0;for h=i,i+l-1 do m=m*256+Byte(q,h)end i=i+l;return m end;"
 					+ "c=Char(k())e[1]=c;while i<#q do local n=k()if g[n]then d=g[n]else d=c..Sub(c, 1,1)end;g[f]=c..Sub(d, 1,1)"
-					+ "e[#e+1],c,f=d,d,f+1 end;return Concat(e)end;";
-				vm += "local ByteString=decompress('" + CompressedToString(Compress(bs)) + "');\n";
+					+ "e[#e+1],c,f=d,d,f+1 end;return Concat(e),S end;";
+				vm += "local ByteString,PaySeed=decompress('" + CompressedToString(Compress(bs)) + "');\n";
 			}
 			else
 			{
@@ -561,7 +567,7 @@ local ToNumber = tonumber;";
 					sb.Append(b);
 				}
 
-				vm += sb + "';\n";
+				vm += sb + "';\nlocal PaySeed='" + _context.PaySeed + "';\n";
 			}
 
 			int maxConstants = 0;

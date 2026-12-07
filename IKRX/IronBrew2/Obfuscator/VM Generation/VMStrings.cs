@@ -60,9 +60,37 @@ local function gBits16()
     return (X*256) + W;
 end;
 
+-- 常量池流加密：状态由 water-mark 种子 PaySeed 派生（Park–Miller LCG），
+-- 每读一个常量字节推进一次；模 256 相加还原
+local CState = 0;
+for Idx = 1, #PaySeed do CState = (CState * 33 + Byte(PaySeed, Idx)) % 2147483647 end;
+if CState == 0 then CState = 1 end;
+
+local function cNext()
+	local Hi = math.floor(CState / 127773);
+	local Lo = CState - Hi * 127773;
+	CState = 16807 * Lo - 2836 * Hi;
+	if CState < 0 then CState = CState + 2147483647 end;
+	return math.floor(CState / 8388608);
+end;
+
+local function cByte()
+	local C = BitXOR(Byte(ByteString, Pos), XOR_KEY);
+	Pos = Pos + 1;
+	return (C + cNext()) % 256;
+end;
+
+local function cInt32()
+	local A = cByte();
+	local B = cByte();
+	local C = cByte();
+	local D = cByte();
+	return A + B*256 + C*65536 + D*16777216;
+end;
+
 local function gFloat()
-	local Left = gBits32();
-	local Right = gBits32();
+	local Left = cInt32();
+	local Right = cInt32();
 	local IsNormal = 1;
 	local Mantissa = (gBit(Right, 1, 20) * (2 ^ 32))
 					+ Left;
@@ -83,20 +111,16 @@ end;
 
 local gSizet = gBits32;
 local function gString(Len)
-    local Str;
     if (not Len) then
-        Len = gSizet();
+        Len = cInt32();
         if (Len == 0) then
             return '';
         end;
     end;
 
-    Str	= Sub(ByteString, Pos, Pos + Len - 1);
-    Pos = Pos + Len;
-
 	local FStr = {}
-	for Idx = 1, #Str do
-		FStr[Idx] = Char(BitXOR(Byte(Sub(Str, Idx, Idx)), XOR_KEY))
+	for Idx = 1, Len do
+		FStr[Idx] = Char(cByte())
 	end
 
     return Concat(FStr);
