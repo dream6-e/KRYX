@@ -721,19 +721,42 @@ local ToNumber = tonumber;";
 				}
 			}
 
+			// 0 的随机写法（守卫里用来做「恒假」的下界）
+			string Zero()
+			{
+				int k = r.Next(1, 4097);
+				switch (r.Next(3))
+				{
+					case 0: return "0x0";
+					case 1: return $"(0x{k.ToString("X")}-0x{k.ToString("X")})";
+					default: return $"(0x0*0x{k.ToString("X")})";
+				}
+			}
+
+			// 一对不同的随机常量（A > B），代替固定的 0x1 / 0x0，
+			// and/or 取值后再比，既等价又看不出套路
+			void Pair(out int hi, out int lo)
+			{
+				hi = r.Next(1, 65536);
+				do { lo = r.Next(1, 65536); } while (lo == hi);
+				if (lo > hi) { int tmp = hi; hi = lo; lo = tmp; }
+			}
+
 			// 恒假条件：和真条件同一套外形（十六进制、and/or 取值、math、平方），
 			// 但平方非负、max>=min 这些性质决定了它永远不成立
 			string Impossible()
 			{
 				int a = r.Next(0, 65536), b = r.Next(1, 10), c = r.Next(1, 10);
-				string A = Num(a);
+				string A = Num(a), Z = Zero();
+				Pair(out int hi, out int lo);
+				string h = Num(hi), l = Num(lo), h2 = Num(hi);
 
 				switch (r.Next(7))
 				{
-					case 0: return $"(Enum-{A})*(Enum-{A})<0x0";
-					case 1: return $"(Enum-{A})^0x2+0x1<=0x0";
+					case 0: return $"(Enum-{A})*(Enum-{A})<{Z}";
+					case 1: return $"(Enum-{A})^0x2+{c}<={Z}";
 					case 2: return $"-(Enum-{A})*(Enum-{A})*{b}>={c}";
-					case 3: return $"((Enum~=Enum) and 0x1 or 0x0)>0x0";
+					case 3: return $"((Enum~=Enum) and {h} or {l})>{h2}";
 					case 4: return $"(Enum-{A})*({A}-Enum)*{b}>={c}";
 					case 5: return $"math.max(Enum,{A})<math.min(Enum,{A})";
 					default: return $"(Enum~=Enum)and(Enum<={A})";
@@ -741,26 +764,28 @@ local ToNumber = tonumber;";
 			}
 
 			// 真条件：同样的怪写法，等价于 Enum<=T / Enum>T / Enum==T
-			// （每种形态都做过 0..70000 全量枚举等价性验证）
 			string Cond(string op, int threshold)
 			{
 				string t1 = Num(threshold), t2 = Num(threshold), t3 = Num(threshold);
+				string Z = Zero();
+				Pair(out int hi, out int lo);
+				string a = Num(hi), a2 = Num(hi), b = Num(lo), b2 = Num(lo);
 
 				if (op == "<=")
 				{
 					switch (r.Next(11))
 					{
-						case 0: return $"((Enum<={t1}) and 0x1 or 0x0)==((Enum~=Enum) and 0x0 or 0x1)";
-						case 1: return $"((not (Enum<={t1})) and 0x1 or 0x0)<((Enum>=Enum) and 0x1 or 0x0)";
+						case 0: return $"((Enum<={t1}) and {a} or {b})=={a2}";
+						case 1: return $"((not (Enum<={t1})) and {a} or {b})<{a2}";
 						case 2: return $"((Enum<={t1}) and Enum or {t2})==Enum";
-						case 3: return $"((Enum<={t1}) and 0x1 or 0x0)>((Enum>{t2}) and 0x1 or 0x0)";
+						case 3: return $"((Enum<={t1}) and {a} or {b})>{b2}";
 						case 4: return $"math.max(Enum,{t1})=={t2}";
 						case 5: return $"math.min(Enum,{t1})==Enum";
 						case 6: return $"((Enum<={t1}) and (Enum<=Enum)) or (Enum~=Enum)";
 						case 7: return $"not((Enum>{t1}) and ({t2}>={t3}))";
-						case 8: return $"((Enum>{t1}) and 0x1 or 0x0)<=((Enum<={t2}) and 0x1 or 0x0)";
-						case 9: return $"({t1}>=Enum)==(((Enum~=Enum) and 0x0 or 0x1)==0x1)";
-						default: return $"((Enum<={t1}) and 0x1 or 0x0)==select(0x1,0x1,0x0)";
+						case 8: return $"((Enum>{t1}) and {a} or {b})<=((Enum<={t2}) and {a2} or {b2})";
+						case 9: return $"({t1}>=Enum)==((({a})~=({b2})) or (Enum~=Enum))";
+						default: return $"((Enum<={t1}) and {a} or {b})==select(0x1,{a2},{b2})";
 					}
 				}
 
@@ -768,25 +793,25 @@ local ToNumber = tonumber;";
 				{
 					switch (r.Next(8))
 					{
-						case 0: return $"((Enum>{t1}) and 0x1 or 0x0)>((Enum<={t2}) and 0x1 or 0x0)";
-						case 1: return $"not((Enum<={t1}) and ({t2}>={t3}))";
-						case 2: return $"((Enum<={t1}) and 0x0 or 0x1)==0x1";
-						case 3: return $"(Enum~={t1})and(Enum>{t2})";
-						case 4: return $"((Enum-{t1})*(Enum-{t2})>0x0) and (Enum>={t3})";
-						case 5: return $"(math.max(Enum,{t1})==Enum) and (Enum~={t2})";
-						case 6: return $"((Enum<={t1}) and 0x0 or 0x1)>0x0";
-						default: return $"math.min(Enum,{t1})<Enum";
+						case 0: return $"((Enum>{t1}) and {a} or {b})=={a2}";
+						case 1: return $"((Enum<={t1}) and {a} or {b})=={b2}";
+						case 2: return $"(Enum~={t1})and(Enum>{t2})";
+						case 3: return $"((Enum-{t1})*(Enum-{t2})>{Z}) and (Enum>={t3})";
+						case 4: return $"(math.max(Enum,{t1})==Enum) and (Enum~={t2})";
+						case 5: return $"((Enum<={t1}) and {a} or {b})<((Enum>{t2}) and {a2} or {b2})";
+						case 6: return $"math.min(Enum,{t1})<Enum";
+						default: return $"not((Enum<={t1}) and ({t2}>={t3}))";
 					}
 				}
 
 				switch (r.Next(6))
 				{
-					case 0: return $"((Enum=={t1}) and 0x1 or 0x0)==0x1";
+					case 0: return $"((Enum=={t1}) and {a} or {b})=={a2}";
 					case 1: return $"math.max(Enum,{t1})==math.min(Enum,{t2})";
 					case 2: return $"not((Enum~={t1}) and (Enum>=Enum))";
 					case 3: return $"((Enum<={t1}) and Enum or {t2})==Enum and (Enum>={t3})";
 					case 4: return $"(Enum~={t1})==(Enum~=Enum)";
-					default: return $"((Enum-{t1})*(Enum-{t2})==0x0)";
+					default: return $"((Enum-{t1})*(Enum-{t2})=={Z})";
 				}
 			}
 

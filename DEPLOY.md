@@ -241,16 +241,19 @@ VM 生成的产物里，序列化后的字节码先被 LZW 压缩，再编码成
 `<=` 的几种样子（全部等价于 `Enum <= T`）：
 
 ```lua
-((Enum<=T) and 0x1 or 0x0)==((Enum~=Enum) and 0x0 or 0x1)   -- and/or 取 0/1 再比
-((not (Enum<=T)) and 0x1 or 0x0)<((Enum>=Enum) and 0x1 or 0x0)
-((Enum<=T) and Enum or T)==Enum                              -- 夹逼
+((Enum<=T) and 0x2ED3 or 0x1EF3)==0x2ED3          -- and/or 取随机常量对再比
+((not (Enum<=T)) and 0x8E29 or 0x35E8)<0x8E29
+((Enum<=T) and Enum or T)==Enum                   -- 夹逼
 math.max(Enum,T)==T          math.min(Enum,T)==Enum
 ((Enum<=T) and (Enum<=Enum)) or (Enum~=Enum)
 not((Enum>T) and (T>=T))
-((Enum>T) and 0x1 or 0x0)<=((Enum<=T) and 0x1 or 0x0)
-(T>=Enum)==(((Enum~=Enum) and 0x0 or 0x1)==0x1)
-((Enum<=T) and 0x1 or 0x0)==select(0x1,0x1,0x0)
+((Enum>T) and 0x8E29 or 0x35E8)<=((Enum<=T) and 0x8E29 or 0x35E8)
+(T>=Enum)==(((0x6FBC)~=(0x320F-0xC9D)) or (Enum~=Enum))
+((Enum<=T) and 0x6FBC or (0x320F-0xC9D))==select(0x1,0x6FBC,0x2572)
 ```
+
+`and/or` 后面那对常量也是随机的（1…65535 里取两个不同的值，且保证大小关系符合该形态的需要），
+不再是固定的 `0x1` / `0x0`；同一个数在不同位置还会用不同写法（`0x6FBC` / `(0x320F+0x3DAD)`）。
 
 `>` / `==` 各有 8 / 6 种同风格写法（`math.max(Enum,T)==Enum and (Enum~=T)`、
 `(Enum~=T)==(Enum~=Enum)`、`math.max(Enum,T)==math.min(Enum,T)` …）。
@@ -258,10 +261,10 @@ not((Enum>T) and (T>=T))
 死叶子的守卫同样是这一套外形，只是**恒假**：
 
 ```lua
-(Enum-A)*(Enum-A)<0x0            (Enum-A)^0x2+0x1<=0x0
--(Enum-A)*(Enum-A)*B>=C          (Enum-A)*(A-Enum)*B>=C
-((Enum~=Enum) and 0x1 or 0x0)>0x0   math.max(Enum,A)<math.min(Enum,A)
-(Enum~=Enum)and(Enum<=A)
+(Enum-A)*(Enum-A)<(0x1D3-0x1D3)     (Enum-A)^0x2+C<=(0x0*0x4F1)
+-(Enum-A)*(Enum-A)*B>=C             (Enum-A)*(A-Enum)*B>=C
+((Enum~=Enum) and 0x69FB*0x2 or 0x5994)>0xD3F6    -- 取值对也是随机的
+math.max(Enum,A)<math.min(Enum,A)   (Enum~=Enum)and(Enum<=A)
 ```
 
 A 取 0…65535（与真 opcode ID 同域），整棵树死叶子上限 36 个；`demo.obf.lua` 由此前的 2.36 万
