@@ -17,4 +17,6 @@ bash scripts/verify-ikrx.sh      # 22 个测试用例全量回归（源文件输
 bash scripts/build-darklua.sh    # 可选：离线重建 darklua（默认用 IKRX/darklua-bin/darklua）
 ```
 
+`IKRX/` 已解包入库，可以直接浏览；混淆示例见 **[`sample/`](sample/)**（`demo.lua` → `demo.obf.lua`）。
+
 详细说明、改动点与验收结果见 **[DEPLOY.md](DEPLOY.md)**。

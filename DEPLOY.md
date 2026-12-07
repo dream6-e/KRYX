@@ -32,7 +32,12 @@ bash scripts/build-darklua.sh   # 可选：从源码重建 darklua（默认用�
 > 现在整条链路**不需要 Rust**：darklua 以预编译二进制随 `IKRX.zip` 发布。
 > 只有想自己从源码重建时才需要 `scripts/build-darklua.sh`（它会先装 Rust 1.88.0）。
 
-`IKRX/` 是解包出来的工作副本，已加入 `.gitignore`；源包 `IKRX.zip` 仍是唯一事实来源。
+`IKRX/` 既是解包出来的工作副本，也已经**原样入库**（源码、工具链、`darklua-bin`、`IKRX/Tests` 都在），
+可以直接在 GitHub 上浏览或整包下载；`IKRX.zip` 仍保留为源包。构建产物、`darklua-main/target`、
+`.toolchains/`、`.work/` 这类可重建的东西由 `.gitignore` 排除。
+
+混淆效果可以看 **[`sample/`](sample/)**：`demo.lua`（1,212 字节）→ `demo.obf.lua`（19,813 字节），
+两边运行输出逐字节一致。
 
 ---
 

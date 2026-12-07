@@ -15,7 +15,11 @@ DLL="$SRC/IronBrew2 CLI/bin/Release/net8.0/IronBrew2 CLI.dll"
 [ $# -ge 1 ] || { echo "用法: bash scripts/run-ikrx.sh <input.lua> [output.lua]" >&2; exit 2; }
 INPUT=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 [ -f "$INPUT" ] || { echo "[run] 输入文件不存在: $INPUT" >&2; exit 2; }
-OUT="${2:-${INPUT%.*}.obf.lua}"
+if [ $# -ge 2 ]; then
+    OUT="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
+else
+    OUT="${INPUT%.*}.obf.lua"
+fi
 STEM=$(basename "${INPUT%.*}")
 
 [ -x "$DOTNET" ] || { echo "[run] 找不到 .NET 8: $DOTNET（先跑 scripts/setup-dotnet8.sh）" >&2; exit 1; }

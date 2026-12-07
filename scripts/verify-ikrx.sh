@@ -26,6 +26,7 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 pass=0; errtext=0; known=0; fail=0; failed=()
 
 for src in "$SRC"/Tests/*.lua; do
+    case "$src" in *.obf.lua) continue ;; esac   # 跳过本脚本自己产出的混淆文件
     name=$(basename "$src" .lua)
     d="$OUT/$name"; mkdir -p "$d/run"
     cp "$src" "$d/run/$name.lua"

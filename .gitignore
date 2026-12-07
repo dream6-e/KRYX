@@ -1,5 +1,23 @@
-# 由 scripts/build-ikrx.sh 从 IKRX.zip 解包出来的工作副本
-/IKRX/
+# 由 scripts/build-ikrx.sh 解包 / 构建出来的东西
+
+# 运行时与构建缓存（体积大、可重建）
+/IKRX/.toolchains/
+/IKRX/.work/
+/IKRX/darklua-main/target/
+/IKRX/darklua-main/Cargo.lock
+/IKRX/darklua-main/Cargo.lock.build
+/IKRX/darklua-main/Cargo.toml.darklua.bak
+
+# .NET 构建产物
+/IKRX/IronBrew2/bin/
+/IKRX/IronBrew2/obj/
+/IKRX/IronBrew2 CLI/bin/
+/IKRX/IronBrew2 CLI/obj/
+
+# 混淆过程中间文件 / 本地产物
+/IKRX/luac.out
+*.obf.lua
+!sample/*.obf.lua
 
 # 可选的本地 .NET SDK（DOTNET_PREFIX=$PWD/.dotnet 时）
 /.dotnet/
