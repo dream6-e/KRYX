@@ -905,9 +905,12 @@ namespace IronBrew2.Obfuscator.Control_Flow
 		// 本机器的出口哨兵：每台机器随机，且保证不等于任何一个状态号
 		int exit;
 
+		// 本机器的一套「垃圾」符号：函数表 / 调用参数 / 数字，全部在机器头部声明
+		string jt, ju, jn, jk0, jk1, jk2, jv1, jv2;
+
 		static string Hex(int v) => "0x" + v.ToString("X4");
 
-		// 随机小常量，用来给「0/1 式」的花招和循环边界取值
+		// 随机小常量（十进制与十六进制交替，不用二进制字面量）
 		int Junk(int avoid)
 		{
 			int v;
@@ -915,26 +918,67 @@ namespace IronBrew2.Obfuscator.Control_Flow
 			return v;
 		}
 
-		// 把布尔式再套一层：真时取 a，假时取 b，再和 a 比
-		string Judged(string cond)
+		string Num(int v) => r.Next(3) == 0 ? v.ToString() : Hex(v);
+
+		// 函数表调用：m[0x1E][0X11](_v)
+		string Call() => jt + "[" + jk0 + "][" + (r.Next(2) == 0 ? jk1 : jk2) + "](" + ju + ")";
+
+		static string P(string s) => "(" + s + ")";
+
+		// 恒等于 0 的乱码。函数调用很贵（sha 那类重计算用例会被拖慢），
+		// 所以一半外形不带调用，另一半才走函数表。
+		string Zero()
 		{
-			int a = Junk(0), b = Junk(a);
-			return "((" + cond + " and " + Hex(a) + " or " + Hex(b) + ")==" + Hex(a) + ")";
+			int c = Junk(0);
+			string C = Num(c);
+
+			switch (r.Next(4))
+			{
+				case 0: return P(P(C + "-" + C) + "-" + C + "+" + C);
+				case 1: return P("select(0x1," + C + ")-" + C + "-" + jn);
+				case 2: return P(P(Call() + "-" + C + ">=" + C + " and " + C + " or " + C) + "-" + C);
+				default: return P(P(Call() + " and " + C + " or " + C) + "-" + C + "-" + jn);
+			}
 		}
 
-		// 恒真字面量的几种写法
+		// 三目选择：cond 为真取 a，否则取 b（a、b 都是非 nil 常量）
+		static string Sel(string cond, string a, string b) => P(P(cond) + " and " + a + " or " + b);
+
+		// 把「真布尔式」包成一大坨等价乱码：cond 成立时整式成立，不成立时不成立
+		string Decide(string cond)
+		{
+			int a = Junk(0), b = Junk(a);
+			if (b > a) { int t = a; a = b; b = t; }          // 保证 a > b，math.max 形态要用
+			string A = Num(a), B = Num(b), D = Num(a - b);
+			string sel = Sel(cond, A, B);
+
+			switch (r.Next(8))
+			{
+				case 0: return P(sel + "==" + A);
+				case 1: return P(sel + "-" + B + "==" + D);
+				case 2: return P(sel + "-" + B + "+" + Zero() + "==" + D);
+				case 3: return P("math.max(" + sel + "," + B + ")+" + Zero() + "==" + A);
+				case 4: return P(Sel(cond, P(A + "+" + Zero()), P(B + "+" + Zero())) + "==" + A);
+				case 5: return P(Zero() + "+" + sel + "-" + B + "==" + D);
+				case 6: return P(sel + "-" + B + "-" + jn + "-" + jn + "+" + jn + "==" + D);
+				default: return P(sel + "-" + B + "==" + D + "+" + Zero());
+			}
+		}
+
+		// 恒真条件：照示例那种「常数 + 一段恒为常数的乱码」
 		string TrueLit()
 		{
-			switch (r.Next(3))
+			int k = Junk(0), c = Junk(k);
+			string K = Num(k), C = Num(c);
+			string smug = P(P(Call() + "-" + C + ">=" + C + " and " + C + " or " + C) + "-" + jn + "-" + jn + "+" + jn);
+
+			switch (r.Next(5))
 			{
-				case 0: return "true";
-				default:
-					{
-						int a = Junk(0);
-						return r.Next(2) == 0
-							? "(" + Hex(a) + "==" + Hex(a) + ")"
-							: "not (" + Hex(a) + "~=" + Hex(a) + ")";
-					}
+				case 0: return P(K + "+" + smug);
+				case 1: return "not " + P(P(Call() + "-" + C + ">=" + C + " and " + C + " or " + C) + "~=" + C);
+				case 2: return P(K + "+" + P(Call() + "==" + K + " and " + C + " or " + K));
+				case 3: return Decide(P(C + ">=" + C));
+				default: return P(K + "+" + Zero() + "-" + Zero() + "+" + C);
 			}
 		}
 
@@ -942,7 +986,7 @@ namespace IronBrew2.Obfuscator.Control_Flow
 		string Once(int avoid)
 		{
 			int c = Junk(avoid);
-			return Hex(c) + "," + Hex(c);
+			return Num(c) + "," + Num(c);
 		}
 
 		List<Stat> Machine(Unit head, List<Unit> all)
@@ -957,36 +1001,35 @@ namespace IronBrew2.Obfuscator.Control_Flow
 			do { exit = r.Next(2, 0x7FFE); } while (used.Contains(exit));
 
 			string sv = "_s" + (uid++);
+			int id = uid;
+
+			jt = "_q" + id;
+			ju = "_v" + id;
+			jn = "_k" + id;
+			jk0 = Hex(r.Next(2, 0x40));
+			jk1 = Hex(r.Next(2, 0x40));
+			do { jk2 = Hex(r.Next(2, 0x40)); } while (jk2 == jk1);
+			jv1 = Num(r.Next(2, 0x3FF));
+			jv2 = Num(r.Next(2, 0x3FF));
+
 			List<Unit> sorted = all.OrderBy(x => x.State).ToList();
-
 			string text = Dispatch(sorted, sv, 0);
-			int entry = head.State;
 
-			// 整台机器必须是一个原子语句：local 与 while 一旦被拆进不同的 if/else 分支，
+			// 整台机器是一个原子语句：local 与 while 一旦被拆进不同的 if/else 分支，
 			// 局部变量就走出作用域了。
+			string head2 = "local " + sv + "=" + Hex(head.State) + ";\n"
+			             + "local " + jt + "={[" + jk0 + "]={[" + jk1 + "]=function(_)return " + jv1 + " end,[" + jk2 + "]=function(_)return " + jv2 + " end}};\n"
+			             + "local " + ju + "=" + Num(r.Next(2, 0x3FF)) + ";\n"
+			             + "local " + jn + "=" + Num(0) + ";\n";
+
 			return new List<Stat>
 			{
-				new SRaw { Text = "local " + sv + "=" + Hex(entry) + ";\nwhile " + LoopCond(sv) + " do\n" + text + "\nend;" }
+				new SRaw { Text = head2 + "while " + LoopCond(sv) + " do\n" + text + "\nend;" }
 			};
 		}
 
-		// 入口循环条件：sv 不等于出口哨兵就继续。
-		// 全部是复合外形，没有任何加减乘除。
-		string LoopCond(string sv)
-		{
-			string x = Hex(exit);
-
-			switch (r.Next(7))
-			{
-				case 0: return "(" + sv + "~=" + x + ")";
-				case 1: return "not (" + sv + "==" + x + ")";
-				case 2: return "((" + sv + "==" + x + ")==false)";
-				case 3: return "(math.max(" + sv + "," + x + ")~=math.min(" + sv + "," + x + "))";
-				case 4: return "((" + sv + "<" + x + ") or (" + x + "<" + sv + "))";
-				case 5: return "(not ((" + sv + "<" + x + ") or (" + x + "<" + sv + "))==false)";
-				default: return Judged("(" + sv + "~=" + x + ")");
-			}
-		}
+		// 入口循环条件：sv 不等于出口哨兵就继续（外面再包一层乱码）
+		string LoopCond(string sv) => Decide("(" + sv + "~=" + Hex(exit) + ")");
 
 		// 派发：按状态号二分的 if/else 树
 		string Dispatch(List<Unit> us, string sv, int depth)
@@ -1018,55 +1061,10 @@ namespace IronBrew2.Obfuscator.Control_Flow
 			return body;
 		}
 
-		// 状态号比较一律走复合外形：math.max/min、and/or、not、与随机常量对比较；
-		// 常量全用十六进制，没有 + - * /。
-		string Le(string sv, int k)
-		{
-			string K = Hex(k);
-
-			switch (r.Next(7))
-			{
-				case 0: return "(" + sv + "<=" + K + ")";
-				case 1: return "(" + K + ">=" + sv + ")";
-				case 2: return "not (" + sv + ">" + K + ")";
-				case 3: return "(math.max(" + sv + "," + K + ")==" + K + ")";
-				case 4: return "(math.min(" + sv + "," + K + ")==" + sv + ")";
-				case 5: return "(not (" + K + "<" + sv + "))";
-				default: return Judged("(" + sv + "<=" + K + ")");
-			}
-		}
-
-		string Eq(string sv, int k)
-		{
-			string K = Hex(k);
-
-			switch (r.Next(7))
-			{
-				case 0: return "(" + sv + "==" + K + ")";
-				case 1: return "(" + K + "==" + sv + ")";
-				case 2: return "not (" + sv + "~=" + K + ")";
-				case 3: return "(math.max(" + sv + "," + K + ")==math.min(" + sv + "," + K + "))";
-				case 4: return "((" + sv + "~=" + K + ")==false)";
-				case 5: return "not ((" + sv + "<" + K + ") or (" + K + "<" + sv + "))";
-				default: return Judged("(" + sv + "==" + K + ")");
-			}
-		}
-
-		string Ne(string sv, int k)
-		{
-			string K = Hex(k);
-
-			switch (r.Next(7))
-			{
-				case 0: return "(" + sv + "~=" + K + ")";
-				case 1: return "(" + K + "~=" + sv + ")";
-				case 2: return "not (" + sv + "==" + K + ")";
-				case 3: return "((" + sv + "==" + K + ")==false)";
-				case 4: return "((" + sv + "<" + K + ") or (" + K + "<" + sv + "))";
-				case 5: return "not (math.max(" + sv + "," + K + ")==math.min(" + sv + "," + K + "))";
-				default: return Judged("(" + sv + "~=" + K + ")");
-			}
-		}
+		// 状态号比较统一走「乱码外形」
+		string Le(string sv, int k) => Decide(r.Next(2) == 0 ? "(" + sv + "<=" + Num(k) + ")" : "(" + Num(k) + ">=" + sv + ")");
+		string Eq(string sv, int k) => Decide(r.Next(2) == 0 ? "(" + sv + "==" + Num(k) + ")" : "(" + Num(k) + "==" + sv + ")");
+		string Ne(string sv, int k) => Decide(r.Next(2) == 0 ? "(" + sv + "~=" + Num(k) + ")" : "(" + Num(k) + "~=" + sv + ")");
 
 		string Leaf(Unit u, string sv)
 		{

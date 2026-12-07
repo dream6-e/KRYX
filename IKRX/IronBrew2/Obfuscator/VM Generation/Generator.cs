@@ -454,6 +454,17 @@ namespace IronBrew2.Obfuscator.VM_Generation
 		{
 			Random r = new Random();
 
+			// 分派树条件用的「垃圾」符号：函数表 + 调用参数 + 数字，声明在 VM 开头
+			string jt = "_R" + r.Next(1, 99).ToString("X2");
+			string ju = "_Y" + r.Next(1, 99).ToString("X2");
+			string jn = "_H" + r.Next(1, 99).ToString("X2");
+			string jk0 = "0x" + r.Next(2, 0x40).ToString("X2");
+			string jk1 = "0x" + r.Next(2, 0x40).ToString("X2");
+			string jk2 = "0x" + r.Next(2, 0x40).ToString("X2");
+			string jv1 = "0x" + r.Next(2, 0x3FF).ToString("X");
+			string jv2 = "0x" + r.Next(2, 0x3FF).ToString("X");
+
+
 			List<VOpcode> virtuals = Assembly.GetExecutingAssembly().GetTypes()
 			                                 .Where(t => t.IsSubclassOf(typeof(VOpcode)))
 			                                 .Select(Activator.CreateInstance)
@@ -548,6 +559,9 @@ local Select       = select;
 
 local Unpack = unpack or table.unpack;
 local ToNumber = tonumber;";
+
+			// 分派树条件里用的「垃圾」符号表，放在最外层，后面的解释器按上值引用
+			vm += JunkDecl();
 
 			if (settings.BytecodeCompress)
 			{
@@ -724,10 +738,62 @@ local ToNumber = tonumber;";
 				if (lo > hi) { int tmp = hi; hi = lo; lo = tmp; }
 			}
 
+			string JunkDecl() =>
+				"local " + jt + "={[" + jk0 + "]={[" + jk1 + "]=function(_)return " + jv1
+				+ " end,[" + jk2 + "]=function(_)return " + jv2 + " end}};"
+				+ "local " + ju + "=0x" + r.Next(2, 0x3FF).ToString("X") + ";"
+				+ "local " + jn + "=0x0;\n";
+
+			string P(string s) => "(" + s + ")";
+
+			string JCall() => jt + "[" + jk0 + "][" + (r.Next(2) == 0 ? jk1 : jk2) + "](" + ju + ")";
+
+			string Sel(string core, string a, string b) => P(P(core) + " and " + a + " or " + b);
+
+			// 恒等于 0 的乱码（一半带函数表调用）
+			string Zsoup()
+			{
+				int c = r.Next(2, 0x3FF);
+				string C = Num(c);
+
+				switch (r.Next(4))
+				{
+					case 0: return P(P(C + "-" + C) + "-" + C + "+" + C);
+					case 1: return P("select(0x1," + C + ")-" + C + "-" + jn);
+					case 2: return P(P(JCall() + "-" + C + ">=" + C + " and " + C + " or " + C) + "-" + C);
+					default: return P(P(JCall() + " and " + C + " or " + C) + "-" + C + "-" + jn);
+				}
+			}
+
+			// 把「真布尔式」包成一大坨等价乱码
+			string Decide(string core)
+			{
+				int a = r.Next(2, 0x3FF), b;
+				do { b = r.Next(2, 0x3FF); } while (b == a);
+				if (b > a) { int tt = a; a = b; b = tt; }
+				string A = Num(a), B = Num(b), D = Num(a - b);
+				// core 本身可能是 `a and b or c` 这种低优先级结构，必须整体加括号再拼
+				string sel = Sel(core, A, B);
+
+				switch (r.Next(8))
+				{
+					case 0: return P(sel + "==" + A);
+					case 1: return P(sel + "-" + B + "==" + D);
+					case 2: return P(sel + "-" + B + "+" + Zsoup() + "==" + D);
+					case 3: return P("math.max(" + sel + "," + B + ")+" + Zsoup() + "==" + A);
+					case 4: return P(Sel(core, P(A + "+" + Zsoup()), P(B + "+" + Zsoup())) + "==" + A);
+					case 5: return P(Zsoup() + "+" + sel + "-" + B + "==" + D);
+					case 6: return P(sel + "-" + B + "-" + jn + "-" + jn + "+" + jn + "==" + D);
+					default: return P(sel + "-" + B + "==" + D + "+" + Zsoup());
+				}
+			}
+
 			// 恒假条件：和真条件同一套外形（十六进制、and/or 取值、math、not），
 			// 但互斥比较、max<min、恒假子式这些性质决定了它永远不成立；
 			// 全程不用加减乘除。
-			string Impossible()
+			string Impossible() => Decide(ImpossibleCore());
+
+			string ImpossibleCore()
 			{
 				int a = r.Next(0, 65536);
 				string A = Num(a);
@@ -747,8 +813,10 @@ local ToNumber = tonumber;";
 				}
 			}
 
-			// 真条件：同样的怪写法，等价于 Enum<=T / Enum>T / Enum==T
-			string Cond(string op, int threshold)
+			string Cond(string op, int threshold) => Decide(RawCond(op, threshold));
+
+			// 真条件核心：等价于 Enum<=T / Enum>T / Enum==T
+			string RawCond(string op, int threshold)
 			{
 				string t1 = Num(threshold), t2 = Num(threshold), t3 = Num(threshold);
 				Pair(out int hi, out int lo);

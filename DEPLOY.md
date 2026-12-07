@@ -255,8 +255,11 @@ not((Enum>T) and (T>=T))
 `and/or` 后面那对常量也是随机的（1…65535 里取两个不同的值，且保证大小关系符合该形态的需要），
 不再是固定的 `0x1` / `0x0`；同一个数在不同位置还会用不同写法（`0x6FBC` / `0x6fbc` / `0x00006FBC`）。
 
-**所有条件和常量里都没有 `+ - * /`**：常量只用不同大小写/位宽/前导零的十六进制写法，
-比较只用关系运算符、`and`/`or`/`not`、`math.max`/`math.min`、`select`。
+**条件统一写成「表达式乱码」**：核心比较先算出一个布尔，再套一层
+`((core and A or B) - B + 零乱码) == (A - B)` 这类外形；零乱码本身是
+`((函数表调用 - C >= C and C or C) - C)`、`select(0x1,C)-C-_H` 之类恒等于 0 的东西，
+所以整式等价于原来的比较，但表面上是「一堆表调用 + 加减 + and/or 取值」。
+常量只用十六进制（随机大小写/位宽/前导零），**不用二进制字面量**。
 
 `>` / `==` 各有 8 / 6 种同风格写法（`math.max(Enum,T)==Enum and (Enum~=T)`、
 `(Enum~=T)==(Enum~=Enum)`、`math.max(Enum,T)==math.min(Enum,T)` …）。
@@ -270,6 +273,8 @@ not((Enum>T) and (T>=T))
 math.max(Enum,A)<math.min(Enum,A)   (Enum~=Enum)and(Enum<=A)
 ((Enum<=A)==((Enum>A) and 0x69FB or 0x5994))      -- 布尔与数值永不相等
 ```
+
+这些核心恒假之后，外面同样再套一层上面那种「表达式乱码」，死叶子和真条件的表面完全一致。
 
 A 取 0…65535（与真 opcode ID 同域），整棵树死叶子上限 36 个；`demo.obf.lua` 由此前的 2.36 万
 涨到约 3.4 万字节。
@@ -340,15 +345,12 @@ opcode 不会撞到同一状态。
 **状态机形态**
 
 ```lua
-local _s8=0x3E21;
-while (not ((_s8<0x65FA) or (0x65FA<_s8))==false) do
-  if (_s8<=0x0F15) then repeat Inst[3]=(gBits32()-((2^16)));
-      _s8=0x65FA;
-    until ((_s8==0x0F15)==false);
-  else repeat Inst[2]=gBits16();
-      _s8=0x0F15;
-    until (0x3789~=_s8);
-  end;
+local _s0=0x181E;
+local _q1={[0x36]={[0x35]=function(_)return 0x2CB end,[0x2A]=function(_)return 0x1B9 end}};
+local _v1=0x1E7; local _k1=0x0;
+while ((((_q1[0x36][0x35](_v1)-0x02CB>=0x02CB and 0x02CB or 0x02CB)-0x02CB)-_k1-_k1+_k1)
+       +((_s0~=0x181E) and 476 or 179)-179==297) do
+  if ( ... 同样的乱码 ... ) then ... end;
 end;
 ```
 
@@ -361,8 +363,11 @@ end;
 - **派发节点再随机外包一层** `while true do ... break end` / `for _f<n>=1,1 do ... end` / `repeat ... until true`。
 - 入口处的循环条件也是四选一（`not (sv==X)` / `(sv==X)==false` / `math.max(sv,X)~=math.min(sv,X)` / `(sv<X) or (X<sv)`），
   `X` 是**每台机器随机**的出口哨兵（不再固定是 `0`），且保证不等于任何状态号。
-- **条件里没有任何 `+ - * /`**：状态号一律十六进制，比较只用关系运算符、`and`/`or`/`not`、
-  `math.max`/`math.min`、`(cond and A or B)==A`（A/B 随机常量对）、`(cond==false)` 这类外形。
+- **条件统一写成「表达式乱码」**：每台机器头部先声明一套垃圾符号
+  `local _q3={[0x3F]={[0x2F]=function(_)return 0x215 end,[...]=...}}; local _v3=0x1E7; local _k3=0x0;`，
+  然后每个比较都包成 `((核心比较 and A or B)-B+零乱码)==D` 之类的外形，
+  零乱码是 `((_q3[0x3F][0x2F](_v3)-C>=C and C or C)-C)`、`select(0x1,C)-C-_k3` 这类恒等于 0 的表达式。
+  同一棵树里 8 种外形随机，常量全是十六进制（不用二进制字面量）。
   计数式循环的边界也是 `for _g=0x00CD,0x00CD`（同一个随机常量，只跑一次）。
 - 整台机器（`local` + `while`）作为**一个原子语句**插入，绝不拆开：`local` 和它的 `while` 一旦落到
   不同分支，局部变量就走出作用域了（这一条是调试时踩到的真坑）。
@@ -376,7 +381,7 @@ CPU 时间从 0.18s → 6.9s（HEAD，已有加固链）→ 20s（再加平坦�
 `scripts/verify-ikrx.sh` 里单次运行的 `timeout` 相应从 60s 放宽到 300s。
 
 验证：22 用例 `PASS=19 / PASS*=1 / KNOWN=2 / FAIL=0`；12 条微测试 × 8 个随机种子全过（输出逐字节一致）；
-`sample/demo.obf.lua` 59,265 字节，输出与源码逐字节一致；`IKRX.zip` 干净解包重建后同样一致。
+`sample/demo.obf.lua` 98,471 字节，输出与源码逐字节一致；`IKRX.zip` 干净解包重建后同样一致。
 
 ### 3.6 外层壳：`return select(2, "IKRX", (function(...) ... end)(...))`
 
@@ -458,7 +463,7 @@ hey gamer
 | `FAIL` | 0 | — |
 
 计时类用例（benchmark、sha-time…）混淆后变慢是预期的——VM 解释执行本就比原生字节码慢，
-叠加 3.5.6 的控制流平坦化后再慢 3 倍左右（`sha-time` 从 6.9s CPU 涨到 20s），
+叠加 3.5.6 的控制流平坦化（条件全部写成带函数表调用的乱码）后再慢十几倍（`sha-time` 从 6.9s CPU 涨到 73s），
 数值本身被归一化，只比对结构；单次运行的 `timeout` 是 300s。
 
 ### 5.3 已移除的、无法验证一致性的用例
