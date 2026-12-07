@@ -32,10 +32,12 @@ for src in "$SRC"/Tests/*.lua; do
     cp "$src" "$d/run/$name.lua"
 
     ( cd "$d/run"
-      timeout 60 "$LUA" "$name.lua" >base.out 2>base.err; echo $? >base.code
-      timeout 180 "$DOTNET" "$DLL" "$name.lua" >obf.log 2>&1; echo $? >obf.code
+      # 60s 对 sha 这类重计算用例不够：控制流平坦化后每条 VM 指令都要过一次
+      # 二分派发树，纯 Lua 脚本整体慢 3 倍左右（HEAD 之前的加固链本来就有 ~38 倍开销）。
+      timeout 300 "$LUA" "$name.lua" >base.out 2>base.err; echo $? >base.code
+      timeout 300 "$DOTNET" "$DLL" "$name.lua" >obf.log 2>&1; echo $? >obf.code
       if [ -f out.lua ]; then
-          timeout 60 "$LUA" out.lua >new.out 2>new.err; echo $? >new.code
+          timeout 300 "$LUA" out.lua >new.out 2>new.err; echo $? >new.code
       else
           echo 127 >new.code
       fi ) </dev/null

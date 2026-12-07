@@ -314,6 +314,59 @@ opcode 不会撞到同一状态。
 验证：22 用例 `PASS=19 / PASS*=1 / KNOWN=2 / FAIL=0`；12 条微测试全过；`sample/demo.obf.lua` 输出与源码逐字节一致；
 `IKRX.zip` 干净解包重建后同样一致。
 
+### 3.5.6 控制流平坦化：壳里的代码全部切碎成状态机
+
+前面的加固都在**字节码/指令流**这一侧；这一步换到**源码**这一侧：在壳（3.6）里、darklua 压缩之前，
+把 VM 自己的 Lua 源码整个拆成碎片，用状态机串起来。实现是独立文件
+`IKRX/IronBrew2/Obfuscator/Control Flow/Flattener.cs`（自带 Lua 5.1 词法/语法分析 + AST + 输出）。
+
+流程：`GenerateVM()` 的产物 → `Flattener.Flatten()` → 再套 `return select(2,...)` 壳 → darklua。
+
+**切块规则**
+
+- 只有「本级 ≥ 2 条语句、且本级没有 `local` / `local function` / `break`」的块才切：这三样东西一旦被
+  拆到不同碎片里，作用域或循环语义就变了。不能切的块原样保留，但会继续往里递归（里面的 `if` 体、
+  循环体、函数体照样切）。
+- 每条语句单独成一个碎片；单条件双分支的 `if` 再额外拆出一个**条件碎片**，分支体各自成链。
+  分支体里有 `local` 的 `if` 不拆分支（否则局部变量会掉进别的 `if` 分支的作用域）。
+- 碎片链是**从后往前**接的：`BuildChain(stats, tail)` 里每个碎片的出口直接指向后继，
+  分支链的尾巴天然落到外层后继——不做事后补尾巴，所以嵌套 `if` 也不会跳飞。
+
+**状态机形态**
+
+```lua
+local _s30=29244;
+while _s30~=0 do
+  if _s30<=20258 then
+    if _s30<=5414 then while 5414==_s30 do ... _s30=0; end;
+    else ... end;
+  else
+    if _s30<=29001 then for _g31=1,1 do ... _s30=29001; end;
+    else if not (_s30~=29244) then ... _s30=29001; end; end;
+  end;
+end;
+```
+
+- **派发是二分 `if/else` 树**，不是 `if st==数字 then elseif ... end` 长链：碎片状态号排序后对半切，
+  比较式随机取 `sv<=k` / `k>=sv` / `not (sv>k)` 三种外形。
+- **叶子形态**每次随机：`if Eq then ... end`、`if not (Ne) then ... end`、`while Eq do ... end`、
+  `for _g<n>=1,1 do ... end`、`repeat ... until Ne`、`if Eq then ... else sv=(Ne) and sv end`。
+- **派发节点再随机外包一层** `while true do ... break end` / `for _f<n>=1,1 do ... end` / `repeat ... until true`。
+- 入口处的循环条件也是 `sv~=0` / `sv>0` / `not (sv==0)` 三选一。
+- 整台机器（`local` + `while`）作为**一个原子语句**插入，绝不拆开：`local` 和它的 `while` 一旦落到
+  不同分支，局部变量就走出作用域了（这一条是调试时踩到的真坑）。
+
+**和 3.5.5 的关系**：3.5.5 的状态号活在 VM 指令流里（16 位整数），这一步的状态号是 Lua 局部变量
+（`_s<n>` / `_f<n>` / `_g<n>`，每台机器唯一），两套东西不共用命名空间，也不会互相干扰；
+darklua 之后这些名字还会被 `rename_variables` 统一改掉。
+
+**代价**：每次语句执行要过一次二分派发（约 8~10 次比较）。`sha-time` 这类重计算用例实测
+CPU 时间从 0.18s → 6.9s（HEAD，已有加固链）→ 20s（再加平坦化），即这一步自己约 3 倍；
+`scripts/verify-ikrx.sh` 里单次运行的 `timeout` 相应从 60s 放宽到 300s。
+
+验证：22 用例 `PASS=19 / PASS*=1 / KNOWN=2 / FAIL=0`；12 条微测试 × 7 个随机种子全过（输出逐字节一致）；
+`sample/demo.obf.lua` 50,512 字节，输出与源码逐字节一致；`IKRX.zip` 干净解包重建后同样一致。
+
 ### 3.6 外层壳：`return select(2, "IKRX", (function(...) ... end)(...))`
 
 `Program.cs` 在把 VM 写进 `t2.lua` 之前，给整段代码套了一层壳：
@@ -394,7 +447,8 @@ hey gamer
 | `FAIL` | 0 | — |
 
 计时类用例（benchmark、sha-time…）混淆后变慢是预期的——VM 解释执行本就比原生字节码慢，
-数值本身被归一化，只比对结构。
+叠加 3.5.6 的控制流平坦化后再慢 3 倍左右（`sha-time` 从 6.9s CPU 涨到 20s），
+数值本身被归一化，只比对结构；单次运行的 `timeout` 是 300s。
 
 ### 5.3 已移除的、无法验证一致性的用例
 

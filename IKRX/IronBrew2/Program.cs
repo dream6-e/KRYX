@@ -146,6 +146,13 @@ namespace IronBrew2
 				string t2 = Path.Combine(path, "t2.lua");
 				string c = new Generator(context).GenerateVM(settings);
 
+				// 控制流平坦化：把壳里面的代码碎成最小块，用状态机串起来
+				if (settings.FlattenControlFlow)
+				{
+					Console.WriteLine("Flattening...");
+					c = new IronBrew2.Obfuscator.Control_Flow.Flattener().Flatten(c);
+				}
+
 				// 加一层外壳：整段 VM 被包进一个函数，用到的标准库/全局全部作为参数传进去，
 				// 外面再套 select(2, "IKRX", ...) —— "IKRX" 只是诱饵字符串，select 会把它丢掉，
 				// 真正的返回值（被混淆脚本自己的 return）原样透传出去。
