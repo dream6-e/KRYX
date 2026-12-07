@@ -72,27 +72,46 @@ namespace IronBrew2.Obfuscator.VM_Generation
 		}
 
 		// payload 的文本编码：真·base85（4 字节 -> 5 字符）。
-		// 字母表每次运行随机打乱，只从可打印 ASCII 里排掉 ' " \\ ? [ ] 和空白：
-		//   * 排除 ' " \\ 和空白 —— 写进 Lua 单引号字符串一个转义都不用；
-		//   * 排除 ? —— ?????? 只可能是水印；
-		//   * 排除 [ ] —— darklua 可能把字面量改成 [[...]]，避开方括号最省心。
+		// 字母表**不落盘**：解码端运行时用 Park–Miller LCG 对「可打印 ASCII 去掉
+		// ' " \\ ? [ ] 和空白」这 88 个字符做 Fisher–Yates 洗牌，取前 85 个。
+		// 洗牌种子由固定水印 "IKRX" 派生，所以两边算出来的是同一张表。
 		// 取值时整体 +1 偏移（0 号位从字母表第 2 个字符开始），解码端按同一张表反查。
-		private static readonly string AlphabetPool =
-			"!#$%&()*+,-./0123456789:;<=>@ABCDEFGHIJKLMNOPQRSTUVWXYZ^_`abcdefghijklmnopqrstuvwxyz{|}~";
-		public static readonly string Base85 = ShuffleAlphabet();
+		public const string AlphabetSeedText = "IKRX";
 		private static readonly ulong[] Pow85 = { 52200625, 614125, 7225, 85, 1 };
 
-		private static string ShuffleAlphabet()
+		private static long NextRandom(long s)
 		{
-			List<char> pool = AlphabetPool.ToList();
-			Random r = new Random();
+			long hi = s / 127773;
+			long lo = s - hi * 127773;
+			s = 16807 * lo - 2836 * hi;
+			if (s < 0) s += 2147483647;
+			return s;
+		}
+
+		private static string BuildAlphabet()
+		{
+			List<char> pool = new List<char>(88);
+			for (char c = (char)33; c <= (char)126; c++)
+			{
+				if (c == '\'' || c == '"' || c == '\\' || c == '?' || c == '[' || c == ']') continue;
+				pool.Add(c);
+			}
+
+			long s = 0;
+			foreach (char c in AlphabetSeedText) s = (s * 31 + c) % 2147483647;
+			if (s == 0) s = 1;
+
 			for (int i = pool.Count - 1; i > 0; i--)
 			{
-				int j = r.Next(i + 1);
+				s = NextRandom(s);
+				int j = (int)(s % (i + 1));
 				char tmp = pool[i]; pool[i] = pool[j]; pool[j] = tmp;
 			}
+
 			return new string(pool.Take(85).ToArray());
 		}
+
+		public static readonly string Base85 = BuildAlphabet();
 
 		// 水印字符：ɯ（U+026F，UTF-8 = C9 AF，2 字节）。编码时插进 payload 的一个随机位置，
 		// 写盘时显示成六个问号 ??????，解码前再换回来（水印本身不是数据，换回来之后按 #W 摘掉）。
@@ -483,7 +502,11 @@ local ToNumber = tonumber;";
 
 			if (settings.BytecodeCompress)
 			{
-				vm += "local A='" + Base85 + "'local V={}for h=0,84 do local x=(h+1)%85 V[Sub(A,x+1,x+1)]=h end;"
+				vm += "local P={}for c=33,126 do if c~=34 and c~=39 and c~=63 and c~=91 and c~=92 and c~=93 then P[#P+1]=Char(c)end end;"
+					+ "local s=0 for k=1,4 do s=(s*31+Byte('" + AlphabetSeedText + "',k))%2147483647 end;"
+					+ "local function nx()local hh=math.floor(s/127773)local ll=s-hh*127773 s=16807*ll-2836*hh if s<0 then s=s+2147483647 end return s end;"
+					+ "for i=#P,2,-1 do local j=nx()%(i)+1 local t=P[i] P[i]=P[j] P[j]=t end;"
+					+ "local A=Concat(P,'',1,85)local V={}for h=0,84 do local x=(h+1)%85 V[Sub(A,x+1,x+1)]=h end;"
 					+ PayloadWatermarkDefs
 					+ "local function decompress(b)local W=" + PayloadWatermarkLua + " local p=b:find('" + PayloadMask + "',1,true)"
 					+ "if p then b=Sub(b,1,p-1)..W..Sub(b,p+6)b=Sub(b,1,p-1)..Sub(b,p+#W)end;"
