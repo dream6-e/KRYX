@@ -82,7 +82,7 @@ namespace IronBrew2.Obfuscator.VM_Generation
 		// 过一遍 darklua 会被改成 Luau 的 \u{26f}（Lua 5.1 不认，会变成字面量），
 		// 所以用 Char(201)..Char(175) 在运行时拼出来，darklua 不会去折叠它。
 		public const string PayloadWatermark = "\u026F";
-		public static readonly string PayloadWatermarkLua = "Char(" + PayloadWatermarkByte1 + ")..Char(" + PayloadWatermarkByte2 + ")";
+		public static readonly string PayloadWatermarkLua = "Char(" + PayloadWatermarkByte1 + "," + PayloadWatermarkByte2 + ")";
 		public const int PayloadWatermarkByte1 = 201;   // C9
 		public const int PayloadWatermarkByte2 = 175;   // AF
 		public const string PayloadMask = "??????";
