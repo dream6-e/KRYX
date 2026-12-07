@@ -89,7 +89,7 @@ namespace IronBrew2.Obfuscator.VM_Generation
 		// 运行时 mm() 才把 2 字节的 ɯ 拼出来。darklua 不会折叠函数调用，这段原样保留。
 		public static readonly string PayloadWatermarkDefs =
 			"local m=function(...)return " + PayloadWatermarkByte1 + "," + PayloadWatermarkByte2 + " end;" +
-			"local mm=function(_)local mmm=a[1].char(m())return mmm end;";
+			"local mm=function(_)local mmm=string.char(m())return mmm end;";
 		public const string PayloadWatermarkLua = "mm()";
 		public const string PayloadMask = "??????";
 
@@ -434,27 +434,23 @@ namespace IronBrew2.Obfuscator.VM_Generation
 
 			byte[] bs = new Serializer(_context, settings).SerializeLChunk(_context.HeadChunk);
 			
-			// 标准库统一走一张混合键的中间表：产物里不再出现 string.xxx / table.xxx /
-			// math.xxx 这种一眼能认出来的调用，只有开头一处 {[1]=string,c=math,...}。
-			// 注意用 [1]= 而不是 1=：darklua 的解析器不接受裸数字键。
 			vm += @"
-local a={[1]=string,c=math,[3]=table,b=bit}
-local Byte         = a[1].byte;
-local Char         = a[1].char;
-local Sub          = a[1].sub;
-local Concat       = a[3].concat;
-local Insert       = a[3].insert;
-local LDExp        = a.c.ldexp;
+local Byte         = string.byte;
+local Char         = string.char;
+local Sub          = string.sub;
+local Concat       = table.concat;
+local Insert       = table.insert;
+local LDExp        = math.ldexp;
 local GetFEnv      = getfenv or function() return _ENV end;
 local Setmetatable = setmetatable;
 local Select       = select;
 
-local Unpack = unpack or a[3].unpack;
+local Unpack = unpack or table.unpack;
 local ToNumber = tonumber;";
 
 			if (settings.BytecodeCompress)
 			{
-				vm += "local A='" + Base85 + "'local V={}for h=0,84 do local x=(h+1)%85 V[Sub(A,x+1,x+1)]=h end;" + PayloadWatermarkDefs + "local function decompress(b)local W=" + PayloadWatermarkLua + " local p=a[1].find(b,'" + PayloadMask + "',1,true)if p then b=Sub(b,1,p-1)..W..Sub(b,p+6)b=Sub(b,1,p-1)..Sub(b,p+#W)end;local c,d,e=\"\",\"\",{}local f=256;local g={}for h=0,f-1 do g[h]=Char(h)end;local i=1;local function k()local l=V[Sub(b,i,i)]i=i+1;local m=0;for h=i,i+l-1 do m=m*85+V[Sub(b,h,h)]end i=i+l;return m end;c=Char(k())e[1]=c;while i<#b do local n=k()if g[n]then d=g[n]else d=c..Sub(c, 1,1)end;g[f]=c..Sub(d, 1,1)e[#e+1],c,f=d,d,f+1 end;return Concat(e)end;";
+				vm += "local A='" + Base85 + "'local V={}for h=0,84 do local x=(h+1)%85 V[Sub(A,x+1,x+1)]=h end;" + PayloadWatermarkDefs + "local function decompress(b)local W=" + PayloadWatermarkLua + " local p=b:find('" + PayloadMask + "',1,true)if p then b=Sub(b,1,p-1)..W..Sub(b,p+6)b=Sub(b,1,p-1)..Sub(b,p+#W)end;local c,d,e=\"\",\"\",{}local f=256;local g={}for h=0,f-1 do g[h]=Char(h)end;local i=1;local function k()local l=V[Sub(b,i,i)]i=i+1;local m=0;for h=i,i+l-1 do m=m*85+V[Sub(b,h,h)]end i=i+l;return m end;c=Char(k())e[1]=c;while i<#b do local n=k()if g[n]then d=g[n]else d=c..Sub(c, 1,1)end;g[f]=c..Sub(d, 1,1)e[#e+1],c,f=d,d,f+1 end;return table.concat(e)end;";
 				vm += "local ByteString=decompress('" + CompressedToString(Compress(bs)) + "');\n";
 			}
 			else

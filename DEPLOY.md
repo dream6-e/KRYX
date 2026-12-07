@@ -163,29 +163,24 @@ local W=mm()   -- 运行时才得到「ɯ」
 darklua 不会折叠函数调用（我们没开 `compute_expression`），这段原样保留，只做重命名。
 - 因为 TOP 层是文本而不是二进制，产物依旧是纯 ASCII，`luac`/编辑器都不会被字节值干扰。
 
-### 3.6 标准库表化（`string` / `table` / `math` / `bit`）
+### 3.6 外层壳：`return select(2, "IKRX", (function(...) ... end)(...))`
 
-VM 模板里原本是这样开头的：
-
-```lua
-local Byte = string.byte;  local Char = string.char;  ...
-local LDExp = math.ldexp;  local BitXOR = bit and bit.bxor or ...
-```
-
-`string.byte` / `math.ldexp` / `bit.bxor` 这类写法等于把用到的库直接摊在明面上。现在改成
-先收进一张**混合键的中间表**，再从中取：
+`Program.cs` 在把 VM 写进 `t2.lua` 之前，给整段代码套了一层壳：
 
 ```lua
-local a={[1]=string,c=math,[3]=table,b=bit}
-local Byte = a[1].byte;   local Char = a[1].char;   local Sub = a[1].sub;
-local Concat = a[3].concat;  local Insert = a[3].insert;  local LDExp = a.c.ldexp;
-local BitXOR = a.b and a.b.bxor or function(a,b) ...
+return select(2,"IKRX",(function(string,table,math,bit,print,getfenv,setmetatable,select,unpack,tonumber)
+    ... 整个 VM + payload ...
+    return Wrap(Deserialize(),{},g())()
+end)(string,table,math,bit,print,getfenv,setmetatable,select,unpack,tonumber))
 ```
 
-- 产物里再没有 `string.` / `table.` / `math.` / `bit.` 的调用形式（`grep` 为 0），只剩开头这一处表定义
-- 解码器的 `b:find(...)` 也改成显式库调用 `a[1].find(b, ...)`（等价于 `string.find`）
-- 坑：表构造里**不能写裸数字键** `{1=string,...}` —— darklua 的解析器会报
-  `unexpected token '=' ... expected '}'`，必须写 `{[1]=string,...}`
+- **为什么是 `select(2, ...)`**：`"IKRX"` 是诱饵，`select` 从第 2 个参数开始返回，所以外面看起来
+  在「返回一个字符串」，实际返回的是被混淆脚本自己的 `return`；脚本不返回值时这里也不返回。
+- **为什么要包函数**：用到的标准库和全局一次性作为**形参**传进去，函数体里 `string.xxx` / `table.xxx`
+  全是局部变量访问，不再是全局查找；顺带把 `print`、`getfenv` 这些也一起塞进去。
+- 参数表固定为 `string,table,math,bit,print,getfenv,setmetatable,select,unpack,tonumber`；
+  其中 `bit`/`unpack` 在纯 Lua 5.1 下可能是 nil，VM 里本来就做了 `bit and bit.bxor or ...` 兜底。
+- darklua 会把形参重命名（`a,b,c...`），所以产物里看不出这是 `string`/`table`。
 
 ---
 
