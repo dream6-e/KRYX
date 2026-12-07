@@ -4,6 +4,8 @@ using System.Linq;
 using System.Text;
 using IronBrew2.Bytecode_Library.IR;
 using IronBrew2.Obfuscator;
+using IronBrew2.Obfuscator.Opcodes;
+using IronBrew2.Extensions;
 
 namespace IronBrew2.Bytecode_Library.Bytecode
 {
@@ -120,13 +122,39 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 					
 					// 写的是随机 16 位 ID，不是连续的 VIndex
 					opCode = _context.OpcodeIds[(cData.WrittenOpcode ?? virtualOpcode).VIndex];
+
+					InstructionType typeBefore = inst.InstructionType;
 					virtualOpcode?.Mutate(inst);
+
+					// 寄存器置换要等 Mutate 把指令类型定型之后再定：
+					//   ABC        三个字段都是 16 位 → 六种随便换
+					//   AsBxC      B 是 32 位的跳转目标 → 只能原地，或者 A/C 互换
+					//   ABx/AsBx   字段宽度不同 → 保持原样
+					// Mutate 改了指令类型的（比较/跳转/闭包这一类）字段布局也跟着变，
+					// 再置换就说不清了，直接保持原样
+					bool safePerm = typeBefore == inst.InstructionType && !virtualOpcode.NoPermute;
+
+					if (virtualOpcode is OpMutated mu && mu.Registers == null)
+					{
+						if (!safePerm)
+							mu.Registers = new[] { 0, 1, 2 };
+						else if (inst.InstructionType == InstructionType.ABC)
+						{
+							int[] r3 = { 0, 1, 2 };
+							r3.Shuffle();
+							mu.Registers = r3;
+						}
+						else if (inst.InstructionType == InstructionType.AsBxC)
+							mu.Registers = Random.Shared.Next(2) == 0
+								? new[] { 0, 1, 2 }
+								: new[] { 2, 1, 0 };
+						else
+							mu.Registers = new[] { 0, 1, 2 };
+					}
 				}
 
 				int t = (int)inst.InstructionType;
 				int m = (int)inst.ConstantMask;
-				WriteByte((byte)((t << 1) | (m << 3)));
-				WriteInt16((short)opCode);
 				
 				int b = inst.B;
 				int c = inst.C;
@@ -135,27 +163,48 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 				int[] perm = FieldOrders[opCode % 6];
 				bool asc = opCode % 2 == 0;
 
+				// 变异副本把逻辑槽写到了不同的物理槽里；2 字节的掩码位也跟着搬
+				int[] physOf = (cData?.Opcode as OpMutated)?.Registers ?? new[] { 0, 1, 2 };
+
+				// 物理槽 p 上放的是哪个逻辑槽
+				int[] logicalOf = new int[3];
+				for (int i = 0; i < 3; i++)
+					logicalOf[physOf[i]] = i;
+
+				// ConstantMask 的位（RA=1, RB=2, RC=4）是逻辑位，写到流里要换成物理位
+				int m2 = 0;
+				for (int i = 0; i < 3; i++)
+					if ((m & (1 << i)) != 0)
+						m2 |= 1 << physOf[i];
+				m = m2;
+
+				WriteByte((byte)((t << 1) | (m << 3)));
+				WriteInt16((short)opCode);
+
+				int OperandValue(int logical) =>
+					logical == 0 ? inst.A : (logical == 1 ? b : c);
+
 				void WriteField(int slot)
 				{
+					// slot 是物理槽：宽度看物理位置，取值看落在它上面的逻辑操作数
+					int v = OperandValue(logicalOf[slot]);
+
 					switch (inst.InstructionType)
 					{
 						case InstructionType.ABC:
-							if (slot == 0) WriteInt16((short)inst.A);
-							else if (slot == 1) WriteInt16((short)b);
-							else WriteInt16((short)c);
+							WriteInt16((short)v);
 							break;
 						case InstructionType.ABx:
-							if (slot == 0) WriteInt16((short)inst.A);
-							else WriteInt32(b);
+							if (slot == 0) WriteInt16((short)v);
+							else WriteInt32(v);
 							break;
 						case InstructionType.AsBx:
-							if (slot == 0) WriteInt16((short)inst.A);
-							else WriteInt32(b + (1 << 16));
+							if (slot == 0) WriteInt16((short)v);
+							else WriteInt32(v + (1 << 16));
 							break;
 						case InstructionType.AsBxC:
-							if (slot == 0) WriteInt16((short)inst.A);
-							else if (slot == 1) WriteInt32(b + (1 << 16));
-							else WriteInt16((short)c);
+							if (slot == 1) WriteInt32(v + (1 << 16));
+							else WriteInt16((short)v);
 							break;
 					}
 				}

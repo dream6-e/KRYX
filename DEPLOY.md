@@ -196,6 +196,36 @@ VM 生成的产物里，序列化后的字节码先被 LZW 压缩，再编码成
 - 实测：解出 base85 + LZW 之后，序列化流里搜不到 `KRYX Sample` / `alpha` 等字符串；
   把解码端哈希乘数从 33 改成 34，产物立刻报 `attempt to compare number with nil` —— 说明这条流真的在起作用。
 
+### 3.5.3 handler 寄存器置换变体（补完 `OpMutated.Registers`）
+
+原作者给每个 opcode 副本留了 `Registers` 字段，但没用起来（`GetObfuscated` 直接返回原 handler）。
+现在每个变异副本会挑一个自己的「逻辑槽 → 物理槽」映射，指令流按物理槽写、handler 按物理槽读：
+
+| | 含义 |
+|---|---|
+| `Registers[逻辑槽] = 物理槽` | A/B/C 三个槽位重新排列 |
+| 指令流侧 | `WriteField(物理槽)`：字段宽度看物理槽的位置，取值取落在该物理槽上的逻辑操作数 |
+| `ConstantMask` | `RA/RB/RC` 位按同一张表搬到物理位（`1<<physOf[i]`），解码端仍按物理位读 |
+| handler 侧 | `OP_A/OP_B/OP_C` → `OP__A/OP__B/OP__C`，最后统一替换成 `Inst[2..4]` 的下标 |
+
+分配规则（在 `SerializeLChunk` 里 `Mutate()` **之后**按**真实**指令类型决定）：
+
+- `ABC`：A/B/C 都是 16 位 → 六种排列随便挑；
+- `AsBxC`：B 是 32 位跳转目标，VM 用 `S == OP_B` 判断 32 位读，所以只能 `{0,1,2}` 或 `{2,1,0}`；
+- `ABx`/`AsBx`：字段宽度不对称 → 保持恒等。
+
+两个必须绕开的坑：
+
+1. **时序**：`Mutate()` 会把 `Le/Lt/Gt/Ge/Eq` 这类从 `ABC` 改成 `AsBxC`（B 变成跳转目标），
+   所以在 `GenerateMutations`/`FoldMutations` 里提前按旧类型分配会把 B 塞进槽 2，
+   运行时 `S == OP_B` 判不出来 → 32 位跳转目标读成 16 位 → `if` 恒假、`while` 死循环。分配必须放到序列化时。
+2. **super operator**：它是把几个子指令的 handler 直接拼在一起的，指令流里存的是 super operator
+   自己的操作数，子指令再置换就错位了 → 被折叠成 super operator 的子指令统一标 `NoPermute`
+   （以及 `Mutate()` 改了指令类型的一律保持恒等）。
+
+实测：`PASS=19 / PASS*=1 / KNOWN=2 / FAIL=0`（22 用例）；12 条微测试（比较、`if`、`while`、`repeat`、
+`for`、表、闭包、字符串方法）全过；`sample/demo.obf.lua` 23,620 字节，输出与源码逐字节一致。
+
 ### 3.6 外层壳：`return select(2, "IKRX", (function(...) ... end)(...))`
 
 `Program.cs` 在把 VM 写进 `t2.lua` 之前，给整段代码套了一层壳：

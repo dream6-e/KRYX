@@ -211,12 +211,9 @@ namespace IronBrew2.Obfuscator.VM_Generation
 
 				for (int i = 0; i < r.Next(35, 50); i++)
 				{
-					int[] rand = {0, 1, 2};
-					rand.Shuffle();
-
 					OpMutated mut = new OpMutated();
 
-					mut.Registers = rand;
+					// Registers 等指令真正折叠到它身上时，在 SerializeLChunk 里按类型再分配
 					mut.Mutated = opc;
 						
 					mutated.Add(mut);
@@ -487,6 +484,12 @@ namespace IronBrew2.Obfuscator.VM_Generation
 				
 				Console.WriteLine("Created " + megaOperators.Count + " mega super operators.");
 				
+				// super operator 是把子指令的 handler 直接拼在一起的，指令流里存的是
+				// super operator 自己的操作数，所以子指令不能做寄存器置换
+				foreach (OpSuperOperator so in megaOperators)
+					foreach (VOpcode sub in so.SubOpcodes)
+						sub.NoPermute = true;
+
 				virtuals.AddRange(megaOperators);
 				
 				FoldAdditionalSuperOperators(_context.HeadChunk, megaOperators, ref folded);
@@ -496,6 +499,10 @@ namespace IronBrew2.Obfuscator.VM_Generation
 				
 				Console.WriteLine("Created " + miniOperators.Count + " mini super operators.");
 				
+				foreach (OpSuperOperator so in miniOperators)
+					foreach (VOpcode sub in so.SubOpcodes)
+						sub.NoPermute = true;
+
 				virtuals.AddRange(miniOperators);
 				
 				FoldAdditionalSuperOperators(_context.HeadChunk, miniOperators, ref folded);
@@ -724,7 +731,11 @@ local ToNumber = tonumber;";
 			vm = vm.Replace("OP_ENUM", "1")
 				.Replace("OP_A", "2")
 				.Replace("OP_B", "3")
-				.Replace("OP_C", "4");
+				.Replace("OP_C", "4")
+				// 变异副本用的物理槽占位符（必须在上面三个之后替换）
+				.Replace("OP__A", "2")
+				.Replace("OP__B", "3")
+				.Replace("OP__C", "4");
 
 			
 			return vm;
