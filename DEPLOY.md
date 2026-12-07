@@ -5,7 +5,9 @@
 > 另有 4 个依赖 Roblox 全局、在标准 Lua 5.1 下根本跑不起来的用例已从 `IKRX.zip` 移除（见 §5.3）。
 >
 > 测试环境：Debian 12 / x86_64 / 2 核，.NET SDK **8.0.428**、运行时 **8.0.34**，
-> 参考运行时 Lua **5.1.5**（仓库自带 ELF）。
+> 参考运行时 Lua **5.1.5**（仓库自带 ELF），源码压缩器 **darklua 0.19.0**
+> （包内源码 `IKRX/darklua-main/` + 预编译二进制 `IKRX/darklua-bin/darklua`，
+> 已替换掉原来的 LuaSrcDiet，见 §3.4）。
 
 ---
 
@@ -15,7 +17,8 @@
 bash scripts/setup-dotnet8.sh   # 拼接 9 个分卷 tarball -> 安装 SDK 8.0.428 到 ~/.dotnet   (~9 s)
 bash scripts/build-ikrx.sh      # 解包 IKRX.zip -> 迁到 net8.0 -> dotnet build -c Release   (~5 s)
 bash scripts/run-ikrx.sh IKRX/Tests/print.lua      # 混淆单个文件，产出 print.obf.lua
-bash scripts/verify-ikrx.sh     # 26 个用例全量回归                                       (~27 s)
+bash scripts/verify-ikrx.sh     # 22 个用例全量回归                                       (~25 s)
+bash scripts/build-darklua.sh   # 可选：从源码重建 darklua（默认用包内预编译二进制）
 ```
 
 脚本是幂等的，重复执行只会跳过已完成的部分。每个脚本都支持用环境变量指定路径：
@@ -25,6 +28,9 @@ bash scripts/verify-ikrx.sh     # 26 个用例全量回归                      
 | `DOTNET` | `$HOME/.dotnet/dotnet` | 指定 .NET 8 SDK |
 | `IKRX_DIR` | `$PWD/IKRX` | 指定 IKRX 解包目录 |
 | `VERIFY_DIR` | `/tmp/ikrx-verify` | 回归用例的临时工作目录 |
+
+> 现在整条链路**不需要 Rust**：darklua 以预编译二进制随 `IKRX.zip` 发布。
+> 只有想自己从源码重建时才需要 `scripts/build-darklua.sh`（它会先装 Rust 1.88.0）。
 
 `IKRX/` 是解包出来的工作副本，已加入 `.gitignore`；源包 `IKRX.zip` 仍是唯一事实来源。
 
@@ -36,7 +42,7 @@ bash scripts/verify-ikrx.sh     # 26 个用例全量回归                      
 |---|---|---|
 | .NET SDK 8.0.428 | `~/.dotnet` | 仓库根目录 `dotnet-sdk-8.0.428-linux-x64.1..9.tar.gz`（同一个 tarball 被切成 9 份，按序号 `cat` 拼接后 `gzip -t` 校验通过） |
 | 参考运行时 `lua5.1` / `luac5.1` / `luau` / `luau-compile` | `IKRX/toolchains/bin/` | IKRX.zip 自带 ELF，zip 打包会丢可执行位，脚本里统一 `chmod +x` |
-| Lua 源码压缩器 | `IKRX/Lua/Minifier/luasrcdiet.lua` | IKRX.zip 自带 |
+| Lua 源码压缩器 `darklua` 0.19.0 | `IKRX/darklua-bin/darklua`（预编译）+ `IKRX/darklua-main/`（源码） | IKRX.zip 自带；源码构建脚本见 §3.4 |
 
 > 注意：这个环境**不需要 nuget.org**。迁移后工程没有任何 `PackageReference`，
 > `dotnet restore` 完全离线完成（实测 0 个包下载）。
@@ -62,7 +68,7 @@ bash scripts/verify-ikrx.sh     # 26 个用例全量回归                      
 
 以上两步由 `scripts/patch_ikrx_net8.py` 幂等完成。
 
-### 3.3 `/usr/bin/luac` 与 `/usr/bin/luajit`
+### 3.3 `/usr/bin/luac` 与 `/usr/bin/darklua`
 
 `IronBrew2/Program.cs` 在 Unix 上写死：
 
@@ -70,36 +76,66 @@ bash scripts/verify-ikrx.sh     # 26 个用例全量回归                      
 string OS = Environment.OSVersion.Platform == PlatformID.Unix ? "/usr/bin/" : "";
 ```
 
-然后依次调用 `luac`（把 .lua 编译成 Lua 5.1 字节码）和 `luajit`（跑纯 Lua 写的
-`luasrcdiet.lua` 压缩器）。仓库自带的 `toolchains/bin` 里有 `luac5.1` 和 `lua5.1`，
+然后依次调用 `luac`（把 .lua 编译成 Lua 5.1 字节码）和 `darklua`（源码压缩）。
 `scripts/ensure-lua-tools.sh` 用软链接把它们接到 `/usr/bin`：
 
 ```
-/usr/bin/luac   -> IKRX/toolchains/bin/luac5.1
-/usr/bin/luajit -> IKRX/toolchains/bin/lua5.1
+/usr/bin/luac    -> IKRX/toolchains/bin/luac5.1
+/usr/bin/darklua -> IKRX/darklua-bin/darklua        （没有预编译二进制时回退到
+                     IKRX/darklua-main/target/release/darklua）
 ```
 
-`luajit` 在这里只承担"执行纯 Lua 5.1 脚本"的角色，官方 Lua 5.1.5 可以完全顶替，
-不影响压缩结果（回归用例里的 output 逐字节比对可以证明这一点）。
 软链接在仓库之外，沙箱重置后重跑一次脚本即可。
+
+### 3.4 源码压缩器：LuaSrcDiet → darklua 0.19.0
+
+原来流水线里有两处调用纯 Lua 写的 **LuaSrcDiet**（`IKRX/Lua/Minifier/luasrcdiet.lua`，
+由 `luajit` 执行）。现已全部换成包内自带的 **darklua 0.19.0**，`Program.cs` 里两处调用点：
+
+| 位置 | 阶段 | 命令（Unix） | 规则 |
+|---|---|---|---|
+| 去注释（`t0.lua`） | 编译前，先把注释里的字符串摘掉 | `darklua process <input> temp/t0.lua --config darklua-strip.json` | `remove_comments` |
+| 压缩（`t3.lua`） | 生成 VM 之后，最终产物压缩 | `darklua process temp/t2.lua temp/t3.lua --config darklua-minify.json --format dense` | `remove_comments` + `remove_spaces` + `rename_variables` |
+
+两份配置由 `Program.cs` 在 `cwd` 下写成 `darklua-strip.json` / `darklua-minify.json`
+（纯 ASCII，用 Latin-1 写盘，避免 BOM 影响 darklua 解析）。`Lua/Minifier/` 已随替换从
+`IKRX.zip` 删除，混淆流程本身（`luac` → 反序列化 → 控制流混淆 → VM 生成 → 压缩）没有任何变化。
+
+**为什么 darklua：** 原环境的 `luajit` 只是用来执行纯 Lua 5.1 脚本，而 LuaSrcDiet 在
+`luajit`/标准 Lua 5.1 下的输出稳定性依赖运行时；darklua 是单个原生二进制，规则显式、
+可复现，且 `--format dense` 的压缩率与 LuaSrcDiet 同档（22 个用例产物大小相当）。
+
+**离线重建 darklua（可选）：** 沙箱里 crates.io 不可达，`scripts/build-darklua-offline.py`
+用「`[patch.crates-io]` 指向 `~/.darklua-src` 的 GitHub 源码 + 平台专用包占位 + 依赖图扩容」
+的方式迭代收敛，`scripts/vendor-darklua-deps.py` 负责按 crate 名到 GitHub 取对应版本的
+源码（映射表 `scripts/darklua-crate-hints.json`）。用法：
+
+```bash
+bash scripts/build-darklua.sh            # 装 Rust 1.88.0（tools/bootstrap-rust.sh）+ 离线构建
+bash scripts/build-darklua.sh --max-rounds 40
+```
+
+构建成功后会把二进制 `strip` 后复制到 `IKRX/darklua-bin/darklua`（约 8.5 MB），
+`ensure-lua-tools.sh` 优先用这份预编译二进制，因此**部署侧不需要 Rust**。
 
 ---
 
 ## 4. 一个容易踩的坑：工作目录
 
-`Program.cs` 在 `cwd` 下建 `temp/`，然后用**相对路径** `../Lua/Minifier/luasrcdiet.lua`
-调压缩器。也就是说 **cwd 的父目录必须存在 `Lua/`**——这正是原包里 `bin/Debug/` 与
-`bin/Debug/Lua/` 同级的原因。
+`Program.cs` 把所有中间文件写在 **`cwd`** 下：先在 `cwd` 里编译/混淆，再把 `temp/t2.lua`
+交给 darklua 生成 `temp/t3.lua`，最后落到 `cwd/out.lua`。它不读 `cwd` 之外的文件，
+所以只要在一个干净的空目录里跑即可。
 
-`scripts/run-ikrx.sh` 因此会为每次混淆准备这样一个目录，再在其中的 `run/` 子目录里执行：
+`scripts/run-ikrx.sh` 为每次混淆准备一个独立目录，再在其中的 `run/` 子目录里执行：
 
 ```
 IKRX/.work/<文件名>/
-├── Lua -> ../../Lua
 └── run/
     ├── <文件名>.lua
-    ├── out.lua          # 混淆产物
-    └── temp/            # 中间文件（t0/t2/t3.lua、luac.out）
+    ├── out.lua                 # 混淆产物
+    ├── darklua-strip.json      # 第一遍（去注释）的 darklua 配置
+    ├── darklua-minify.json     # 第二遍（压缩）的 darklua 配置
+    └── temp/                   # 中间文件（t0/t1/t2/t3.lua、luac.out）
 ```
 
 ---
@@ -119,11 +155,9 @@ Created 158 mutations.
 Used 4 mutations.
 ...
 Minifying...
-LuaSrcDiet: Puts your Lua 5.1+ source code on a diet
-...
 Watermark...
 Done!
-[run] 产物: /home/user/KRYX/IKRX/Tests/print.obf.lua (9475 字节)
+[run] 产物: /home/user/KRYX/IKRX/Tests/print.obf.lua (9689 字节)
 
 $ IKRX/toolchains/bin/lua5.1 IKRX/Tests/print.lua
 hey gamer
@@ -169,13 +203,16 @@ hey gamer
 1. **仅支持 Lua 5.1 字节码。** 流水线的第一步是 `luac`（Lua 5.1），Luau 语法
    （类型标注、`continue`、字符串插值等）无法通过这一步；包里的 `luau` / `luau-compile`
    是给 KRYX（Rust）项目用的参考运行时，本流程未使用。
-2. **`/usr/bin` 软链接在仓库之外。** 沙箱重启后 `~/.dotnet` 和 `/usr/bin/luac`
-   都会消失，重跑 `setup-dotnet8.sh` + `build-ikrx.sh` 即可恢复（后者内部会调用
-   `ensure-lua-tools.sh`）。
+2. **`/usr/bin` 软链接在仓库之外。** 沙箱重启后 `~/.dotnet`、`/usr/bin/luac`、
+   `/usr/bin/darklua` 都会消失，重跑 `setup-dotnet8.sh` + `build-ikrx.sh` 即可恢复
+   （后者内部会调用 `ensure-lua-tools.sh`）。
 3. **SDK 分卷不能单独解压。** 9 个 `*.tar.gz` 是同一个 gzip 流的分片，只有按序号拼接后
    才是完整 tarball；脚本用 `cat ...{1,2,...,9}.tar.gz` 保证顺序。
 4. `IKRX.zip` 里的 `IronBrew2 CLI/bin/Debug/` 是 2023 年的 Windows netcoreapp3.1 构建产物
-   （含 `luac.exe` / `luajit.exe`），在 Linux 上不参与构建，可忽略。
+   （含 `luac.exe`，已不含 LuaSrcDiet），在 Linux 上不参与构建，可忽略。
+5. **`IKRX/darklua-bin/darklua` 是针对 linux-x64 / glibc 编的。** 换架构或换 libc 时用
+   `bash scripts/build-darklua.sh` 从 `IKRX/darklua-main/` 重建；darklua 源码依赖
+   （`vendor/` 之外的 crates）由离线脚本从 GitHub 拉取，构建机需要能访问 `github.com`。
 
 ---
 

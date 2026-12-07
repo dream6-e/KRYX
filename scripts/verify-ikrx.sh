@@ -28,7 +28,6 @@ pass=0; errtext=0; known=0; fail=0; failed=()
 for src in "$SRC"/Tests/*.lua; do
     name=$(basename "$src" .lua)
     d="$OUT/$name"; mkdir -p "$d/run"
-    ln -s "$SRC/Lua" "$d/Lua"
     cp "$src" "$d/run/$name.lua"
 
     ( cd "$d/run"

@@ -3,9 +3,8 @@
 # 用法: bash scripts/run-ikrx.sh <input.lua> [output.lua]
 #   默认输出 <input>.obf.lua（同目录）。
 #
-# 为什么要有这个包装：Program.cs 会 chdir 到自己的 cwd 里执行 luac/luajit，
-# 且命令行里用的是相对路径 ../Lua/Minifier/luasrcdiet.lua。
-# 所以 cwd 的父目录必须有一份 Lua/（原 zip 里 bin/Debug 与 Lua 同级就是这个原因）。
+# 为什么要有这个包装：Program.cs 把所有中间文件写在 cwd 下，
+# 用独立目录跑可以避免污染项目目录，也方便对比产物。
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -25,7 +24,6 @@ STEM=$(basename "${INPUT%.*}")
 WORK="$SRC/.work/$STEM"
 rm -rf "$WORK"
 mkdir -p "$WORK/run"
-ln -s "$SRC/Lua" "$WORK/Lua"          # 让 ../Lua/Minifier/luasrcdiet.lua 可解析
 cp "$INPUT" "$WORK/run/$STEM.lua"
 
 cd "$WORK/run"

@@ -13,7 +13,8 @@
 bash scripts/setup-dotnet8.sh    # 用仓库里分卷的 SDK tarball 装 .NET 8.0.428 到 ~/.dotnet
 bash scripts/build-ikrx.sh       # 解包 IKRX.zip -> 迁到 net8.0 -> dotnet build -c Release
 bash scripts/run-ikrx.sh IKRX/Tests/print.lua   # 混淆单个文件，产出 print.obf.lua
-bash scripts/verify-ikrx.sh      # 26 个测试用例全量回归（源文件输出 vs 混淆产物输出）
+bash scripts/verify-ikrx.sh      # 22 个测试用例全量回归（源文件输出 vs 混淆产物输出）
+bash scripts/build-darklua.sh    # 可选：离线重建 darklua（默认用 IKRX/darklua-bin/darklua）
 ```
 
 详细说明、改动点与验收结果见 **[DEPLOY.md](DEPLOY.md)**。
