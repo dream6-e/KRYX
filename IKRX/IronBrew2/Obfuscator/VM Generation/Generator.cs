@@ -532,7 +532,7 @@ local ToNumber = tonumber;";
 					+ "local function nx()local hh=math.floor(s/127773)local ll=s-hh*127773 s=16807*ll-2836*hh if s<0 then s=s+2147483647 end return s end;"
 					+ "for i=#P,2,-1 do local j=nx()%(i)+1 local t=P[i] P[i]=P[j] P[j]=t end;"
 					+ "local A=Concat(P,'',1,85)local V={}for h=0,84 do local x=(h+1)%85 V[Sub(A,x+1,x+1)]=h end;"
-					+ "local W=" + PayloadWatermarkLua + " local p=b:find('" + PayloadMask + "',1,true)"
+					+ "local W=" + PayloadWatermarkLua + " local p=string.find(b,'" + PayloadMask + "',1,true)"
 					+ "if p then b=Sub(b,1,p-1)..W..Sub(b,p+6)b=Sub(b,1,p-1)..Sub(b,p+#W)end;"
 					+ "local t={}local i=1;while i<=#b do local v=0;for h=i,i+4 do v=v*85+V[Sub(b,h,h)]end;i=i+5;"
 					+ "t[#t+1]=Char(math.floor(v/16777216)%256)t[#t+1]=Char(math.floor(v/65536)%256)"
