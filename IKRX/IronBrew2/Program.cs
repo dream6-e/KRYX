@@ -146,6 +146,9 @@ namespace IronBrew2
 				string t2 = Path.Combine(path, "t2.lua");
 				string c = new Generator(context).GenerateVM(settings);
 
+				if (Environment.GetEnvironmentVariable("IKRX_DUMP_VM") != null)
+					File.WriteAllText(Path.Combine(path, "vm_pre.lua"), c, _fuckingLua);
+
 				// 控制流平坦化：把壳里面的代码碎成最小块，用状态机串起来
 				if (settings.FlattenControlFlow)
 				{

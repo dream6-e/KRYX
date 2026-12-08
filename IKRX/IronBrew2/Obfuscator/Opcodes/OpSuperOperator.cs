@@ -44,13 +44,13 @@ namespace IronBrew2.Obfuscator.Opcodes
 
 			switch (n % 7)
 			{
-				case 0: return "InstrPoint=InstrPoint+1;Inst=Instr[InstrPoint];";
-				case 1: return $"InstrPoint=InstrPoint+1;local {v}=Instr;Inst={v}[InstrPoint];";
-				case 2: return $"local {v}=InstrPoint+1;InstrPoint={v};Inst=Instr[{v}];";
-				case 3: return "Inst=Instr[InstrPoint+1];InstrPoint=InstrPoint+1;";
-				case 4: return $"local {v}=Instr;Inst={v}[InstrPoint+1];InstrPoint=InstrPoint+1;";
-				case 5: return $"Inst=Instr[InstrPoint+1];Inst=Instr[InstrPoint+1];InstrPoint=InstrPoint+1;local {v}={n % 251};";
-				default: return $"InstrPoint=InstrPoint+1;local {v}=InstrPoint;Inst=Instr[{v}];";
+				case 0: return ";InstrPoint=InstrPoint+1;Inst=Instr[InstrPoint];";
+				case 1: return $";InstrPoint=InstrPoint+1;local {v}=Instr;Inst={v}[InstrPoint];";
+				case 2: return $";local {v}=InstrPoint+1;InstrPoint={v};Inst=Instr[{v}];";
+				case 3: return ";Inst=Instr[InstrPoint+1];InstrPoint=InstrPoint+1;";
+				case 4: return $";local {v}=Instr;Inst={v}[InstrPoint+1];InstrPoint=InstrPoint+1;";
+				case 5: return $";Inst=Instr[InstrPoint+1];Inst=Instr[InstrPoint+1];InstrPoint=InstrPoint+1;local {v}={n % 251};";
+				default: return $";InstrPoint=InstrPoint+1;local {v}=InstrPoint;Inst=Instr[{v}];";
 			}
 		}
 

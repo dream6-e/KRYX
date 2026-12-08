@@ -511,6 +511,12 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			// 静态折叠器必须先跑完整个反序列化才知道每个阈值是多少
 			string tb = FreshName(vmNames);
 			List<string> tbEntries = new List<string>();
+
+			// handler 塑形用的两张表：q 是只读的运行时值（门控条件、草稿槽的键），
+			// sp 是只写不读的草稿区
+			string qn = FreshName(vmNames), spn = FreshName(vmNames);
+			List<string> qEntries = new List<string>();
+			HandlerShader shader;
 			string jk0 = "0x" + r.Next(2, 0x40).ToString("X2");
 			string jk1 = "0x" + r.Next(2, 0x40).ToString("X2");
 			string jk2 = "0x" + r.Next(2, 0x40).ToString("X2");
@@ -598,6 +604,21 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			string vm = "";
 
 			byte[] bs = new Serializer(_context, settings).SerializeLChunk(_context.HeadChunk);
+
+			// q 表：每条从 payload 里随机取 2 字节再加一个补偿常数，
+			// 运行时才知道值，静态看只是一串字节下标
+			for (int i = 0; i < 24; i++)
+			{
+				// 下标是 Lua 的 1 基：必须保证 [off0, off0+1] 落在 ByteString 里，
+				// 否则 Byte() 返回 nil、整张表当场算崩（0 号位在 Lua 里也是 nil）
+				int lim0 = Math.Max(2, bs.Length - 2);
+				int off0 = r.Next(1, lim0);
+				int k0 = r.Next(1, 65536);
+				qEntries.Add("(Byte(ByteString,0x" + off0.ToString("X") + ")*0x100+Byte(ByteString,0x"
+					+ (off0 + 1).ToString("X") + ")+0x" + k0.ToString("X") + ")%0x10000");
+			}
+
+			shader = new HandlerShader(r, qn, spn);
 			
 			vm += @"
 local Byte         = string.byte;
@@ -756,9 +777,10 @@ end;";
 			ComputeInstrs(_context.HeadChunk);
 			
 			// 死叶子预算：整棵树的假分支总数上限，防止产物无节制膨胀
-			int deadBudget = 36;
+			int deadBudget = 16;
 
-			string Handler(int idx) => virtuals[idx].GetObfuscated(_context);
+			string Handler(int idx, bool shape = true) =>
+				shape ? shader.Shape(virtuals[idx].GetObfuscated(_context)) : virtuals[idx].GetObfuscated(_context);
 
 			// 阈值表：每条从 payload 里随机位置取 2 字节，加一个补偿常数，
 			// 运行时正好等于要的比较值；静态看只有一堆字节下标和十六进制数
@@ -939,23 +961,25 @@ end;";
 
 				deadBudget--;
 
-				string h1 = Handler(r.Next(virtuals.Count));
-				string h2 = Handler(r.Next(virtuals.Count));
+				string h1 = Handler(r.Next(virtuals.Count), false);
+				string h2 = Handler(r.Next(virtuals.Count), false);
 
+				// 每段之间都要有分隔符：段可能以 end 结尾，段首可能以 local/InstrPoint 开头，
+				// 中间不加 ";" 会被词法拼成一个标识符
 				switch (r.Next(6))
 				{
 					case 0:
-						return $"if {Impossible()} then {h1}{DeadFetch()}{h2} end;";
+						return $"if {Impossible()} then {h1};{DeadFetch()}{h2}; end;";
 					case 1:
-						return $"if {Impossible()} then {h1} end;";
+						return $"if {Impossible()} then {h1}; end;";
 					case 2:
-						return $"if {Impossible()} then {h1} elseif {Impossible()} then {h2} end;";
+						return $"if {Impossible()} then {h1}; elseif {Impossible()} then {h2}; end;";
 					case 3:
-						return $"if {Impossible()} then if {Impossible()} then {h1} else {h2} end; end;";
+						return $"if {Impossible()} then if {Impossible()} then {h1}; else {h2}; end; end;";
 					case 4:
-						return $"if {Impossible()} then {h1}{DeadFetch()}{h2}{DeadFetch()}{h1} end;";
+						return $"if {Impossible()} then {h1};{DeadFetch()}{h2};{DeadFetch()}{h1}; end;";
 					default:
-						return $"if {Impossible()} then {h1}{DeadFetch()}if {Impossible()} then {h2} end; end;";
+						return $"if {Impossible()} then {h1};{DeadFetch()}if {Impossible()} then {h2}; end; end;";
 				}
 			}
 
@@ -997,7 +1021,9 @@ end;";
 			vm += settings.PreserveLineInfo ? VMStrings.VMP3_LI : VMStrings.VMP3;
 
 			vm = vm.Replace("\u0007TB\u0007",
-				"local " + tb + "={" + string.Join(",", tbEntries) + "};\n");
+				"local " + qn + "={" + string.Join(",", qEntries) + "};"
+				+ "local " + spn + "={};"
+				+ "local " + tb + "={" + string.Join(",", tbEntries) + "};\n");
 
 			vm = vm.Replace("OP_ENUM", "1")
 				.Replace("OP_A", "2")
