@@ -12,6 +12,7 @@ namespace IronBrew2.Obfuscator
 		ParameterCount,
 		StringTable,
 		Instructions,
+		JumpTable,
 		Functions,
 		LineInfo,
 		StepCount

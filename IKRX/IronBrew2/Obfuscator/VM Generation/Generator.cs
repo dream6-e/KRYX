@@ -250,16 +250,21 @@ namespace IronBrew2.Obfuscator.VM_Generation
 				
 				Instruction opc = chunk.Instructions[i];
 				CustomInstructionData data = opc.CustomData;
-				
-				foreach (OpMutated mut in mutations)
-					if (data.Opcode == mut.Mutated && data.WrittenOpcode == null)
-					{
-						if (!used.Contains(mut))
-							used.Add(mut);
 
-						data.Opcode = mut;
-						break;
-					}
+				// 同一语义的多个变异副本随机分给不同位置的指令：
+				// 一个 handler 的语义会散在好几个 ID 上，字段次序也各不相同
+				if (data.WrittenOpcode != null)
+					continue;
+
+				List<OpMutated> cands = mutations.Where(m => data.Opcode == m.Mutated).ToList();
+				if (cands.Count == 0)
+					continue;
+
+				OpMutated pick = cands[Random.Shared.Next(cands.Count)];
+				if (!used.Contains(pick))
+					used.Add(pick);
+
+				data.Opcode = pick;
 			}
 			
 			foreach (Chunk _c in chunk.Functions)
@@ -431,6 +436,10 @@ namespace IronBrew2.Obfuscator.VM_Generation
 						{
 							skip[c + j] = true;
 							chunk.Instructions[c + j].CustomData.WrittenOpcode = new OpSuperOperator {VIndex = 0};
+							// 组里第 2 条以后的 opcode 字段永远不会被单独派发，
+							// 写成随机噪声，这样「同一组」在流里不再是连着的相同 ID
+							if (j > 0)
+								chunk.Instructions[c + j].CustomData.Decoy = true;
 						}
 
 						chunk.Instructions[c].CustomData.WrittenOpcode = op;
@@ -498,6 +507,10 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			// 名字只用 1~2 个字母，且避开 VM 模板里已有的标识符。
 			HashSet<string> vmNames = VmIdentifiers();
 			string jt = FreshName(vmNames), ju = FreshName(vmNames), jn = FreshName(vmNames);
+			// 分派树里的阈值不再写字面量，改从「解码后的 payload 字节」里算出来：
+			// 静态折叠器必须先跑完整个反序列化才知道每个阈值是多少
+			string tb = FreshName(vmNames);
+			List<string> tbEntries = new List<string>();
 			string jk0 = "0x" + r.Next(2, 0x40).ToString("X2");
 			string jk1 = "0x" + r.Next(2, 0x40).ToString("X2");
 			string jk2 = "0x" + r.Next(2, 0x40).ToString("X2");
@@ -666,48 +679,41 @@ local ToNumber = tonumber;";
 						break;
 					case ChunkStep.Instructions:
 						vm +=
-							$@"for Idx=1,gBits32() do 
-									local Descriptor = gBits8();
-									if (gBit(Descriptor, 1, 1) == 0) then
-										local Type = gBit(Descriptor, 2, 3);
-										local Mask = gBit(Descriptor, 4, 6);
-										
-										local Inst=
-										{{
-											gBits16(),
-											nil,
-											nil,
-											nil
-										}};
-	
-										-- 流里存的是「状态号 + 位置噪声」，先还原成状态号
-										Inst[OP_ENUM] = (Inst[OP_ENUM] - ((Idx * STATE_PM + STATE_PA) % 65536)) % 65536;
-										-- 字段顺序由状态号决定，和编码端一致
-										local Id = Inst[OP_ENUM];
-										local Ord = ORD[Id % 6 + 1];
-										local N;
-	
-										if (Type == 0) then 
-											for N=1,3 do Inst[Ord[N]] = gBits16() end
-										elseif(Type==1) then 
-											if (Id % 2) == 0 then Inst[OP_A]=gBits16() Inst[OP_B]=gBits32()
-											else Inst[OP_B]=gBits32() Inst[OP_A]=gBits16() end
-										elseif(Type==2) then 
-											if (Id % 2) == 0 then Inst[OP_A]=gBits16() Inst[OP_B]=gBits32() - (2 ^ 16)
-											else Inst[OP_B]=gBits32() - (2 ^ 16) Inst[OP_A]=gBits16() end
-										elseif(Type==3) then 
-											for N=1,3 do local S=Ord[N]
-												if S == OP_B then Inst[OP_B]=gBits32() - (2 ^ 16) else Inst[S]=gBits16() end
-											end
-										end;
-	
-										if (gBit(Mask, 1, 1) == 1) then Inst[OP_A] = Consts[Inst[OP_A]] end
-										if (gBit(Mask, 2, 2) == 1) then Inst[OP_B] = Consts[Inst[OP_B]] end
-										if (gBit(Mask, 3, 3) == 1) then Inst[OP_C] = Consts[Inst[OP_C]] end
-										
-										Instrs[Idx] = Inst;
-									end
-								end;";
+							$@"for Idx=1,gBits32() do
+	local D=gBits8();
+	if (gBit(D,1,1)==0) then
+		local Or=ORD[gBit(D,4,6)%6+1];
+		local I={{gBits16(),nil,nil,nil}};
+		I[1]=(I[1]-((Idx*STATE_PM+STATE_PA)%65536))%65536;
+		local t=gBit(D,2,3);
+		local u=gBit(D,4,4);
+		local N,w,q,y,s,z;
+		if (t==0) then
+			for N=1,3 do w=gBits16() q=w%2 y=(w-q)/2 if q>0 then y=Consts[y] end I[Or[N]]=y end
+		elseif (t<3) then
+			for N=1,2 do
+				if ((u==0)==(N==1)) then s=2 else s=3 end
+				if (s==2) then z=gBits16() else z=gBits32() end
+				q=z%2 y=(z-q)/2
+				if q>0 then y=Consts[y] end
+				if ((t==2) and (s==3)) then y=y-65536 end
+				I[s]=y
+			end
+		else
+			for N=1,3 do s=Or[N]
+				if (s==3) then z=gBits32() else z=gBits16() end
+				q=z%2 y=(z-q)/2
+				if q>0 then y=Consts[y] end
+				if (s==3) then y=y-65536 end
+				I[s]=y
+			end
+		end
+		Instrs[Idx]=I;
+	end
+end;";
+						break;
+					case ChunkStep.JumpTable:
+						vm += "for Idx=1,gBits32() do local q=gBits16() local y=BitXOR(gBits32(),q) JG[q]=y end;";
 						break;
 					case ChunkStep.Functions:
 						vm += "for Idx=1,gBits32() do Functions[Idx-1]=Deserialize();end;";
@@ -720,6 +726,7 @@ local ToNumber = tonumber;";
 			}
 
 			vm += "return Chunk;end;";
+			vm += "\u0007TB\u0007";
 			vm += settings.PreserveLineInfo ? VMStrings.VMP2_LI : VMStrings.VMP2;
 
 			int maxFunc = 0;
@@ -752,6 +759,19 @@ local ToNumber = tonumber;";
 			int deadBudget = 36;
 
 			string Handler(int idx) => virtuals[idx].GetObfuscated(_context);
+
+			// 阈值表：每条从 payload 里随机位置取 2 字节，加一个补偿常数，
+			// 运行时正好等于要的比较值；静态看只有一堆字节下标和十六进制数
+			string TH(int v)
+			{
+				int lim = Math.Max(4, bs.Length - 2);
+				int off = r.Next(1, lim);
+				int raw = bs[off - 1] * 256 + bs[off];
+				int k = ((v - raw) % 65536 + 65536) % 65536;
+				tbEntries.Add("(Byte(ByteString,0x" + off.ToString("X") + ")*0x100+Byte(ByteString,0x"
+					+ (off + 1).ToString("X") + ")+0x" + k.ToString("X") + ")%0x10000");
+				return tb + "[" + tbEntries.Count + "]";
+			}
 
 			// 常量一律用十六进制写：大小写、位宽、前导零随机，不出现任何加减乘除
 			string Num(int v)
@@ -836,7 +856,7 @@ local ToNumber = tonumber;";
 			string ImpossibleCore()
 			{
 				int a = r.Next(0, 65536);
-				string A = Num(a);
+				string A = TH(a);
 				Pair(out int hi, out int lo);
 				string h = Num(hi), l = Num(lo), h2 = Num(hi);
 
@@ -858,7 +878,8 @@ local ToNumber = tonumber;";
 			// 真条件核心：等价于 Enum<=T / Enum>T / Enum==T
 			string RawCond(string op, int threshold)
 			{
-				string t1 = Num(threshold), t2 = Num(threshold), t3 = Num(threshold);
+				string t1 = TH(threshold);
+				string t2 = t1, t3 = t1;
 				Pair(out int hi, out int lo);
 				string a = Num(hi), a2 = Num(hi), b = Num(lo), b2 = Num(lo);
 
@@ -906,24 +927,35 @@ local ToNumber = tonumber;";
 				}
 			}
 
-			// 死叶子：真 handler 的副本，只有那个恒假条件命中才会执行
+			// 死分支里的取指：和融合指令组成员长得一样，但永远不会执行
+			string DeadFetch() => "InstrPoint=InstrPoint+1;Inst=Instr[InstrPoint];";
+
+			// 死叶子：真 handler 的副本，挂在「值来自阈值表、折叠器算不出来」的条件下面。
+			// 形状随机、长度随机，还带取指，读起来跟融合指令一样
 			string DeadLeaf()
 			{
-				if (deadBudget <= 0 || r.Next(100) >= 42)
+				if (deadBudget <= 0 || r.Next(100) >= 55)
 					return "";
 
 				deadBudget--;
 
-				// 三种形态，但每个分支都必须挂在一个恒假条件下面：
-				// 只要有一个分支能在守卫为假时执行，那就不是死叶子了
-				switch (r.Next(3))
+				string h1 = Handler(r.Next(virtuals.Count));
+				string h2 = Handler(r.Next(virtuals.Count));
+
+				switch (r.Next(6))
 				{
 					case 0:
-						return $"if {Impossible()} then {Handler(r.Next(virtuals.Count))} end;";
+						return $"if {Impossible()} then {h1}{DeadFetch()}{h2} end;";
 					case 1:
-						return $"if {Impossible()} then {Handler(r.Next(virtuals.Count))} elseif {Impossible()} then {Handler(r.Next(virtuals.Count))} end;";
+						return $"if {Impossible()} then {h1} end;";
+					case 2:
+						return $"if {Impossible()} then {h1} elseif {Impossible()} then {h2} end;";
+					case 3:
+						return $"if {Impossible()} then if {Impossible()} then {h1} else {h2} end; end;";
+					case 4:
+						return $"if {Impossible()} then {h1}{DeadFetch()}{h2}{DeadFetch()}{h1} end;";
 					default:
-						return $"if {Impossible()} then if {Impossible()} then {Handler(r.Next(virtuals.Count))} else {Handler(r.Next(virtuals.Count))} end; end;";
+						return $"if {Impossible()} then {h1}{DeadFetch()}if {Impossible()} then {h2} end; end;";
 				}
 			}
 
@@ -963,6 +995,9 @@ local ToNumber = tonumber;";
 
 			vm += GetStr(Enumerable.Range(0, virtuals.Count).ToList());
 			vm += settings.PreserveLineInfo ? VMStrings.VMP3_LI : VMStrings.VMP3;
+
+			vm = vm.Replace("\u0007TB\u0007",
+				"local " + tb + "={" + string.Join(",", tbEntries) + "};\n");
 
 			vm = vm.Replace("OP_ENUM", "1")
 				.Replace("OP_A", "2")

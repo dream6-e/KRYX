@@ -77,7 +77,10 @@ end;
 local function cByte()
 	local C = BitXOR(Byte(ByteString, Pos), XOR_KEY);
 	Pos = Pos + 1;
-	return (C + cNext()) % 256;
+	local V = (C + cNext()) % 256;
+	CState = (CState * 48271 + V + 1) % 2147483647;
+	if CState == 0 then CState = 1 end;
+	return V;
 end;
 
 local function cInt32()
@@ -133,21 +136,23 @@ local function Deserialize()
     local Instrs = {};
     local Functions = {};
 	local Lines = {};
+	local JG = {};
     local Chunk = 
 	{
 		Instrs,
 		Functions,
 		nil,
-		Lines
+		Lines,
+		JG
 	};
 	local ConstCount = gBits32()
     local Consts = {}
 
 	for Idx=1, ConstCount do 
-		local Type =gBits8();
+		local Type = cByte();
 		local Cons;
 	
-		if(Type==CONST_BOOL) then Cons = (gBits8() ~= 0);
+		if(Type==CONST_BOOL) then Cons = (cByte() ~= 0);
 		elseif(Type==CONST_FLOAT) then Cons = gFloat();
 		elseif(Type==CONST_STRING) then Cons = gString();
 		end;
@@ -161,11 +166,13 @@ local function Wrap(Chunk, Upvalues, Env)
 	local Instr  = Chunk[1];
 	local Proto  = Chunk[2];
 	local Params = Chunk[3];
+	local Jt     = Chunk[5];
 
 	return function(...)
 		local Instr  = Instr; 
 		local Proto  = Proto; 
 		local Params = Params;
+		local Jt     = Jt;
 
 		local Rv = Rv
 		local InstrPoint = 1;
@@ -209,9 +216,11 @@ local function Wrap(Chunk, Upvalues, Env)
 	local Instr = Chunk[1];
 	local Proto = Chunk[2];
 	local Params = Chunk[3];
+	local Jt = Chunk[5];
 
 	return function(...)
 		local InstrPoint = 1;
+		local Jt = Jt;
 		local Top = -1;
 
 		local Args = {...};

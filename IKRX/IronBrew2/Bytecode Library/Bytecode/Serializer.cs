@@ -23,6 +23,12 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 			new[] {1, 2, 0}, new[] {2, 0, 1}, new[] {2, 1, 0}
 		};
 
+		// 会改 InstrPoint 的指令：它们的目标要走 token 表
+		private static bool IsPcSetter(Opcode op) =>
+			op == Opcode.Jmp || op == Opcode.ForPrep || op == Opcode.ForLoop || op == Opcode.TForLoop
+			|| op == Opcode.Eq || op == Opcode.Lt || op == Opcode.Le
+			|| op == Opcode.Test || op == Opcode.TestSet;
+
 		// 常量池流加密的状态（Park–Miller LCG，和 VM 侧完全同构）
 		private long _constState;
 
@@ -56,6 +62,29 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 			List<byte> bytes = new List<byte>();
 			int insIndex = 0;
 
+			// 这一层的跳转目标 → 随机 token。token 表本身也写进流里，
+			// 所以操作数里的 B 不再是可读的指令下标
+			Dictionary<int, int> jumpTokens = new Dictionary<int, int>();
+			List<KeyValuePair<int, int>> jumpPairs = new List<KeyValuePair<int, int>>();
+
+			foreach (Instruction ins in chunk.Instructions)
+			{
+				if (!IsPcSetter(ins.OpCode))
+					continue;
+
+				Instruction cp = new Instruction(ins);
+				ins.CustomData?.Opcode?.Mutate(cp);
+
+				if (jumpTokens.ContainsKey(cp.B))
+					continue;
+
+				int tok;
+				do { tok = _r.Next(1, 65536); } while (jumpTokens.ContainsValue(tok));
+
+				jumpTokens[cp.B] = tok;
+				jumpPairs.Add(new KeyValuePair<int, int>(tok, cp.B));
+			}
+
 			void WriteByte(byte b)
 			{
 				if (factorXor)
@@ -64,11 +93,18 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 				bytes.Add(b);
 			}
 
-			// 常量字节：先模 256 相减做流加密，再交给 WriteByte 叠原来那层 XOR
+			// 常量字节：先模 256 相减做流加密，再交给 WriteByte 叠原来那层 XOR。
+			// 密钥流用明文回灌（加密端和解码端同一套），所以每个字节都依赖前面
+			// 已经解出来的内容——单字节不能独立爆破，也不能重排
 			void WriteConstBytes(byte[] raw)
 			{
 				foreach (byte b in raw)
+				{
 					WriteByte((byte)((((b - NextConstKey()) % 256) + 256) % 256));
+					_constState = (_constState * 48271L + b + 1) % 2147483647L;
+					if (_constState == 0)
+						_constState = 1;
+				}
 			}
 
 			void Write(byte[] b, bool checkEndian = true)
@@ -102,9 +138,6 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 				Write(sBytes, false);
 			}
 						
-			void WriteBool(bool b) =>
-				Write(BitConverter.GetBytes(b));
-
 			void SerializeInstruction(Instruction inst)
 			{
 				if (inst.InstructionType == InstructionType.Data)
@@ -160,11 +193,7 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 				int b = inst.B;
 				int c = inst.C;
 
-				// 字段顺序由 opcode ID 决定（0=A 1=B 2=C），解码端用同一套排列
-				int[] perm = FieldOrders[opCode % 6];
-				bool asc = opCode % 2 == 0;
-
-				// 变异副本把逻辑槽写到了不同的物理槽里；2 字节的掩码位也跟着搬
+				// 变异副本把逻辑槽写到了不同的物理槽里；常量标记也跟着搬
 				int[] physOf = (cData?.Opcode as OpMutated)?.Registers ?? new[] { 0, 1, 2 };
 
 				// 物理槽 p 上放的是哪个逻辑槽
@@ -179,34 +208,51 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 						m2 |= 1 << physOf[i];
 				m = m2;
 
-				WriteByte((byte)((t << 1) | (m << 3)));
-				// 再叠一层位置噪声，同一条指令出现在不同位置写出的字节也不同
-				WriteInt16((short)((opCode + _context.PosKey(insIndex)) % 65536));
+				// 字段顺序、双字段的先后都是逐指令随机的数据（不再是 opcode 的算术函数），
+				// 描述符最高 2 位也塞随机噪声
+				int layout = _r.Next(6);
+				int[] perm = FieldOrders[layout];
+				bool asc = (layout & 1) == 0;
+
+				bool decoy = cData != null && cData.Decoy;
+
+				WriteByte((byte)((t << 1) | (layout << 3) | (_r.Next(4) << 6)));
+				// 再叠一层位置噪声，同一条指令出现在不同位置写出的字节也不同；
+				// 融合组里的非首成员写随机状态号（它永远不会被单独派发）
+				WriteInt16((short)(decoy
+					? _r.Next(0, 65536)
+					: (opCode + _context.PosKey(insIndex)) % 65536));
 
 				int OperandValue(int logical) =>
 					logical == 0 ? inst.A : (logical == 1 ? b : c);
 
+				// 「是不是常量索引」折进操作数最低位，流里不再有明文 flags
 				void WriteField(int slot)
 				{
 					// slot 是物理槽：宽度看物理位置，取值看落在它上面的逻辑操作数
 					int v = OperandValue(logicalOf[slot]);
+					int tag = (m >> slot) & 1;
+
+					// 跳转目标这里换成表里的随机 token，裸指令下标不再出现在流里
+					if (slot == 1 && IsPcSetter(inst.OpCode) && jumpTokens.TryGetValue(inst.B, out int tk))
+						v = tk;
 
 					switch (inst.InstructionType)
 					{
 						case InstructionType.ABC:
-							WriteInt16((short)v);
+							WriteInt16((short)(v * 2 + tag));
 							break;
 						case InstructionType.ABx:
-							if (slot == 0) WriteInt16((short)v);
-							else WriteInt32(v);
+							if (slot == 0) WriteInt16((short)(v * 2 + tag));
+							else WriteInt32(v * 2 + tag);
 							break;
 						case InstructionType.AsBx:
-							if (slot == 0) WriteInt16((short)v);
-							else WriteInt32(v + (1 << 16));
+							if (slot == 0) WriteInt16((short)(v * 2 + tag));
+							else WriteInt32((v + (1 << 16)) * 2 + tag);
 							break;
 						case InstructionType.AsBxC:
-							if (slot == 1) WriteInt32(v + (1 << 16));
-							else WriteInt16((short)v);
+							if (slot == 1) WriteInt32((v + (1 << 16)) * 2 + tag);
+							else WriteInt16((short)(v * 2 + tag));
 							break;
 					}
 				}
@@ -232,11 +278,12 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 			WriteInt32(chunk.Constants.Count);
 			foreach (Constant c in chunk.Constants)
 			{
-				WriteByte((byte)_context.ConstantMapping[(int)c.Type]);
+				// 类型字节也走链式密文，流里看不出哪个常量是字符串
+				WriteConstBytes(new[] { (byte)_context.ConstantMapping[(int)c.Type] });
 				switch (c.Type)
 				{
 					case ConstantType.Boolean:
-						WriteBool(c.Data);
+						WriteConstBytes(new[] { (byte)((bool)c.Data ? 1 : 0) });
 						break;
 					case ConstantType.Number:
 						// double 位模式整段走流加密
@@ -266,6 +313,14 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 						{
 							insIndex = ii + 1;   // 与 VM 的 InstrPoint（1 起）对齐
 							SerializeInstruction(chunk.Instructions[ii]);
+						}
+						break;
+					case ChunkStep.JumpTable:
+						WriteInt32(jumpPairs.Count);
+						foreach (KeyValuePair<int, int> jp in jumpPairs)
+						{
+							WriteInt16((short) jp.Key);
+							WriteInt32(jp.Value ^ jp.Key);
 						}
 						break;
 					case ChunkStep.Functions:

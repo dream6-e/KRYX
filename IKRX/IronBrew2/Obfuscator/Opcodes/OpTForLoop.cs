@@ -20,7 +20,7 @@ end;
 local R = Result[1]
 if R then 
 	Stk[CB] = R 
-	InstrPoint = Inst[OP_B];
+	InstrPoint = Jt[Inst[OP_B]];
 else
 	InstrPoint = InstrPoint + 1;
 end;";
