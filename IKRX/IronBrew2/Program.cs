@@ -204,12 +204,16 @@ namespace IronBrew2
 				string pay = Generator.LastPayload;
 				if (!string.IsNullOrEmpty(pay))
 				{
+					// 括号层数每轮随机（payload 字母表里没有 [ 和 ]，任何层数都不会提前闭合）
+					string lvl = new string('=', Generator.BracketLevel);
+					string open = "[" + lvl + "[", close = "]" + lvl + "]";
+
 					if (body.Contains("[[" + pay + "]]"))
-						body = body.Replace("[[" + pay + "]]", "[==[" + pay + "]==]");
+						body = body.Replace("[[" + pay + "]]", open + pay + close);
 					else if (body.Contains("'" + pay + "'"))
-						body = body.Replace("'" + pay + "'", "[==[" + pay + "]==]");
+						body = body.Replace("'" + pay + "'", open + pay + close);
 					else if (body.Contains("\"" + pay + "\""))
-						body = body.Replace("\"" + pay + "\"", "[==[" + pay + "]==]");
+						body = body.Replace("\"" + pay + "\"", open + pay + close);
 				}
 
 				// 产物直接写正文：不打任何 banner / 版本号 / 实现名

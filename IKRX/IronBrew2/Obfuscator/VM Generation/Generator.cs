@@ -81,13 +81,36 @@ namespace IronBrew2.Obfuscator.VM_Generation
 		public const int SeedLength = 4;   // MagicText.Length
 		private static readonly ulong[] Pow85 = { 52200625, 614125, 7225, 85, 1 };
 
+		// ---- ③ 洗牌/哈希参数：每轮随机一套（Schrage 拆分，两边都用 double/整数精确算）----
+		public static int HashMul = 31;
+		public static int LcgM = 2147483647;
+		public static int LcgA = 16807;
+		public static int LcgC = 0;
+
 		private static long NextRandom(long s)
 		{
-			long hi = s / 127773;
-			long lo = s - hi * 127773;
-			s = 16807 * lo - 2836 * hi;
-			if (s < 0) s += 2147483647;
+			long q = LcgM / LcgA;
+			long rr = LcgM % LcgA;
+			long hi = s / q;
+			long lo = s - hi * q;
+			s = LcgA * lo - rr * hi;
+			if (s < 0) s += LcgM;
+			s = (s + LcgC) % LcgM;
 			return s;
+		}
+
+		private static int RandomPrime(Random r, int lo, int hi)
+		{
+			for (int tries = 0; tries < 200; tries++)
+			{
+				int p = r.Next(lo, hi) | 1;
+				bool ok = p > 3;
+				for (int d = 3; (long)d * d <= p; d += 2)
+					if (p % d == 0) { ok = false; break; }
+				if (ok) return p;
+			}
+
+			return 2147483647;
 		}
 
 		private static string MakeSeed() => MagicText;
@@ -102,7 +125,7 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			}
 
 			long s = 0;
-			foreach (char c in seedText) s = (s * 31 + c) % 2147483647;
+			foreach (char c in seedText) s = (s * HashMul + c) % LcgM;
 			if (s == 0) s = 1;
 
 			for (int i = pool.Count - 1; i > 0; i--)
@@ -153,6 +176,27 @@ namespace IronBrew2.Obfuscator.VM_Generation
 
 		public static byte MaskByte(int idx) => (byte)Xor8((MaskA * idx + MaskB) & 0xFF, MaskC);
 
+		// ---- ⑤ 容器格式：每轮随机（长度头字节数/字节序、LZW 码字节序、补位填充、长括号层数）----
+		public static int HdrBytes = 4;
+		public static bool HdrBig = true;
+		public static bool CodeBig = true;
+		public static byte PadByte = 0;
+		public static int BracketLevel = 2;
+
+		// 压缩后字节流有多长（选长度头宽度用）
+		public static int RawLen(List<int> compressed)
+		{
+			int n = 0;
+			foreach (int code in compressed)
+			{
+				int v = code, k = 1;
+				while (v >= 256) { v >>= 8; k++; }
+				n += 1 + k;
+			}
+
+			return n;
+		}
+
 		// 最后一次生成的 payload（Program.cs 用它定位要换成长括号的那段字面量）
 		public static string LastPayload;
 
@@ -162,26 +206,30 @@ namespace IronBrew2.Obfuscator.VM_Generation
 
 		public static string CompressedToString(List<int> compressed)
 		{
-			// LZW 码 -> 字节流：每码写成「1 字节有效长度 + 大端有效字节」
+			// LZW 码 -> 字节流：每码写成「1 字节有效长度 + 有效字节（大小端随机）」
 			List<byte> raw = new List<byte>(compressed.Count * 3);
 			foreach (int code in compressed)
 			{
 				int v = code, n = 1;
 				while (v >= 256) { v >>= 8; n++; }
 				raw.Add((byte)n);
-				for (int k = n - 1; k >= 0; k--)
-					raw.Add((byte)((code >> (8 * k)) & 0xFF));
+				for (int k = 0; k < n; k++)
+				{
+					int sh = CodeBig ? (n - 1 - k) : k;
+					raw.Add((byte)((code >> (8 * sh)) & 0xFF));
+				}
 			}
 
-			// 头上 4 字节放大端长度，尾部补 0 到 4 的倍数（解码端按长度截掉）
-			List<byte> data = new List<byte>(raw.Count + 7);
+			// 头：HdrBytes 字节长度（字节序随机），尾部补随机字节到 4 的倍数（解码端按长度截掉）
+			List<byte> data = new List<byte>(raw.Count + HdrBytes + 4);
 			int len = raw.Count;
-			data.Add((byte)(len >> 24));
-			data.Add((byte)((len >> 16) & 0xFF));
-			data.Add((byte)((len >> 8) & 0xFF));
-			data.Add((byte)(len & 0xFF));
+			for (int k = 0; k < HdrBytes; k++)
+			{
+				int sh = HdrBig ? (HdrBytes - 1 - k) : k;
+				data.Add((byte)((len >> (8 * sh)) & 0xFF));
+			}
 			data.AddRange(raw);
-			while (data.Count % 4 != 0) data.Add(0);
+			while (data.Count % 4 != 0) data.Add(PadByte);
 
 			// 先逐字节加仿射掩码，再过 base85（掩码在字节层，输出仍是可打印字符）
 			for (int i = 0; i < data.Count; i++)
@@ -216,40 +264,92 @@ namespace IronBrew2.Obfuscator.VM_Generation
 		}
 
 		// 解码器：每轮现拼的「handler 表 + 二分派发状态机」（形态照 15.2，细节每次不同）。
-		// 状态号、每 handler 的分支数（2~3）、分支先后、二分树切点、条件写法都在这里随机。
+		// 随机项：状态号/分组/分支顺序/二分树切点、槽位下标（④）、XOR 表几何（⑥），
+		// 以及 LCG 常数（③）和容器格式（⑤，由 GenerateVM 先定好再内联）。
 		private static string BuildPayloadDecoder(int seedLen, Random r)
 		{
-			string S = seedLen.ToString();
 			string mk = "(" + MaskA + "*n+" + MaskB + ")%256";
 			string mc = MaskC.ToString();
+
+			// ---- ④ 槽位随机：逻辑槽位 -> 随机下标（1..26 里不重复地挑）----
+			string[] names =
+			{
+				"payload", "seed", "pool", "alpha", "rev", "bytes", "rng", "cnt", "result",
+				"dict", "cur", "dsize", "out", "cidx", "bidx", "bcnt", "bval"
+			};
+			List<int> avail = new List<int>();
+			for (int i = 1; i <= 26; i++) avail.Add(i);
+			for (int i = avail.Count - 1; i > 0; i--) { int j = r.Next(i + 1); int t = avail[i]; avail[i] = avail[j]; avail[j] = t; }
+
+			Dictionary<string, string> slot = new Dictionary<string, string>();
+			for (int i = 0; i < names.Length; i++) slot[names[i]] = "T[" + avail[i] + "]";
+			string SL(string n) => slot[n];
+
+			// ---- ⑥ XOR 表几何：8 位拆成「低 p 位 / 高 8-p 位」两张表 ----
+			int xp = r.Next(2, 5);
+			int XH = 1 << xp, XK = 256 / XH, XW = Math.Max(xp, 8 - xp);
+			string xr = "local r,m,a,b=0,1,i,j for k=0," + (XW - 1)
+				+ " do local x,y=a%2,b%2 if x~=y then r=r+m end a=(a-x)/2 b=(b-y)/2 m=m*2 end";
+
+			StringBuilder xo = new StringBuilder();
+			xo.Append("local XH=").Append(XH).Append(" local XK=").Append(XK).Append(' ');
+			xo.Append("local XA={}for i=0,XK-1 do for j=0,XK-1 do ").Append(xr).Append(" XA[i*XK+j]=r end end;");
+			xo.Append("local XB={}for i=0,XH-1 do for j=0,XH-1 do ").Append(xr).Append(" XB[i*XH+j]=r end end;");
+			xo.Append("local function Xor8(a,b)local ah=(a-a%XH)/XH local bh=(b-b%XH)/XH return XA[ah*XK+bh]*XH+XB[(a%XH)*XH+(b%XH)] end;");
+
+			// ---- ⑤ 长度头与 LZW 码的读法 ----
+			string hdrRead = HdrBig
+				? "local n=0 for h=1," + HdrBytes + " do n=n*256+Byte(q,h)end "
+				: "local n=0 for h=0," + (HdrBytes - 1) + " do n=n+Byte(q,h+1)*256^h end ";
+			string hdrSlice = "Sub(q," + (HdrBytes + 1) + ",n+" + HdrBytes + ")";
+
+			string codeRead = CodeBig
+				? "local m=0 for h=i,i+l-1 do m=m*256+Byte(q,h)end i=i+l "
+				: "local m=0 for h=0,l-1 do m=m+Byte(q,i+h)*256^h end i=i+l ";
+
+			int lq = LcgM / LcgA, lr = LcgM % LcgA;
 
 			bool splitB85 = r.Next(2) == 0;      // base85 是否拆成「算一块」+「吐 4 字节」两态
 
 			var seq = new List<(string name, string body, string cond, string tru, string fls)>();
 			void Add(string n, string b, string c = null, string t = null, string f = null) => seq.Add((n, b, c, t, f));
 
-			Add("split", "T[2]=Sub(T[1],1," + S + ")T[1]=Sub(T[1]," + (seedLen + 1) + ")T[3]={}");
-			Add("pool", "local k=T[3] for i=33,126 do if i~=34 and i~=39 and i~=63 and i~=91 and i~=92 and i~=93 then k[#k+1]=Char(i) end end");
-			Add("hash", "local u=0 for i=1,#T[2] do u=(u*31+Byte(T[2],i))%2147483647 end if u==0 then u=1 end T[7]=u T[8]=#T[3]");
-			Add("shuf", "local i=T[8] if i>1 then local u=T[7] local a=math.floor(u/127773) local l=u-a*127773 u=16807*l-2836*a if u<0 then u=u+2147483647 end T[7]=u local x=u%i+1 local k=T[3] local t=k[i] k[i]=k[x] k[x]=t T[8]=i-1 end", "i>1", "shuf");
-			Add("alpha", "local c=Concat(T[3],'',1,85)local V={}for i=0,84 do local x=(i+1)%85 V[Sub(c,x+1,x+1)]=i end T[4]=c T[5]=V");
-			Add("wm", "local W=" + PayloadWatermarkLua + " local p=string.find(T[1],'" + PayloadMask + "',1,true) if p then local b=T[1] b=Sub(b,1,p-1)..W..Sub(b,p+6) T[1]=Sub(b,1,p-1)..Sub(b,p+#W) end");
-			Add("b85i", "T[6]={};T[15]=1;T[16]=0");
-			string emitTail = "local n=T[16] for h=3,0,-1 do n=n+1 T[6][n]=Char(Xor8(Xor8(math.floor(v/256^h)%256," + mk + ")," + mc + "))end T[16]=n";
+			string PB = SL("payload"), SD = SL("seed"), PO = SL("pool"), AL = SL("alpha"), RV = SL("rev");
+			string BY = SL("bytes"), RN = SL("rng"), CN = SL("cnt"), RS = SL("result");
+			string DI = SL("dict"), CU = SL("cur"), DS = SL("dsize"), OU = SL("out");
+			string CI = SL("cidx"), BI = SL("bidx"), BC = SL("bcnt"), BV = SL("bval");
+
+			Add("split", SD + "=Sub(" + PB + ",1," + seedLen + ")" + PB + "=Sub(" + PB + "," + (seedLen + 1) + ")" + PO + "={}");
+			Add("pool", "local k=" + PO + " for i=33,126 do if i~=34 and i~=39 and i~=63 and i~=91 and i~=92 and i~=93 then k[#k+1]=Char(i) end end");
+			Add("hash", "local u=0 for i=1,#" + SD + " do u=(u*" + HashMul + "+Byte(" + SD + ",i))%" + LcgM
+				+ " end if u==0 then u=1 end " + RN + "=u " + CN + "=#" + PO);
+			Add("shuf", "local i=" + CN + " if i>1 then local u=" + RN + " local a=L(u/" + lq + ") local l=u-a*" + lq
+				+ " u=" + LcgA + "*l-" + lr + "*a if u<0 then u=u+" + LcgM + " end u=(u+" + LcgC + ")%" + LcgM
+				+ " " + RN + "=u local x=u%i+1 local k=" + PO + " local t=k[i] k[i]=k[x] k[x]=t " + CN + "=i-1 end", "i>1", "shuf");
+			Add("alpha", "local c=Concat(" + PO + ",'',1,85) local V={} for i=0,84 do local x=(i+1)%85 V[Sub(c,x+1,x+1)]=i end " + AL + "=c " + RV + "=V");
+			Add("wm", "local W=" + PayloadWatermarkLua + " local p=string.find(" + PB + ",'" + PayloadMask + "',1,true)"
+				+ " if p then local b=" + PB + " b=Sub(b,1,p-1)..W..Sub(b,p+6) " + PB + "=Sub(b,1,p-1)..Sub(b,p+#W) end");
+			Add("b85i", BY + "={} " + BI + "=1 " + BC + "=0");
+
+			string emitTail = "local n=" + BC + " for h=3,0,-1 do n=n+1 " + BY + "[n]=Char(Xor8(Xor8(L(v/256^h)%256," + mk + ")," + mc + "))end " + BC + "=n";
 
 			if (splitB85)
-				Add("b85c", "local B=T[1] local i=T[15] local go=i<=#B if go then local v=0 for h=i,i+4 do v=v*85+T[5][Sub(B,h,h)] end T[15]=i+5 T[17]=v end", "go", "b85e", "len");
+				Add("b85c", "local B=" + PB + " local i=" + BI + " local go=i<=#B if go then local v=0 for h=i,i+4 do v=v*85+" + RV + "[Sub(B,h,h)] end " + BI + "=i+5 " + BV + "=v end", "go", "b85e", "len");
 			else
-				Add("b85c", "local B=T[1] local i=T[15] local go=i<=#B local v=0 if go then for h=i,i+4 do v=v*85+T[5][Sub(B,h,h)] end T[15]=i+5 " + emitTail + " end", "go", "b85c", "len");
-			if (splitB85)
-				Add("b85e", "local v=T[17] " + emitTail);
-			Add("len", "local q=Concat(T[6])local n=Byte(q,1)*16777216+Byte(q,2)*65536+Byte(q,3)*256+Byte(q,4)T[6]=Sub(q,5,n+4)");
-			Add("dic", "local g={}for i=0,255 do g[i]=Char(i)end T[10]=g T[11]='' T[12]=256 T[13]={} T[14]=1");
-			Add("first", "local q=T[6] local i=T[14] local l=Byte(q,i)i=i+1 local m=0 for h=i,i+l-1 do m=m*256+Byte(q,h)end i=i+l T[14]=i local c=Char(m)T[11]=c T[13][1]=c");
-			Add("loop", "local q=T[6] local i=T[14] local go2=i<#q if go2 then local l=Byte(q,i)i=i+1 local m=0 for h=i,i+l-1 do m=m*256+Byte(q,h)end i=i+l T[14]=i local g=T[10] local c=T[11] local d if g[m]then d=g[m]else d=c..Sub(c,1,1)end g[T[12]]=c..Sub(d,1,1)T[13][#T[13]+1]=d T[11]=d T[12]=T[12]+1 end", "go2", "loop");
-			Add("done", "T[9]=Concat(T[13])");
+				Add("b85c", "local B=" + PB + " local i=" + BI + " local go=i<=#B local v=0 if go then for h=i,i+4 do v=v*85+" + RV + "[Sub(B,h,h)] end " + BI + "=i+5 " + emitTail + " end", "go", "b85c", "len");
 
-			// 随机的「合并相邻线性步骤」：0~2 次，合并后分支数、状态总数随之变化
+			if (splitB85)
+				Add("b85e", "local v=" + BV + " " + emitTail);
+
+			Add("len", "local q=Concat(" + BY + ") " + hdrRead + BY + "=" + hdrSlice);
+			Add("dic", "local g={}for i=0,255 do g[i]=Char(i)end " + DI + "=g " + CU + "='' " + DS + "=256 " + OU + "={} " + CI + "=1");
+			Add("first", "local q=" + BY + " local i=" + CI + " local l=" + "Byte(q,i)i=i+1 " + codeRead + CI + "=i local c=Char(m) " + CU + "=c " + OU + "[1]=c");
+			Add("loop", "local q=" + BY + " local i=" + CI + " local go2=i<#q if go2 then local l=Byte(q,i)i=i+1 " + codeRead + CI + "=i"
+				+ " local g=" + DI + " local c=" + CU + " local d if g[m]then d=g[m]else d=c..Sub(c,1,1)end g[" + DS + "]=c..Sub(d,1,1)"
+				+ OU + "[#" + OU + "+1]=d " + CU + "=d " + DS + "=" + DS + "+1 end", "go2", "loop");
+			Add("done", RS + "=Concat(" + OU + ")");
+
+			// 随机的「合并相邻线性步骤」：0~2 次
 			int merges = r.Next(0, 3);
 			for (int k = 0; k < merges; k++)
 			{
@@ -267,7 +367,7 @@ namespace IronBrew2.Obfuscator.VM_Generation
 				seq.RemoveAt(pick + 1);
 			}
 
-			// 状态号：从随机起点开始、步长随机递增（不连续、也不按顺序好看）
+			// 状态号：随机起点 + 随机步长
 			List<int> id = new List<int>();
 			int cur = r.Next(3, 40);
 			foreach (var _ in seq) { id.Add(cur); cur += r.Next(1, 9); }
@@ -277,7 +377,7 @@ namespace IronBrew2.Obfuscator.VM_Generation
 
 			string IdOf(string name) => idx.ContainsKey(name) ? id[idx[name]].ToString() : "nil";
 
-			// handler 分组：每组 2~3 个步骤，所以每个 handler 一定有 2~3 个分支
+			// handler 分组：每组 2~3 个步骤
 			var groups = new List<List<int>>();
 			int pos = 0;
 			while (pos < seq.Count)
@@ -285,12 +385,13 @@ namespace IronBrew2.Obfuscator.VM_Generation
 				int left = seq.Count - pos;
 				int take = left == 3 ? 3 : (r.Next(2) == 0 ? 2 : 3);
 				if (take > left) take = left;
-				if (left - take == 1) take = left == 1 ? 1 : 2;   // 不留 1 个的尾巴
+				if (left - take == 1) take = left == 1 ? 1 : 2;
 				groups.Add(Enumerable.Range(pos, take).ToList());
 				pos += take;
 			}
 
 			StringBuilder sb = new StringBuilder();
+			sb.Append(xo);
 			sb.Append("local PayFn={};local PaySt={};");
 
 			foreach (var g in groups)
@@ -300,6 +401,7 @@ namespace IronBrew2.Obfuscator.VM_Generation
 				{
 					var st = seq[g[gi]];
 					bool last = gi == g.Count - 1;
+
 					if (gi == 0)
 						sb.Append("if s<=").Append(id[g[gi]]).Append(" then ");
 					else if (last)
@@ -311,6 +413,7 @@ namespace IronBrew2.Obfuscator.VM_Generation
 
 					int self = g[gi];
 					int next = self + 1 < seq.Count ? self + 1 : -1;
+
 					if (st.cond != null)
 					{
 						string tru = st.tru == st.name ? id[self].ToString() : IdOf(st.tru);
@@ -328,13 +431,13 @@ namespace IronBrew2.Obfuscator.VM_Generation
 				sb.Append(" end end;");
 			}
 
-			// 二分派发树：切点、左右顺序都随机
+			// 二分派发树：切点、左右顺序随机
 			string Node(int lo, int hi)
 			{
 				if (lo == hi)
 					return "s=PayFn[" + id[groups[lo][0]] + "](PayFn,s,PaySt)";
 
-				int cut = lo + r.Next(hi - lo);          // 左半边是 lo..cut
+				int cut = lo + r.Next(hi - lo);
 				string l = Node(lo, cut);
 				string rr = Node(cut + 1, hi);
 				int th = id[groups[cut][groups[cut].Count - 1]];
@@ -344,9 +447,11 @@ namespace IronBrew2.Obfuscator.VM_Generation
 				return "if s>" + th + " then " + rr + " else " + l + " end";
 			}
 
-			sb.Append("local function PayRun(b)PaySt[1]=b local s=").Append(id[0])
+			// PayRun 自己不在 handler 里：槽位表是它的局部 PaySt，不能直接写 T[n]
+			string RunSlot(string n) => "PaySt[" + slot[n].Substring(2);
+			sb.Append("local function PayRun(b)").Append(RunSlot("payload")).Append("=b local s=").Append(id[0])
 			  .Append(" while s do ").Append(Node(0, groups.Count - 1))
-			  .Append(" end return PaySt[9],PaySt[2] end;");
+			  .Append(" end return ").Append(RunSlot("result")).Append(',').Append(RunSlot("seed")).Append(" end;");
 
 			return sb.ToString();
 		}
@@ -782,7 +887,8 @@ local ToNumber = tonumber;
 local XPCall  = xpcall;
 local Error   = error;
 local ToStr   = tostring;
-local GSub    = string.gsub;";
+local GSub    = string.gsub;
+local L       = math.floor;";
 
 			if (settings.BytecodeCompress)
 			{
@@ -801,15 +907,30 @@ local GSub    = string.gsub;";
 				string mk = "(" + MaskA + "*n+" + MaskB + ")%256";
 				string mc = MaskC.ToString();
 
+				// ③ 洗牌/哈希用的 LCG 每轮换一套（两端都内联同一组常数）
+				LcgM = RandomPrime(mr, 1000000000, 2147483600);
+				LcgA = mr.Next(1000, 30000);
+				LcgC = mr.Next(1, LcgM - 2);
+				HashMul = mr.Next(17, 97);
+
+				// ⑤ 容器：长度头宽度/字节序、LZW 码字节序、补位填充、长括号层数
+				List<int> comp = Compress(bs);
+				int rawLen = RawLen(comp);
+				HdrBytes = 2;
+				while (HdrBytes < 4 && rawLen >= (1 << (8 * HdrBytes))) HdrBytes++;
+				if (HdrBytes < 4 && mr.Next(2) == 0) HdrBytes++;
+				HdrBig = mr.Next(2) == 0;
+				CodeBig = mr.Next(2) == 0;
+				PadByte = (byte)mr.Next(0, 256);
+				BracketLevel = mr.Next(1, 6);
+
 				vm += PayloadWatermarkDefs
 					+ "local LcgCell={" + lcgS + "};local LcgStep=function(t)t[1]=(" + lcgA + "*t[1]+" + lcgC + ")%268435456;return t[1] end;"
-					+ "local XorTab={}for a=0,15 do for b=0,15 do local r,m,p,q=0,1,a,b for k=0,3 do local x,y=p%2,q%2 if x~=y then r=r+m end p=(p-x)/2 q=(q-y)/2 m=m*2 end XorTab[a*16+b]=r end end;"
-					+ "local function Xor8(a,b)local ah=(a-a%16)/16 local bh=(b-b%16)/16 return XorTab[ah*16+bh]*16+XorTab[(a%16)*16+(b%16)] end;"
 
-					// handler 表与派发树每轮重新生成（状态号、分组、切点都随机，见 BuildPayloadDecoder）
+					// handler 表、XOR 表、派发树每轮重新生成（见 BuildPayloadDecoder）
 					+ BuildPayloadDecoder(SeedLength, mr);
 
-				vm += "local ByteString,PaySeed=PayRun([==[" + CompressedToString(Compress(bs)) + "]==]);\n";
+				vm += "local ByteString,PaySeed=PayRun([==[" + CompressedToString(comp) + "]==]);\n";
 			}
 			else
 			{
