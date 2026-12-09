@@ -181,10 +181,13 @@ local function gString(Len)
     return Concat(FStr);
 end;
 
+local MT = {};
+local DP = 0;
 local gInt = gBits32;
 local function Rv(...) return {...}, Select('#', ...) end
 
 local function Deserialize()
+	DP = DP + 1
     local Instrs = {};
     local Functions = {};
 	local Lines = {};

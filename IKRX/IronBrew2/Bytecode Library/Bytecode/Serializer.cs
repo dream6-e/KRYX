@@ -59,6 +59,38 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 
 		private long IMod => _context.IMod;
 
+		// 顶层序列化之后追加微程序表：和 chunk 共用同一层 XOR，读端顺序接着读
+		public byte[] AppendMicro(List<List<int>> progs)
+		{
+			List<byte> outp = new List<byte>();
+			byte xk = (byte) _context.PrimaryXorKey;
+
+			void W32(int v)
+			{
+				foreach (byte b in BitConverter.GetBytes(v))
+					outp.Add((byte)(b ^ xk));
+			}
+
+			W32(progs.Count);
+			foreach (List<int> pg in progs)
+			{
+				W32(pg.Count);
+				foreach (int v in pg)
+				{
+					W32((int)((long)v >> 32));
+					W32((int)((long)v & 0xFFFFFFFF));
+				}
+			}
+
+			// 末尾 4 字节写「本段字节数」：读端靠它从流尾反推表的起点，
+			// 这样 chunk 尾部的诱饵字节读端根本不用管
+			int n0 = outp.Count;
+			foreach (byte b in BitConverter.GetBytes(n0))
+				outp.Add((byte)(b ^ xk));
+
+			return outp.ToArray();
+		}
+
 		// 每条指令落地后搅一次：opcode 号 + 指令序号都进状态
 		private void ITick(int op, int idx)
 		{

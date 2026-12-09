@@ -584,6 +584,72 @@ end
 验证：`scripts/verify-ikrx.sh` → `PASS=20 / PASS*=1 / KNOWN=2 / FAIL=0`
 （`vararg` 仍是 KNOWN：对带空洞的表取 `#` 是 Lua 未定义行为，6/4 都合法）。
 
+### 3.5.9a 微码表不再内联：整表并进同一条加密字节流
+
+3.5.9 把 handler 换成了「数据」，但那张数据表本身还是以字面量内联在 VM 里：
+
+```lua
+local <C>={{37,12,9},{41,0},{12,33,7,0},...};   -- 条数、每条长度、编号分布全在明面上
+```
+
+这一节把整表挪进 3.5.2a 那条已经被链式流加密过的字节流，产物里不再出现任何数字矩阵。
+
+**① 为什么必须重排时序**
+
+微码程序是**按需生成**的：`MicroCode.Program()` 在每个 handler 编译时顺手插一条（同样的微码去重）。
+原来 payload 在 handler 编译**之前**就压好写进 VM 了，那时表还没齐 —— 这是这条路前两版
+（把表写进流、或塞进 `getfenv` 环境）全部跑飞的原因：表在变，流已经定稿。
+
+现在顺序倒过来：
+
+1. 先跑完 handler 编译，`micro` 的 `_progs` 定型；
+2. 再序列化 chunk（`Serializer` 实例留着，不释放）；
+3. `Serializer.AppendMicro()` 把整表按「`[条数][每条长度][32 位值高半 / 低半]`」接在同一条流后面，
+   每个字节和其它普通字节一样叠 `^PrimaryXorKey`；
+4. payload 里用一个**定长占位符** `\u0007PAY\u0007` 先占位，拿到最终 `bs + tail` 再 `Compress()`，
+   用 `CompressedToString()` 压成等长文本回填。
+
+因为压缩后的长度会变大，`HdrBytes`（码数头的字节数）在回填前按新长度重新校验一遍再编码 ——
+写端和读端必须用同一个值，所以这一步放在 `CompressedToString()` 之前。
+
+**② 读端怎么找到表**
+
+chunk 主体读完时 `Pos` 并不在流尾：3.5.2a 故意留了一段「未消费尾巴」，`Pos` 停在中途。
+顺着 `Pos` 往后读会读到尾巴，全错。
+
+所以流尾固定 4 个字节写「本段长度 L」（小端、每字节叠 `^XOR_KEY`），读端直接：
+
+```lua
+local h=#ByteString
+local L=0 for k=0,3 do L=L+BitXOR(Byte(ByteString,h-k),xk)*256^(3-k) end
+Pos = h-3-L      -- 正好落在表的第一个字节
+```
+
+尾巴多长、表多长都不用写死 —— 尾巴爱留多长留多长。
+
+**③ 递归守卫**
+
+`Deserialize()` 对每个子 chunk 都递归调用一次，取表这段如果照直写，每个子 chunk 读完都会
+把 `Pos` 拽到表头，后面的解析立刻错位（实测症状：`attempt to compare number with nil`，
+崩点每次不同）。所以加一个深度计数：
+
+```lua
+DP = DP + 1                    -- Deserialize() 入口
+...
+DP = DP - 1
+if DP == 0 then <取表> end     -- 只有最外一层读完才取
+return Chunk
+```
+
+**④ 效果**
+
+- VM 里原来的 `local <C>={{...},...}` 变成 `local <C>=MT;`，表在产物中**一次都不出现**；
+- 表内容、条数、每条长度、编号分布都只能等载荷解完、chunk 反序列化完才拿得到；
+- 强度上这是**纯静态消特征**，不是新的一层加密：在 `_y` 入口断点照样能 dump 出整张表。
+
+验证：10/10 构建 `luac5.1 -p` 通过且输出与明文一致；`scripts/verify-ikrx.sh` →
+`PASS=20 / PASS*=1 / KNOWN=2 / FAIL=0`。`sample/demo.obf.lua` 101,827 B（上一版 101,894 B，基本持平）。
+
 ### 3.5.10 去指纹：删 banner、固定魔数头、统一错误包装
 
 三轮加固之后，产物里还留着几处「一眼就知道是谁做的」的明文，这一节清掉：

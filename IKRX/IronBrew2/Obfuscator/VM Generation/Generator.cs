@@ -941,7 +941,8 @@ namespace IronBrew2.Obfuscator.VM_Generation
 
 			string vm = "";
 
-			byte[] bs = new Serializer(_context, settings).SerializeLChunk(_context.HeadChunk);
+			Serializer sz = new Serializer(_context, settings);
+			byte[] bs = sz.SerializeLChunk(_context.HeadChunk);
 
 			// q 表：每条从 payload 里随机取 2 字节再加一个补偿常数，
 			// 运行时才知道值，静态看只是一串字节下标
@@ -1030,7 +1031,7 @@ local L       = math.floor;";
 					// handler 表、XOR 表、派发树每轮重新生成（见 BuildPayloadDecoder）
 					+ BuildPayloadDecoder(SeedLength, mr);
 
-				vm += "local ByteString,PaySeed=PayRun([==[" + CompressedToString(comp) + "]==]);\n";
+				vm += "local ByteString,PaySeed=PayRun([==[\u0007PAY\u0007]==]);\n";
 			}
 			else
 			{
@@ -1148,7 +1149,12 @@ end;";
 				}
 			}
 
-			vm += "return Chunk;end;";
+			// 表在整条流的最末尾：这里 chunk 已经全部读完，直接从流尾反推表的起点
+			vm += "DP=DP-1 if DP==0 then "
+				+ "local h=#ByteString local xk=" + _context.PrimaryXorKey
+				+ " local L=0 for k=0,3 do L=L+BitXOR(Byte(ByteString,h-k),xk)*256^(3-k) end Pos=h-3-L MT={}"
+				+ " for Idx=1,gBits32() do local P={} for J=1,gBits32() do P[J]=gBits32()*4294967296+gBits32() end MT[Idx]=P end"
+				+ " end return Chunk;end;";
 			vm += "\u0007TB\u0007";
 			vm += settings.PreserveLineInfo ? VMStrings.VMP2_LI : VMStrings.VMP2;
 
@@ -1248,8 +1254,21 @@ end;";
 
 			string tree = GetStr(Enumerable.Range(0, virtuals.Count).ToList());
 
-			// 解释器必须放在 while 之前（局部函数在循环里重建就废了），
-			// 而它引用的微码表要在树生成完之后才齐，所以这里回填
+			// 微程序表到这才定稿（handler 全编完）：接在 chunk 后面写进同一条流，
+			// 再重新压一遍 payload 回填占位符
+			{
+				byte[] tail = sz.AppendMicro(micro.Progs);
+				byte[] all = new byte[bs.Length + tail.Length];
+				Buffer.BlockCopy(bs, 0, all, 0, bs.Length);
+				Buffer.BlockCopy(tail, 0, all, bs.Length, tail.Length);
+
+				List<int> comp2 = Compress(all);
+				while (HdrBytes < 4 && comp2.Count >= (1 << (8 * HdrBytes))) HdrBytes++;
+
+				string payStr = CompressedToString(comp2);
+				vm = vm.Replace("\u0007PAY\u0007", payStr);
+			}
+
 			vm = vm.Replace("\u0007MC\u0007", micro.Source());
 			vm += tree;
 			// 错误包装：前缀固定 "IKRX"，不随机、不写版本号

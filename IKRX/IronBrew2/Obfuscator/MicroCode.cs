@@ -162,6 +162,11 @@ namespace IronBrew2.Obfuscator
 
 		public string Path { get; private set; }
 
+		// 程序表（洗过牌的那套编号），序列化完之后整段写进字节流
+		private readonly List<List<int>> _progsOut = new List<List<int>>();
+
+		public List<List<int>> Progs => _progsOut;
+
 		private int Program(List<int> code)
 		{
 			StringBuilder sb = new StringBuilder();
@@ -179,6 +184,17 @@ namespace IronBrew2.Obfuscator
 			{
 				_progIdx[key] = idx = _progs.Count;
 				_progs.Add("{" + key + "}");
+
+				// 写进字节流的是洗过牌的编号（和 _progs 的文本同一套）
+				List<int> conv = new List<int>(code.Count);
+				for (int k = 0; k < code.Count; k += 2)
+				{
+					int raw = code[k];
+					conv.Add(raw > 900 ? raw : _id[Order[raw - 1]]);
+					conv.Add(code[k + 1]);
+				}
+
+				_progsOut.Add(conv);
 			}
 
 			return idx + 1;   // 1 基，和 Lua 表下标一致
@@ -835,9 +851,8 @@ namespace IronBrew2.Obfuscator
 				sb.Append("function()").Append(_z[i]).Append(" end");
 			}
 
-			sb.Append("};\nlocal ").Append(_cn).Append("={");
-			sb.Append(string.Join(",", _progs));
-			sb.Append("};\nlocal function ").Append(_yn).Append("(c)\n")
+			sb.Append("};\nlocal ").Append(_cn).Append("=MT;\n");
+			sb.Append("local function ").Append(_yn).Append("(c)\n")
 			  .Append("\tlocal i=1;local w={};local n=0;local im,v,k,t;\n")
 			  .Append("\twhile true do\n")
 			  .Append("\t\tlocal op=c[i];if op==nil then return end\n")
