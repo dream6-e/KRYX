@@ -758,6 +758,28 @@ namespace IronBrew2.Obfuscator
 			{ "Z", ZSlot + "[im]();" }
 		};
 
+		private void Tree(StringBuilder sb, List<KeyValuePair<int, string>> e, int lo, int hi, string ind)
+		{
+			if (hi - lo == 1)
+			{
+				sb.Append(ind).Append("if op==").Append(e[lo].Key).Append(" then ").Append(e[lo].Value).Append('\n');
+				sb.Append(ind).Append("else return end\n");
+				return;
+			}
+
+			int mid = (lo + hi) / 2;
+			int k = e[mid].Key;
+			if ((lo + hi) % 2 == 0)
+				sb.Append(ind).Append("if op<").Append(k).Append(" then\n");
+			else
+				sb.Append(ind).Append("if not (op>=").Append(k).Append(") then\n");
+
+			Tree(sb, e, lo, mid, ind + "\t");
+			sb.Append(ind).Append("else\n");
+			Tree(sb, e, mid, hi, ind + "\t");
+			sb.Append(ind).Append("end\n");
+		}
+
 		public string Source()
 		{
 			StringBuilder sb = new StringBuilder();
@@ -777,14 +799,15 @@ namespace IronBrew2.Obfuscator
 			  .Append("\t\tlocal op=c[i];if op==nil then return end\n")
 			  .Append("\t\tim=c[i+1];i=i+2\n");
 
-			for (int k = 0; k < Order.Length; k++)
-			{
-				string op = Order[k];
-				sb.Append(k == 0 ? "\t\tif op==" : "\t\telseif op==").Append(_id[op]).Append(" then ")
-				  .Append(Bodies[op].Replace(ZSlot, _zn)).Append('\n');
-			}
+			// 派发用二分：一层层对半砍，不出现 op==A elseif op==B ... 的长链；
+			// 每一片只留一条单句，叶子对不上就退出
+			List<KeyValuePair<int, string>> e = new List<KeyValuePair<int, string>>();
+			foreach (string op in Order)
+				e.Add(new KeyValuePair<int, string>(_id[op], Bodies[op].Replace(ZSlot, _zn)));
+			e.Sort((x, y) => x.Key.CompareTo(y.Key));
+			Tree(sb, e, 0, e.Count, "\t\t");
 
-			sb.Append("\t\telse return end\n\tend\nend;\n");
+			sb.Append("\tend\nend;\n");
 			return sb.ToString();
 		}
 	}
