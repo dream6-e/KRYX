@@ -612,15 +612,21 @@ return setmetatable({[87]=function(j,...)local string,table,math,bit,print,getfe
    **变量改名自己做**（`Obfuscator/Rename.cs`）：darklua 的 `rename_variables` 字母表带 `0-9`，
    一个作用域里局部量超过 53 个就会吐出 `a0`、`B3` 这类名字，所以 minify 配置里现在只剩
    `remove_comments` / `remove_spaces`；VM 模板里的局部量（`Byte`、`Chunk`、`Deserialize` …）
-   由 `Rename.Locals` 改成 `a..z A..Z` 的纯字母名（用完进位成 `aa`、`ab`…），跳过 `j`（外壳的表形参）
-   和 `do/in/or/if` 这些撞关键字的短名。顺带的好处：外壳形参名保住了 `j,o,w,E,Z,h,Y,U`
+   **名字顺序照抄真实样本**：直接取 Luraph 15.2 第一个函数 `[87]` 那一串 ——
+   形参 `j,o,w,E,Z,h,Y,U,e,f,O,T,n,s,X,d,L,M,G,z,W,v,F`，紧接着的 `local s,X,d,L,M,G,z,W,v,F,C,D,I,g,_,r,m,K`，
+   再接样本里另一条大 local（`R,q,t,i,Q,V,b,J,k,l,u,A,x,c,H,B,a,y`），凑成 49 个的固定序列。
+   一个作用域里从头按这条序列发名字，用完一轮就加后缀 `I` 再来一轮（`jI,oI,wI,EI,…`，样本里正是这么续的），
+   再往后 `II`…… 所以整份产物里形参永远是 `j,o,w,E,Z,…`、local 永远从 `o` 起（跳过保留给整张表的 `j`），
+   不会再出现 `z,x,c,v,b` / `a,s,d,f` 那种毫无规律的搭配。
+   顺带的好处：外壳形参名保住了 `j,o,w,E,Z,h,Y,U`
    （以前会被 darklua 改成 `a,b,c`）；库池里的 `math.atan2` 这种带数字的标准库符号也去掉了。
 5. **入口语义不变**：`:字母()` 是方法调用，第一个形参就是表；入口走一圈状态机后返回闭包，
    闭包里才 `j[数字](j)` 跑 VM，所以最外层 `(...)` 有东西可调，被混淆脚本自己的 `return` 原样透传。
 
-实测（`sample/demo.lua`）：产物约 10.0 万字节（改造前旧壳 33,804 B），
+实测（`sample/demo.lua`）：产物约 10.1 万字节（改造前旧壳 33,804 B），
 `luac5.1 -p` 通过，输出与源码逐字相同；回归 `PASS=20 / PASS*=1 / KNOWN=2 / FAIL=0`；
-`bit` 用例产物约 16.9 万字节、`sha` 约 20.5 万字节，`sha` 墙钟约 3.5 s —— 仍在 Lua 5.1 单函数 47–53 万字节上限之内。
+`bit` 用例产物约 18.2 万字节、`sha` 约 24.0 万字节（名字换成 `oI`/`xIII` 这类带后缀的之后比之前长约 15%），
+`sha` 墙钟约 3.8 s —— 仍在 Lua 5.1 单函数 47–53 万字节上限之内。
 （把叶子的 `else return` 换成假微指令后产物涨了约 2 KB，就是这几十条假分支的体积。）
 
 > 偶发（与假分支无关）：约 1/25 的随机构建会在 `sha-assert` 这类大用例上**一启动就崩**

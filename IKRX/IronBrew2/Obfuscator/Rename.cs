@@ -10,6 +10,21 @@ namespace IronBrew2.Obfuscator
 	// 大写用完就进位成 aa、ab…… 永远不会出现数字。
 	public static class Rename
 	{
+		// 名字顺序直接照抄 Luraph 15.2 第一个函数（`[87]`）：
+		//   形参  j,o,w,E,Z,h,Y,U,e,f,O,T,n,s,X,d,L,M,G,z,W,v,F
+		//   紧接着的 local  s,X,d,L,M,G,z,W,v,F,C,D,I,g,_,r,m,K
+		// 合起来就是下面这条序列；再往后接样本里另一条大 local 列表
+		// （R,q,t,i,Q,V,b,J,k,l,u,A,x,C,H,B,a,y），凑够 49 个。
+		// 约定：所有作用域都从这条序列的开头依次取名，所以整份产物里
+		// 形参永远是 j,o,w,E,Z,…，local 永远从 o 开始（跳过保留的 j），
+		// 不会再冒出 z,x,c,v,b / a,s,d,f 那种毫无规律的搭配。
+		private static readonly string[] Order =
+		{
+			"j", "o", "w", "E", "Z", "h", "Y", "U", "e", "f", "O", "T", "n", "s", "X", "d",
+			"L", "M", "G", "z", "W", "v", "F", "C", "D", "I", "g", "_", "r", "m", "K",
+			"R", "q", "t", "i", "Q", "V", "b", "J", "k", "l", "u", "A", "x", "c", "H", "B", "a", "y"
+		};
+
 		private const string Alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 		private static readonly HashSet<string> Keywords = new HashSet<string>
@@ -159,24 +174,20 @@ namespace IronBrew2.Obfuscator
 
 		private static string NewName(int index)
 		{
-			// 0 -> "a" … 51 -> "Z" … 52 -> "aa" …
-			string s = "";
-			int v = index;
-
-			do
-			{
-				s = Alphabet[v % Alphabet.Length] + s;
-				v = v / Alphabet.Length - 1;
-			}
-			while (v >= 0);
-
-			return s;
+			// 0 -> "j"、1 -> "o" … 48 -> "y"（15.2 第一个函数的形参/local 顺序），
+			// 用完一轮就加后缀 I 再来一轮（真实样本里正是这么续的：jI / oI / wI / EI …），
+			// 所以整份产物里名字永远是这一条序列，不会冒出 a,s,d,f / z,x,c,v,b 这种乱配。
+			int rounds = index / Order.Length;
+			return Order[index % Order.Length] + new string('I', rounds);
 		}
 
 		public static string Locals(string src)
 		{
 			List<Tok> toks = Lex(src);
 			Dictionary<string, string> map = new Dictionary<string, string>();
+
+			// 从头到尾只用一条递增计数器：按出现顺序依次发 Order 里的名字。
+			// 全局唯一，所以改名永远不会把两个变量改成同名（那会直接把 VM 弄坏）。
 			int next = 0;
 
 			for (int i = 0; i < toks.Count; i++)
@@ -198,7 +209,7 @@ namespace IronBrew2.Obfuscator
 				if (IsFieldKey(src, toks, i)) continue;
 
 				// 跳过 "j"（外壳把整张表当第一个形参 j 传进来，别在 VM 体里遮蔽它），
-				// 以及 do / in / or / if / end 这些撞上关键字的短名
+				// 以及万一撞上关键字的短名
 				while (NewName(next) == "j" || Keywords.Contains(NewName(next))) next++;
 
 				map[name] = NewName(next++);

@@ -332,9 +332,8 @@ namespace IronBrew2.Obfuscator
 				string wn = Name(r, used);
 				wrapName[idx] = wn;
 
-				// 包裹函数的形参：随机单字母，但不叫 j（j 在别处是整张表）
-				const string letters = "abcdefghiklmnpqrstuvwxyz";
-				string p0 = letters[r.Next(letters.Length)].ToString();
+				// 包裹函数的形参：跟着 15.2 的名字顺序走，紧接 j 的第一个就是 o
+				const string p0 = "o";
 				members.Add(wn + "=function(" + p0 + ",...)return " + p0 + "[" + usedSlot[exprs[idx]] + "](...)end");
 			}
 
