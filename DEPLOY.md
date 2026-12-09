@@ -100,15 +100,15 @@ string OS = Environment.OSVersion.Platform == PlatformID.Unix ? "/usr/bin/" : ""
 | 位置 | 阶段 | 命令（Unix） | 规则 |
 |---|---|---|---|
 | 去注释（`t0.lua`） | 编译前，先把注释里的字符串摘掉 | `darklua process <input> temp/t0.lua --config darklua-strip.json` | `remove_comments` |
-| 压缩（`t3.lua`） | 生成 VM 之后，最终产物压缩 | `darklua process temp/t2.lua temp/t3.lua --config darklua-minify.json` | `remove_comments` + `remove_spaces` + `rename_variables{include_functions:true}` + `generator{dense, column_span:1000000}` |
+| 压缩（`t3.lua`） | 生成 VM 之后，最终产物压缩 | `darklua process temp/t2.lua temp/t3.lua --config darklua-minify.json` | `remove_comments` + `remove_spaces` + `generator{dense, column_span:1000000}`（变量改名交给 `Obfuscator/Rename.cs`） |
 
 > **两个必须写在配置里的参数**（踩过的坑）：
 > 1. `generator.column_span` —— 命令行 `--format dense` 会把 column_span 重置回默认的 **80**，
 >    产物被折成上百行，看起来"没压干净"。写进配置后 `t3.lua` 是**单行**（除必要空格外无冗余空白）。
-> 2. `rename_variables.include_functions: true` —— 默认不重命名函数名，VM 模板里的
->    `local function Wrap / Deserialize / gBits32 / gString / decompress` 会原样留在产物里。
->    打开后这些名字全部变成短标识符，产物里只剩 `string`/`table`/`bit`/`getfenv`/`_ENV`
->    这类**必须按名调用**的标准库符号和关键字。
+> 2. 变量改名**不用** `rename_variables` —— 它的字母表是 `a..z A..Z _ 0-9`，作用域里局部量
+>    一多就会生成 `a0`、`B3` 这种带数字的名字。现在改由 `Obfuscator/Rename.cs` 做（纯字母，
+>    见 §3.6 第 4 条），VM 模板里的 `local function Wrap / Deserialize / gBits32` 同样会被改成短名，
+>    产物里只剩 `string`/`table`/`bit`/`getfenv`/`_ENV` 这类**必须按名调用**的标准库符号和关键字。
 
 两份配置由 `Program.cs` 在 `cwd` 下写成 `darklua-strip.json` / `darklua-minify.json`
 （纯 ASCII，用 Latin-1 写盘，避免 BOM 影响 darklua 解析）。`Lua/Minifier/` 已随替换从
@@ -571,12 +571,18 @@ return setmetatable({[87]=function(j,...)local string,table,math,bit,print,getfe
    138 个字母键函数中位 335 B、最大 2.9 KB，里面是嵌套二分分支 + 元组返回 + `j[k](...)` 调用。
 4. **形态细节**：形参 `j` 恒为表本身，后面 5~12 个随机短名（偶发重名遮蔽）；键名排除 Lua 关键字；
    成员末尾若带 `;` 会被剪掉（否则和分隔符拼成 `;,` 解析失败）；函数体末尾补空格（`end` 紧挨 `,` 会变 `endend`）。
+   **变量改名自己做**（`Obfuscator/Rename.cs`）：darklua 的 `rename_variables` 字母表带 `0-9`，
+   一个作用域里局部量超过 53 个就会吐出 `a0`、`B3` 这类名字，所以 minify 配置里现在只剩
+   `remove_comments` / `remove_spaces`；VM 模板里的局部量（`Byte`、`Chunk`、`Deserialize` …）
+   由 `Rename.Locals` 改成 `a..z A..Z` 的纯字母名（用完进位成 `aa`、`ab`…），跳过 `j`（外壳的表形参）
+   和 `do/in/or/if` 这些撞关键字的短名。顺带的好处：外壳形参名保住了 `j,o,w,E,Z,h,Y,U`
+   （以前会被 darklua 改成 `a,b,c`）；库池里的 `math.atan2` 这种带数字的标准库符号也去掉了。
 5. **入口语义不变**：`:字母()` 是方法调用，第一个形参就是表；入口走一圈状态机后返回闭包，
    闭包里才 `j[数字](j)` 跑 VM，所以最外层 `(...)` 有东西可调，被混淆脚本自己的 `return` 原样透传。
 
-实测（`sample/demo.lua`）：产物 93,348 B（改造前旧壳 33,804 B，上一版 63,826 B），
+实测（`sample/demo.lua`）：产物 97,644 B（改造前旧壳 33,804 B），
 `luac5.1 -p` 通过，输出与源码逐字相同；回归 `PASS=20 / PASS*=1 / KNOWN=2 / FAIL=0`；
-`bit` 用例产物 177,752 B、`sha` 223,619 B，`sha` 墙钟约 3.5 s —— 仍在 Lua 5.1 单函数 47–53 万字节上限之内。
+`bit` 用例产物约 16.4 万字节、`sha` 约 20 万字节，`sha` 墙钟约 3.5 s —— 仍在 Lua 5.1 单函数 47–53 万字节上限之内。
 
 ---
 

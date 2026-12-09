@@ -42,12 +42,13 @@ namespace IronBrew2.Obfuscator
 			"math.floor", "math.ceil", "math.abs", "math.max", "math.min", "math.sqrt", "math.pow",
 			"math.fmod", "math.modf", "math.random", "math.randomseed", "math.ldexp", "math.frexp",
 			"math.log", "math.exp", "math.sin", "math.cos", "math.tan", "math.asin", "math.acos",
-			"math.atan", "math.deg", "math.rad", "math.atan2",
+			"math.atan", "math.deg", "math.rad", "math.sinh", "math.cosh",
 			"os.time", "os.clock", "os.date", "os.difftime", "os.getenv", "os.remove",
 			"io.write", "io.read", "io.lines", "io.open", "io.close", "io.flush", "io.type",
 			"coroutine.create", "coroutine.resume", "coroutine.yield", "coroutine.status",
 			"coroutine.wrap", "coroutine.running",
 			"debug.traceback", "debug.getinfo", "debug.getlocal", "debug.setmetatable",
+			"debug.getregistry", "debug.gethook", "os.exit", "os.tmpname",
 			"tostring", "tonumber", "type", "next", "pairs", "ipairs", "select", "unpack", "error",
 			"assert", "pcall", "xpcall", "setmetatable", "getmetatable", "rawget", "rawset", "rawequal",
 			"collectgarbage", "loadstring", "load", "dofile", "require", "getfenv", "setfenv", "print"
@@ -70,18 +71,18 @@ namespace IronBrew2.Obfuscator
 			return src;
 		}
 
+		// 键名只用字母：Luraph 里偶尔出现 b3 / T3 这种字母+数字，这里一律不要
 		private static string Name(Random r, HashSet<string> used)
 		{
 			const string a = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-			const string b = a + "0123456789";
 
 			for (int tries = 0; tries < 128; tries++)
 			{
 				string n;
-				if (r.Next(100) < 62)
+				if (r.Next(100) < 58)
 					n = a[r.Next(a.Length)].ToString();
 				else
-					n = a[r.Next(a.Length)].ToString() + b[r.Next(b.Length)].ToString();
+					n = a[r.Next(a.Length)].ToString() + a[r.Next(a.Length)].ToString();
 
 				if (Reserved.Contains(n)) continue;
 				if (used.Add(n))
@@ -270,6 +271,13 @@ namespace IronBrew2.Obfuscator
 		{
 			StringBuilder sb = new StringBuilder(vm.Length + 96000);
 			HashSet<string> used = new HashSet<string>();
+
+			// VM 模板里的局部变量（Byte / Chunk / Deserialize …）在这里改成 a..z / A..Z 的名字，
+			// 不用 darklua 的 rename_variables —— 它局部量超过 53 个就会吐出 a0 / B3 这种带数字的名字
+			if (Environment.GetEnvironmentVariable("IKRX_DUMP_VM_RAW") != null)
+				System.IO.File.WriteAllText("vm_raw.lua", vm);
+
+			vm = Rename.Locals(vm);
 
 			// ---- 键位分配：1..127 打散 ----
 			List<int> keys = new List<int>();
