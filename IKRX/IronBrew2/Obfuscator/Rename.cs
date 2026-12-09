@@ -172,47 +172,241 @@ namespace IronBrew2.Obfuscator
 			return list;
 		}
 
-		private static string NewName(int index)
+		private sealed class Frame
 		{
-			// 0 -> "j"、1 -> "o" … 48 -> "y"（15.2 第一个函数的形参/local 顺序），
-			// 用完一轮就加后缀 I 再来一轮（真实样本里正是这么续的：jI / oI / wI / EI …），
-			// 所以整份产物里名字永远是这一条序列，不会冒出 a,s,d,f / z,x,c,v,b 这种乱配。
-			int rounds = index / Order.Length;
-			return Order[index % Order.Length] + new string('I', rounds);
+			public List<KeyValuePair<string, int>> Decl = new List<KeyValuePair<string, int>>();
+			public bool AwaitDo;
+		}
+
+		// 名字池：先 15.2 顺序里的单字母，再同一个顺序加后缀 I 的两个字母（jI,oI,wI,EI,…），
+		// 实在不够才用两个字母的其它组合。**最长两个字符**，不会出现 xIII 那种三级后缀。
+		private static List<string> BuildPool(HashSet<string> banned)
+		{
+			List<string> pool = new List<string>();
+
+			foreach (string n in Order)
+				if (n != "j" && !banned.Contains(n)) pool.Add(n);
+
+			foreach (string n in Order)
+			{
+				string s = n + "I";
+				if (!banned.Contains(s)) pool.Add(s);
+			}
+
+			foreach (string a in Order)
+				foreach (string b in Order)
+				{
+					string s = a + b;
+					if (b == "I" || banned.Contains(s)) continue;
+					pool.Add(s);
+				}
+
+			return pool;
+		}
+
+		private static string Text(string src, Tok t)
+		{
+			return src.Substring(t.Start, t.End - t.Start);
+		}
+
+		private static bool IsSymbol(string src, List<Tok> toks, int i, char c)
+		{
+			return i >= 0 && i < toks.Count && toks[i].Kind == Kind.Symbol
+				&& toks[i].End - toks[i].Start == 1 && src[toks[i].Start] == c;
+		}
+
+		// 这一处 Name 是不是「字段名 / 表构造器的键名」（这些不是变量，不参与改名）
+		private static bool NotVariable(string src, List<Tok> toks, int i)
+		{
+			int p = PrevSignificant(toks, i);
+			if (p >= 0 && toks[p].Kind == Kind.Symbol)
+			{
+				char pc = src[toks[p].Start];
+				if (pc == '.' || pc == ':') return true;
+			}
+
+			return IsFieldKey(src, toks, i);
 		}
 
 		public static string Locals(string src)
 		{
 			List<Tok> toks = Lex(src);
-			Dictionary<string, string> map = new Dictionary<string, string>();
 
-			// 从头到尾只用一条递增计数器：按出现顺序依次发 Order 里的名字。
-			// 全局唯一，所以改名永远不会把两个变量改成同名（那会直接把 VM 弄坏）。
-			int next = 0;
+			// ---- 第一遍：做作用域分析，算出每个原始名字「可见的区间」 ----
+			// 帧：函数 / if / for / while / do / repeat 各占一层；local、形参、循环变量记在声明它的那一层。
+			// 一层结束时，把层里所有声明的可见区间延长到这一层的 end。
+			Dictionary<string, KeyValuePair<int, int>> live = new Dictionary<string, KeyValuePair<int, int>>();
+			List<Frame> frames = new List<Frame>();
+			frames.Add(new Frame());
+
+			Action<string, int> declare = (name, at) =>
+			{
+				if (Keep.Contains(name)) return;
+				frames[frames.Count - 1].Decl.Add(new KeyValuePair<string, int>(name, at));
+			};
 
 			for (int i = 0; i < toks.Count; i++)
 			{
-				if (toks[i].Kind != Kind.Name) continue;
+				Tok t = toks[i];
+				if (t.Kind == Kind.Space || t.Kind == Kind.Comment) continue;
 
-				string name = src.Substring(toks[i].Start, toks[i].End - toks[i].Start);
-				if (Keep.Contains(name) || map.ContainsKey(name)) continue;
-
-				// 字段访问 a.b / a:b 里的 b 不是变量
-				int p = PrevSignificant(toks, i);
-				if (p >= 0 && toks[p].Kind == Kind.Symbol)
+				if (t.Kind == Kind.Keyword)
 				{
-					char pc = src[toks[p].Start];
-					if (pc == '.' || pc == ':') continue;
+					string kw = Text(src, t);
+
+					switch (kw)
+					{
+						case "function":
+						{
+							// function [名](参数…) —— 参数属于新的一层
+							frames.Add(new Frame());
+							int k = NextSignificant(toks, i);
+							// 具名函数 function 名(…)：名字本身属于外层，跳过它找 "("
+							if (k >= 0 && toks[k].Kind == Kind.Name) k = NextSignificant(toks, k);
+							if (IsSymbol(src, toks, k, '('))
+							{
+								for (k = NextSignificant(toks, k); k >= 0 && k < toks.Count; k = NextSignificant(toks, k))
+								{
+									if (IsSymbol(src, toks, k, ')')) break;
+									if (toks[k].Kind == Kind.Name) declare(Text(src, toks[k]), k);
+								}
+							}
+							break;
+						}
+
+						case "local":
+						{
+							int n1 = NextSignificant(toks, i);
+							if (n1 < 0) break;
+
+							// local function f(...)：f 先声明，函数体再开新层
+							if (toks[n1].Kind == Kind.Keyword && Text(src, toks[n1]) == "function")
+							{
+								int n2 = NextSignificant(toks, n1);
+								if (n2 >= 0 && toks[n2].Kind == Kind.Name) declare(Text(src, toks[n2]), n2);
+								break;
+							}
+
+							for (int k = n1; k >= 0 && k < toks.Count; k = NextSignificant(toks, k))
+							{
+								if (toks[k].Kind != Kind.Name) break;
+								declare(Text(src, toks[k]), k);
+
+
+								int nx = NextSignificant(toks, k);
+								if (IsSymbol(src, toks, nx, ',')) { k = nx; continue; }
+								break;
+							}
+							break;
+						}
+
+						case "if":
+							frames.Add(new Frame());
+							break;
+
+						case "else":
+						case "elseif":
+						{
+							// 分支之间换一层：上一支结束，新一支重新开
+							if (frames.Count > 1) Close(frames, live, i);
+							frames.Add(new Frame());
+							break;
+						}
+
+						case "for":
+						{
+							frames.Add(new Frame());
+							frames[frames.Count - 1].AwaitDo = true;
+							for (int k = NextSignificant(toks, i); k >= 0 && k < toks.Count; k = NextSignificant(toks, k))
+							{
+								if (toks[k].Kind != Kind.Name) break;
+								declare(Text(src, toks[k]), k);
+								int nx = NextSignificant(toks, k);
+								if (IsSymbol(src, toks, nx, ',')) { k = nx; continue; }
+								break;
+							}
+							break;
+						}
+
+						case "while":
+							frames.Add(new Frame());
+							frames[frames.Count - 1].AwaitDo = true;
+							break;
+
+						case "do":
+						{
+							// for/while 自己的 do 不再开层
+							Frame top = frames[frames.Count - 1];
+							if (top.AwaitDo) top.AwaitDo = false;
+							else frames.Add(new Frame());
+							break;
+						}
+
+						case "repeat":
+							frames.Add(new Frame());
+							break;
+
+						case "until":
+						case "end":
+							if (frames.Count > 1) Close(frames, live, i);
+							break;
+					}
+
+					continue;
 				}
 
-				// 表构造器里的 { key = ... } 键名不是变量
-				if (IsFieldKey(src, toks, i)) continue;
+				if (t.Kind != Kind.Name) continue;
+				// 只是用到了这个名字，什么都不用做（可见区间在声明时就算好了）
+			}
 
-				// 跳过 "j"（外壳把整张表当第一个形参 j 传进来，别在 VM 体里遮蔽它），
-				// 以及万一撞上关键字的短名
-				while (NewName(next) == "j" || Keywords.Contains(NewName(next))) next++;
+			// 收尾：把剩下的层（含最外层）全部关掉，最外层关到源码末尾
+			while (frames.Count > 0) Close(frames, live, toks.Count - 1);
 
-				map[name] = NewName(next++);
+			// ---- 第二遍：按区间给名字染色，区间不重叠的就复用同一个短名 ----
+			HashSet<string> globals = new HashSet<string>();
+			for (int i = 0; i < toks.Count; i++)
+			{
+				if (toks[i].Kind != Kind.Name) continue;
+				string name = Text(src, toks[i]);
+				if (Keep.Contains(name) || live.ContainsKey(name)) continue;
+				if (NotVariable(src, toks, i)) continue;
+				globals.Add(name);
+			}
+
+			HashSet<string> banned = new HashSet<string>(Keep);
+			banned.Add("j");
+			foreach (string kw in Keywords) banned.Add(kw);
+			foreach (string g in globals) banned.Add(g);
+
+			List<string> pool = BuildPool(banned);
+
+			List<KeyValuePair<string, KeyValuePair<int, int>>> order =
+				new List<KeyValuePair<string, KeyValuePair<int, int>>>(live);
+			order.Sort((a, b) => a.Value.Key != b.Value.Key ? a.Value.Key.CompareTo(b.Value.Key) : a.Value.Value.CompareTo(b.Value.Value));
+
+			Dictionary<string, string> map = new Dictionary<string, string>();
+			List<KeyValuePair<string, int>> taken = new List<KeyValuePair<string, int>>();   // 已分配：新名 -> 区间终点
+
+			foreach (KeyValuePair<string, KeyValuePair<int, int>> kv in order)
+			{
+				int st = kv.Value.Key, en = kv.Value.Value;
+				string pick = null;
+
+				for (int pi = 0; pi < pool.Count && pick == null; pi++)
+				{
+					string cand = pool[pi];
+					bool clash = false;
+
+					foreach (KeyValuePair<string, int> u in taken)
+						if (u.Value >= st && u.Key == cand) { clash = true; break; }
+
+					if (!clash) pick = cand;
+				}
+
+				if (pick == null) pick = pool[0];   // 理论上到不了
+
+				map[kv.Key] = pick;
+				taken.Add(new KeyValuePair<string, int>(pick, en));
 			}
 
 			StringBuilder sb = new StringBuilder(src.Length);
@@ -221,7 +415,7 @@ namespace IronBrew2.Obfuscator
 				Tok t = toks[i];
 				if (t.Kind == Kind.Name)
 				{
-					string name = src.Substring(t.Start, t.End - t.Start);
+					string name = Text(src, t);
 					string repl;
 					sb.Append(map.TryGetValue(name, out repl) ? repl : name);
 				}
@@ -232,6 +426,21 @@ namespace IronBrew2.Obfuscator
 			}
 
 			return sb.ToString();
+		}
+
+		private static void Close(List<Frame> frames, Dictionary<string, KeyValuePair<int, int>> live, int at)
+		{
+			Frame f = frames[frames.Count - 1];
+			frames.RemoveAt(frames.Count - 1);
+
+			foreach (KeyValuePair<string, int> d in f.Decl)
+			{
+				KeyValuePair<int, int> old;
+				if (live.TryGetValue(d.Key, out old))
+					live[d.Key] = new KeyValuePair<int, int>(Math.Min(old.Key, d.Value), Math.Max(old.Value, at));
+				else
+					live[d.Key] = new KeyValuePair<int, int>(d.Value, at);
+			}
 		}
 
 		private static int PrevSignificant(List<Tok> toks, int i)
