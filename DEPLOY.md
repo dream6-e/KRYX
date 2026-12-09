@@ -131,7 +131,7 @@ bash scripts/build-darklua.sh --max-rounds 40
 构建成功后会把二进制 `strip` 后复制到 `IKRX/darklua-bin/darklua`（约 8.5 MB），
 `ensure-lua-tools.sh` 优先用这份预编译二进制，因此**部署侧不需要 Rust**。
 
-### 3.5 payload 编码：随机字母表的 base85（4 字节 → 5 字符）+ `??????` 水印
+### 3.5 payload 编码：自定义字母表的 base85（4 字节 → 5 字符）+ 固定魔数头 `IKRX` + `??????` 水印
 
 VM 生成的产物里，序列化后的字节码先被 LZW 压缩，再编码成一串可打印字符塞进
 `decompress('...')`。原版是 base36 变长文本，现在换成真正的 base85 分组编码：
@@ -149,13 +149,12 @@ VM 生成的产物里，序列化后的字节码先被 LZW 压缩，再编码成
   排除 `[` `]` → payload 用 `[==[ ... ]==]` 长括号包裹时永远不会被提前闭合。
 - 编码前后分布对比：改之前 payload 里 `'3'` 一个字符占 41.8%（因为每个整数都带一个「位数」前缀），
   现在是均匀 base85：2300 多字符里用满 85 个不同符号。
-- **payload 开场魔数头**：编码时 `return <8 位随机字母数字> + base85串`，头 8 个字符就是魔数头
-  （形如 `gWNtC161`，没有任何品牌字样或版本号，每构建随机）；解码端 `local S=Sub(b,1,8) b=Sub(b,9)`
-  把整段切下来当种子，所以**每次混淆的字母表都不同**。
+- **payload 开场魔数头**：编码时 `return "IKRX" + base85串`，头 4 个字符就是**固定**魔数头；
+  解码端 `local S=Sub(b,1,4) b=Sub(b,5)` 把整段切下来当种子。
 - **字母表本身不出现在产物里**：两边用同一套 Park–Miller（16807 / 2^31−1，Schrage 拆分保证 double 精确）
   做 Fisher–Yates，种子 `w=(w*31+Byte(S,k))%2147483647`；产物里只有 ASCII 码范围、排除码位和洗牌逻辑。
-- 种子长度固定 8，编解码两侧共用同一个常量 `SeedLength`；哈希用的是整段 8 个字符，
-  所以同一份源码反复混淆会得到不同的字母表（实测 `gWNtC161…` / `Q7bR3mZa…` 之类）。
+- 种子长度固定 4（`SeedLength == #"IKRX"`），编解码两侧共用同一个常量；
+  种子固定 ⇒ **字母表也固定**（换魔数头就等于换一张表：改 `MagicText` 一处即可）。
 - `s==0` 在两侧都兜底成 1，避免退化成恒定序列。
 - 解码端先用同一张表反查（`V[Sub(A,x+1,x+1)]=h`）把字符串还原成字节串，按头 4 字节截掉补零，
   再按 `1 字节长度 + 大端字节` 读回每个 LZW 码；水印在这之前就被换回并按 `#W` 摘掉。
@@ -185,7 +184,7 @@ VM 生成的产物里，序列化后的字节码先被 LZW 压缩，再编码成
 | 数字常量 | double 位模式 8 字节明文 | 8 字节整段加密 |
 | 字符串常量 | `4 字节长度 + 原始字节`（每字节只跟 `XOR_KEY` 异或） | 长度和内容都走流加密 |
 | 布尔常量 | 1 字节 | 不变（没有信息量） |
-| 密钥来源 | —— | **payload 魔数头（8 位随机）**，`s=(s*33+c)%2147483647` 哈希后作为初态 |
+| 密钥来源 | —— | **payload 魔数头 `IKRX`**，`s=(s*33+c)%2147483647` 哈希后作为初态 |
 | 流算法 | —— | Park–Miller（`16807·lo − 2836·hi`），每字节推进一次，密钥字节 = `⌊state / 2^23⌋` |
 | 合成方式 | —— | `密文 = ((明 − k) mod 256) ^ XOR_KEY`，解码端 `明 = ((密 ^ XOR_KEY) + k) mod 256` |
 
@@ -293,11 +292,11 @@ opcode 不会撞到同一状态。
 
 | 指标 | 有平坦化 + 乱码 | 删掉之后 |
 |---|---|---|
-| `sample/demo.obf.lua` | 156,367 B | 33,386 B |
-| `sha-time` CPU（`lua5.1`） | 133.4 s | 66.1 s（墙钟 69.3 s） |
-| `sha-time` 产物 | 363,246 B | 141,502 B |
-| `bit.obf.lua` | 303,579 B | 103,462 B |
-| `demo` 连跑 20 次 | 0.251 s | 0.118 s |
+| `sample/demo.obf.lua` | 156,367 B | 33,804 B |
+| `sha-time` CPU（`lua5.1`） | 133.4 s | 63.7 s（墙钟 66.7 s） |
+| `sha-time` 产物 | 363,246 B | 139,425 B |
+| `bit.obf.lua` | 303,579 B | 103,720 B |
+| `demo` 连跑 20 次 | 0.251 s | 0.112 s |
 | 可读性收益 | 只是在「已经拆碎的 handler + 洗号指令流」外面再套一层噪声 | 无 |
 
 也就是说，3.5.7 / 3.5.8 / 3.5.9 已经把 handler 形状、指令流、常量都打散了，
@@ -496,15 +495,15 @@ end
 验证：`scripts/verify-ikrx.sh` → `PASS=20 / PASS*=1 / KNOWN=2 / FAIL=0`
 （`vararg` 仍是 KNOWN：对带空洞的表取 `#` 是 Lua 未定义行为，6/4 都合法）。
 
-### 3.5.10 去指纹：删 banner、随机魔数头、统一错误包装
+### 3.5.10 去指纹：删 banner、固定魔数头、统一错误包装
 
 三轮加固之后，产物里还留着几处「一眼就知道是谁做的」的明文，这一节清掉：
 
 | 指纹 | 之前 | 现在 |
 |---|---|---|
 | 文件头 | `--[[ IronBrew:tm: obfuscation; Version 2.7.0 …（ASCII 艺术） ]]` | 直接不写 banner，产物第一行就是 `return select(2,…)` |
-| payload 头 | 固定 `IKRX` + 4 位随机 | 8 位纯字母数字的随机魔数头（见 3.5），无版本、无品牌 |
-| 运行时错误 | `ERROR IN IRONBREW SCRIPT [LINE n]: …`，且带内部行号 | `<3 位随机前缀>: <msg>`，消息里的 `文件:行号:` 被剥掉 |
+| payload 头 | `IKRX` + 4 位随机 | 固定魔数头 `IKRX`（见 3.5），不含版本、不含随机段 |
+| 运行时错误 | `ERROR IN IRONBREW SCRIPT [LINE n]: …`，且带内部行号 | `IKRX: <msg>`，消息里的 `文件:行号:` 被剥掉 |
 
 **错误包装的实现**（`VMStrings.VMP3` / `VMP3_LI`）：
 
@@ -514,19 +513,19 @@ local zC = function(m)
 	return (GSub(m, '[\r\n\t]+', ' '))
 end;
 local zR, zN = Rv(XPCall(function() return Wrap(Deserialize(),{},GetFEnv())() end, zC))
-if not zR[1] then Error('QXV: ' .. zR[2], 0) end
+if not zR[1] then Error('IKRX: ' .. zR[2], 0) end
 return Unpack(zR, 2, zN);
 ```
 
 - Lua 5.1 的 `xpcall(f, h)` **不能传参**，所以入口包一层零参闭包；
 - `Rv` 是模板里已有的「打包多返回值 + 计数」helper，所以 `return Unpack(zR, 2, zN)` 能原样透传多返回值；
 - `error(msg, 0)` 的第二参是 0：不要 Lua 再补一个「文件:行」；
-- 前缀每构建随机 3 个大写字母（`QXV` / `GKA` / …），不是固定串；
-- 保留行号模式（`PreserveLineInfo`）时，前缀变成 `<PFX>:<line>: <msg>`，`line` 取自 `Chunk[7][InstrPoint]`。
+- 前缀是固定串 `IKRX`（常量 `Generator.MagicText`），不随机；
+- 保留行号模式（`PreserveLineInfo`）时，前缀变成 `IKRX:<line>: <msg>`，`line` 取自 `Chunk[7][InstrPoint]`。
 
-实测：故意在脚本里 `print(nil.x)`，混淆产物报 `GKA: attempt to index field '?' (a nil value)`，
-不再出现文件名、行号、实现名。回归仍是 `PASS=20 / PASS*=1 / KNOWN=2 / FAIL=0`（`error` 用例本来就是
-「仅报错文本不同」那一档）。
+实测：故意在脚本里 `print(nil.x)`，混淆产物报 `IKRX: attempt to index field '?' (a nil value)` ——
+内部文件名与行号都不再出现，只剩统一前缀。回归仍是 `PASS=20 / PASS*=1 / KNOWN=2 / FAIL=0`
+（`error` 用例本来就是「仅报错文本不同」那一档）。
 
 **还剩一处明文**：外壳的诱饵串 `select(2,"IKRX",(function(…))` —— 它不在本轮范围内，等确认后再改。
 
@@ -611,7 +610,7 @@ hey gamer
 
 计时类用例（benchmark、sha-time…）混淆后变慢是预期的——VM 解释执行本就比原生字节码慢，
 3.5.9 的微解释器再叠一层（每条指令多一次查表 + 二分派发）。删掉 3.5.6 的平坦化与乱码条件之后，
-`sha-time` 自报 CPU 从 133.4 s 降到 **66.1 s**（墙钟 69.3 s），`demo` 连跑 20 次 0.12 s。
+`sha-time` 自报 CPU 从 133.4 s 降到 **63.7 s**（墙钟 66.7 s），`demo` 连跑 20 次 0.11 s。
 数值本身被归一化，只比对结构；单次运行的 `timeout` 仍是 300s。
 
 ### 5.3 已移除的、无法验证一致性的用例
