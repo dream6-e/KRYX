@@ -572,6 +572,18 @@ return setmetatable({[87]=function(j,...)local string,table,math,bit,print,getfe
    （纯拷贝的别名声明会被展开合并）。剩下 `local v=g or function()return _ENV end`、
    `local w=k or l` 这种带 `or` 的兜底，形态和 Luraph 里 `j[66]` 之类取出来直接用是一样的。
    handler 里的 `j[k](...)` 轮流引用其余成员，**每个数字键至少被取用一次**。
+
+   另外，凡是在 VM 里**只以调用形式出现**的库函数，都会再包一层：表里同时放
+   `[数字]=库函数` 和 `字母=function(x,...)return x[数字](...)end`，VM 里改成 `j:字母(...)`——
+   `x` 拿到的就是这张表本身，所以 `[数字]` 里的函数被原样转发调用：
+
+   ```lua
+   [30]=select, S=function(l,...)return l[30](...)end,
+   ...  j:S('#',...)  ...
+   ```
+
+   数字键、字母键、包裹函数的形参名每次都随机；`unpack or table.unpack`、`getfenv or …` 这种
+   被当值用的成员不包（否则 `or` 里的语义会变），仍然走 `local a=j[k]` 那条路。
 2. **散着放**：235 个成员整体洗牌后一次性拼进表构造器，库成员与函数成员混排，
    不会再出现“开头一长串 `[n]=库函数`”这种一眼假的布局。
 3. **不是一个大函数**：VM 本体一个（约 35 KB，对应 Luraph 的 `[87]` 38 KB），
@@ -588,9 +600,9 @@ return setmetatable({[87]=function(j,...)local string,table,math,bit,print,getfe
 5. **入口语义不变**：`:字母()` 是方法调用，第一个形参就是表；入口走一圈状态机后返回闭包，
    闭包里才 `j[数字](j)` 跑 VM，所以最外层 `(...)` 有东西可调，被混淆脚本自己的 `return` 原样透传。
 
-实测（`sample/demo.lua`）：产物约 9.1 万字节（改造前旧壳 33,804 B），
+实测（`sample/demo.lua`）：产物约 8.7 万字节（改造前旧壳 33,804 B），
 `luac5.1 -p` 通过，输出与源码逐字相同；回归 `PASS=20 / PASS*=1 / KNOWN=2 / FAIL=0`；
-`bit` 用例产物约 16.5 万字节、`sha` 约 20.4 万字节，`sha` 墙钟约 3.5 s —— 仍在 Lua 5.1 单函数 47–53 万字节上限之内。
+`bit` 用例产物约 16 万字节、`sha` 约 19.7 万字节，`sha` 墙钟约 3.5 s —— 仍在 Lua 5.1 单函数 47–53 万字节上限之内。
 
 ---
 

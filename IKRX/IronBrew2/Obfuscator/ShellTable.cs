@@ -283,7 +283,9 @@ namespace IronBrew2.Obfuscator
 			// 「从表里取出来的短局部变量」，也就是 Luraph 开头那一句：
 			//   local s,X,d,L,…=j[66],j[58],j[83],…
 			List<string> exprs;
-			vm = LibBind.Bind(vm, out exprs);
+			List<int> wrappedIdx;
+			vm = LibBind.Bind(vm, out exprs, out wrappedIdx);
+			HashSet<int> wrapped = new HashSet<int>(wrappedIdx);
 
 			if (Environment.GetEnvironmentVariable("IKRX_DUMP_BIND") != null)
 				System.IO.File.WriteAllText("vm_bind.lua", string.Join("|", exprs) + "\n" + vm);
@@ -322,9 +324,28 @@ namespace IronBrew2.Obfuscator
 			List<string> alphaNames = new List<string>();
 			Func<string> AnyMethod = () => alphaNames[r.Next(alphaNames.Count)];
 
+			// 被包裹的库函数：表里同时放 [数字]=库函数 和 字母=function(x,...)return x[数字](...)end，
+			// 调用点写成 j:字母(...) —— 表当 self 传进去，包裹函数再把参数原样转给库函数
+			Dictionary<int, string> wrapName = new Dictionary<int, string>();
+			foreach (int idx in wrappedIdx)
+			{
+				string wn = Name(r, used);
+				wrapName[idx] = wn;
+
+				// 包裹函数的形参：随机单字母，但不叫 j（j 在别处是整张表）
+				const string letters = "abcdefghiklmnpqrstuvwxyz";
+				string p0 = letters[r.Next(letters.Length)].ToString();
+				members.Add(wn + "=function(" + p0 + ",...)return " + p0 + "[" + usedSlot[exprs[idx]] + "](...)end");
+			}
+
 			// VM 本体：形参 j 就是整张表，开头一句把要用的库成员取成短局部变量
-			string prologue = LibBind.Prologue(exprs, usedSlot);
+			string prologue = LibBind.Prologue(exprs, usedSlot, wrapped);
 			string giantBody = Rename.Locals(prologue + vm);
+
+			// 包裹标记 -> j:字母(...)
+			foreach (KeyValuePair<int, string> kv in wrapName)
+				giantBody = giantBody.Replace(LibBind.Mark(kv.Key), "j:" + kv.Value);
+
 			members.Add('[' + numericKeys[0].ToString() + "]=function(j,...)" + giantBody + "\nend");
 
 			for (int i = 1; i < NumericFuncs; i++)
@@ -343,7 +364,7 @@ namespace IronBrew2.Obfuscator
 				+ "if w==nil then return function(...)return j[" + numericKeys[0] + "](j)end;else o=nil;end;"
 				+ "elseif o<=2 then o,E=j[" + numericKeys[1] + "](j,o);else o=nil;end;end end");
 
-			for (int i = 1; i < NamedFuncs; i++)
+			for (int i = 1; i < NamedFuncs - wrappedIdx.Count; i++)
 			{
 				string n = Name(r, used);
 				string[] p = Params(r);

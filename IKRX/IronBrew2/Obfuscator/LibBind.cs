@@ -54,28 +54,38 @@ namespace IronBrew2.Obfuscator
 
 		// 生成开头那一句：local Qza,Qzb,…=j[12],j[7],…;
 		// 占位名会被 Rename.Locals 按出现顺序改成 a,b,c,…（正好是 Luraph 的样子）
-		public static string Prologue(List<string> exprs, Dictionary<string, int> slot)
+		public static string Prologue(List<string> exprs, Dictionary<string, int> slot, HashSet<int> wrapped)
 		{
-			if (exprs.Count == 0) return "";
+			List<int> plain = new List<int>();
+			for (int i = 0; i < exprs.Count; i++)
+				if (!wrapped.Contains(i)) plain.Add(i);
+
+			if (plain.Count == 0) return "";
 
 			StringBuilder sb = new StringBuilder("local ");
-			for (int i = 0; i < exprs.Count; i++)
+			for (int i = 0; i < plain.Count; i++)
 			{
 				if (i > 0) sb.Append(',');
-				sb.Append(Placeholder(i));
+				sb.Append(Placeholder(plain[i]));
 			}
 
 			sb.Append('=');
-			for (int i = 0; i < exprs.Count; i++)
+			for (int i = 0; i < plain.Count; i++)
 			{
 				if (i > 0) sb.Append(',');
-				sb.Append("j[").Append(slot[exprs[i]]).Append(']');
+				sb.Append("j[").Append(slot[exprs[plain[i]]]).Append(']');
 			}
 
 			return sb.Append(';').ToString();
 		}
 
-		public static string Bind(string vm, out List<string> exprs)
+		// 包裹标记：\u0001<序号>\u0001（纯数字 + 控制符，Rename 的改名不会碰到它）
+		public static string Mark(int i)
+		{
+			return "\u0001" + i + "\u0001";
+		}
+
+		public static string Bind(string vm, out List<string> exprs, out List<int> wrapped)
 		{
 			List<LuaTok> toks = LuaLex.Tokens(vm);
 			Dictionary<string, string> alias = new Dictionary<string, string>();
@@ -89,6 +99,15 @@ namespace IronBrew2.Obfuscator
 				if (t.Kind == LuaKind.Name)
 				{
 					string name = LuaLex.Text(vm, t);
+
+					// VM 模板里有个局部量也叫 j（decompress 里的洗牌下标），会和外壳的表形参撞名，
+					// 这里先把它挪走，后面 j 就只代表「整张表」。
+					if (name == "j")
+					{
+						sb.Append("Qzj");
+						continue;
+					}
+
 					bool isLib = LibSet.Contains(name);
 					bool isGlobal = GlobalSet.Contains(name);
 
@@ -133,7 +152,47 @@ namespace IronBrew2.Obfuscator
 				sb.Append(vm, t.Start, t.End - t.Start);
 			}
 
-			return DropCopies(sb.ToString(), new HashSet<string>(alias.Values));
+			string text = DropCopies(sb.ToString(), new HashSet<string>(alias.Values));
+
+			// 只用「调用」形式出现的成员，才能包一层 f(x,...)；被当值用的（unpack or table.unpack）不包
+			wrapped = new List<int>();
+			List<LuaTok> t2 = LuaLex.Tokens(text);
+			Dictionary<string, bool> onlyCalled = new Dictionary<string, bool>();
+			foreach (string ph in alias.Values) onlyCalled[ph] = true;
+
+			for (int i = 0; i < t2.Count; i++)
+			{
+				if (t2[i].Kind != LuaKind.Name) continue;
+				string n = LuaLex.Text(text, t2[i]);
+				if (!onlyCalled.ContainsKey(n)) continue;
+
+				int nx = NextSig(t2, i);
+				if (nx < 0 || t2[nx].Kind != LuaKind.Symbol || text[t2[nx].Start] != '(')
+					onlyCalled[n] = false;
+			}
+
+			StringBuilder outSb = new StringBuilder(text.Length);
+			for (int i = 0; i < t2.Count; i++)
+			{
+				if (t2[i].Kind == LuaKind.Name)
+				{
+					string n = LuaLex.Text(text, t2[i]);
+					int idx = -1;
+					for (int k = 0; k < exprs.Count; k++)
+						if (alias[exprs[k]] == n) { idx = k; break; }
+
+					if (idx >= 0 && onlyCalled[n])
+					{
+						if (!wrapped.Contains(idx)) wrapped.Add(idx);
+						outSb.Append(Mark(idx));
+						continue;
+					}
+				}
+
+				outSb.Append(text, t2[i].Start, t2[i].End - t2[i].Start);
+			}
+
+			return outSb.ToString();
 		}
 
 		private static int cx(List<LuaTok> toks, int i, string vm)
