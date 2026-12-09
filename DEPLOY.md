@@ -532,48 +532,51 @@ return Unpack(zR, 2, zN);
 
 ### 3.6 外层壳：`return setmetatable({ … }, {}):字母()(...)`（对齐 Luraph 15.2）
 
-旧壳是 `return select(2,"IKRX",(function(标准库…)
- …VM… 
-end)(标准库…))`：字符串诱饵 + 一个
-把标准库当形参注入的大函数。为了和 `Luraph15.2.lua` 逐字同形，`Program.cs` 里的这段已经
-删除，改由 `Obfuscator/ShellTable.cs` 的 `ShellTable.Build(vm, r)` 生成整段外壳：
+旧壳是 `return select(2,"IKRX",(function(标准库…)\n …VM… \nend)(标准库…))`：字符串诱饵 + 一个
+把标准库当形参注入的大函数。为了和 `Luraph15.2.lua` 同形，`Program.cs` 里这段已经删除，
+改由 `Obfuscator/ShellTable.cs` 的 `ShellTable.Build(vm, r)` 生成整段外壳：
 
 ```lua
-return setmetatable({
-    [1]=coroutine.wrap,[2]=string.char,…,[127]=os.difftime,      -- 127 个库函数，洗牌后按序填数字键
-    [128]=function(string,table,math,bit,print,getfenv,setmetatable,select,unpack,tonumber)
-        …整段 VM + payload + 错误包装…
-    end,
-    [129]=function(j,o,w,E,Z) … end,                              -- 129..138 闭包工厂
-    …
-    Xy=function(j,o,w,E,Z,h,Y,w,e) … end,                        -- 137 个「字母=函数」小状态机
-    kQ=function(j)return function(self,...)return j[128](string,table,math,bit,print,getfenv,setmetatable,select,unpack,tonumber)end end,
-}, {}):kQ()(...)
+return setmetatable({[87]=function(j,...)local string,table,math,bit,print,getfenv,setmetatable,
+                                    select,unpack,tonumber=j[74],j[13],…;  …整段 VM…  end,
+                     uV=function(j,o,w,E,Z,h,Y,U,h,f,f,T,n) … end,
+                     [22]=loadstring,[62]=table.foreach,
+                     FD=function(j,o,w,E,Z,h,Y,U) … end, … },{}):AQ()(...)
 ```
 
-结构按 `docs/LURAPH-SPLIT-20.md` 第四节的统计对齐：
+#### 真实样本到底是什么形状（把 `Luraph15.2.lua` 逐成员切开得到）
 
-| 位置 | 数量 | 内容 |
+| | Luraph 15.2 | 我们现在 |
 |---|---|---|
-| `[1]..[127]` | 127 | Lua 5.1 标准库成员；前 88 个取自 `string/table/math/os/io/debug/coroutine` 等库，后 39 个取自 `buffer.* / bit32.* / table.*`（Roblox 侧函数），洗牌后填坑 |
-| `[128]` | 1 | 整段 VM 本体 |
-| `[129]..[138]` | 10 | 闭包工厂（带 `while true do` + 嵌套二分派发的小函数） |
-| 字母键 | 138 | 入口 1 个 + 137 个 5–12 形参的小状态机函数（尽量碎，平均约 150 B） |
+| 表成员总数 | 235 | 235 |
+| `字母=function` | 138（34 B ~ 3,461 B，中位 345） | 138（135 B ~ 2,916 B，中位 335） |
+| `[数字]=function` | 11（一个 38,381 B 的核心 + 10 个 185~3,755 B） | 11（一个 ~35 KB 的 VM + 10 个 222~1,400 B） |
+| `[数字]=库成员` | 86（8 B ~ 42 B），**散落**在全体成员里，平均每 2.7 个成员出现一个 | 86（8 B ~ 23 B），同样整体洗牌，不分块 |
+| 库成员有没有用 | 有用：`j[66],j[58],j[83],…` 取出来当局部变量，handler 里 `j[10](U,o)` 直接调；`j[...]` 共 432 次 / 45 个不同键，另外 41 个是 `buffer.*`/`bit32.*` 这种纯 5.1 下为 nil 的占位 | 87 个不同数字键全部被 `j[...]` 取到（443 次），另有 108 处 `j:Name(...)` 方法调用；只有 `[..]=bit` 在纯 5.1 下为 nil（Luau/LuaJIT 有） |
+| 入口 | `yv=function(j,...)local o,w,E,…=j:Ev();while o do … j:Yv(…) …` 一个调度小循环，最后 `},{}):yv()(...)` | `AQ=function(j,...)local o,w,E=1,nil;while o do … return function(...)return j[87](j)end …`，最后 `},{}):AQ()(...)` |
 
-细节：
+注意：**Luraph 自己没有把 127 个库成员堆在开头**，也没有让它们闲置——数字键 1..127 只用了 97 个，
+而且成员顺序是完全打散的（第一个成员就是 `[87]=function…` 那个核心）。
 
-- `buffer`/`bit32` 在纯 Lua 5.1 下不存在，所以外部池成员写成 `(buffer or {}).writeu8` /
-  `(bit32 or {}).band`：值可能是 `nil`，但**构造表时不会报错**，而且这些槽位永远不被调用。
-- **入口返回值**：`:字母()` 是方法调用，所以入口第一个形参拿到的是表本身；它返回一个闭包，
-  闭包里再 `j[128](string,table,…)` —— 既保住了「标准库作形参注入」，又让最外层的 `(...)`
-  有东西可调。语义与旧壳一致：被混淆脚本自己的 `return` 原样透传（脚本不返回值时这里也不返回）。
-- **函数体末尾必须留空格**（`" end,"`）：`end` 直接跟 `,` 会被 darklua 粘成 `endend` 解析失败。
-- 键名生成排除 Lua 关键字（`in`/`do`/`or`/`end` …），否则表里会出现 `in=function(...)` 这种非法成员。
-- darklua 会把形参/局部变量重命名成 `a,b,c…`，所以产物里看不出 `string`/`table` 这些名字。
+#### 我们怎么做的
 
-实测（`sample/demo.lua`）：产物 63,826 B，`luac5.1 -p` 通过，输出与源码逐字相同；
-回归 `PASS=20 / PASS*=1 / KNOWN=2 / FAIL=0`；`bit` 用例产物 135,934 B、`sha` 175,097 B，
-`sha` 墙钟约 3.3 s —— 都远在 Lua 5.1 单函数 47–53 万字节的上限之内。
+1. **库成员真的会被用**：VM 本体第一句把整库从表里取出来当局部变量
+   （`local string,table,math,bit,print,getfenv,setmetatable,select,unpack,tonumber=j[74],j[13],…`），
+   第二层再从这些局部变量派生 `local Byte=string.byte`；handler 里的 `j[k](...)` 轮流引用其余 76 个
+   细成员，**每个数字键至少被取用一次**，不存在“写了却没人读”的槽位。
+2. **散着放**：235 个成员整体洗牌后一次性拼进表构造器，库成员与函数成员混排，
+   不会再出现“开头一长串 `[n]=库函数`”这种一眼假的布局。
+3. **不是一个大函数**：VM 本体一个（约 35 KB，对应 Luraph 的 `[87]` 38 KB），
+   另外 10 个 `[数字]=function` 是 `function(...)…return function(...)…end end` 形态的小闭包（222 B ~ 1.4 KB），
+   138 个字母键函数中位 335 B、最大 2.9 KB，里面是嵌套二分分支 + 元组返回 + `j[k](...)` 调用。
+4. **形态细节**：形参 `j` 恒为表本身，后面 5~12 个随机短名（偶发重名遮蔽）；键名排除 Lua 关键字；
+   成员末尾若带 `;` 会被剪掉（否则和分隔符拼成 `;,` 解析失败）；函数体末尾补空格（`end` 紧挨 `,` 会变 `endend`）。
+5. **入口语义不变**：`:字母()` 是方法调用，第一个形参就是表；入口走一圈状态机后返回闭包，
+   闭包里才 `j[数字](j)` 跑 VM，所以最外层 `(...)` 有东西可调，被混淆脚本自己的 `return` 原样透传。
+
+实测（`sample/demo.lua`）：产物 93,348 B（改造前旧壳 33,804 B，上一版 63,826 B），
+`luac5.1 -p` 通过，输出与源码逐字相同；回归 `PASS=20 / PASS*=1 / KNOWN=2 / FAIL=0`；
+`bit` 用例产物 177,752 B、`sha` 223,619 B，`sha` 墙钟约 3.5 s —— 仍在 Lua 5.1 单函数 47–53 万字节上限之内。
 
 ---
 

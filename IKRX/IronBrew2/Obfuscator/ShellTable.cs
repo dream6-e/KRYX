@@ -4,81 +4,54 @@ using System.Text;
 
 namespace IronBrew2.Obfuscator
 {
-	// 把生成的 VM 源码包成 Luraph 那种外形：
+	// 把生成的 VM 包成 Luraph 15.2 的外形（对照片段见 docs/luraph-split/ 与 DEPLOY.md §3.6）：
 	//
-	//   return setmetatable({ [1]=string.byte, ..., [127]=table.sort,
-	//                         [128]=function(j,...) <整段 VM> end,
-	//                         <字母>=function(j,...) ... end, ...
-	//                       }, {}):<入口>()(...)
+	//   return setmetatable({ [87]=function(j,...) <VM> end,
+	//                         Xy=function(j,o,w,E,Z,h,Y,U) ... end,
+	//                         [71]=string.gmatch, [70]=xpcall, ... },
+	//                       {}):<入口>()(...)
 	//
-	// 表成员分三类：
-	//   1) [1..127]  —— 标准库成员的「数字键映射表」；
-	//   2) [128..138] —— 少数数字键函数（VM 本体 + 闭包工厂）；
-	//   3) 字母键函数 —— 真正干活的入口，其余是同一套签名的小函数（状态机形态，
-	//      永不被调用：只为把「一堆碎函数」这个外形做出来）。
+	// 真实样本的统计（Luraph15.2.lua，235 个表成员）：
+	//   * [数字]=库成员          86 个，零散地夹在成员之间（平均每 2.7 个成员出现一次）；
+	//   * [数字]=function        11 个，一个 38 KB 的核心 + 10 个 185~3755 B 的小闭包；
+	//   * 字母键=function        138 个，中位 345 B，最大 3.4 KB，绝大多数通过 j:Name(...) 被调用；
+	//   * 库成员不是摆设：VM 用 j[66],j[58],... 取出来当局部变量用，handler 里也直接 j[10](...) 调用。
+	//
+	// 所以这里也照做：库成员只放「真的会被 j[k] 取用」的那些，键位随机打散，
+	// 成员顺序整体洗牌，函数按 185 B ~ 3.7 KB 的分布生成。
 	public static class ShellTable
 	{
-		private const int ApiCount = 127;
-		private const int NumericFuncs = 11;      // [128] .. [138]
-		private const int NamedFuncs = 138;       // 含入口
+		private const int LibCount = 86;          // 库成员总数（含下面 10 个整库）
+		private const int NumericFuncs = 11;      // [数字]=function 的个数（含 VM 本体）
+		private const int NamedFuncs = 138;       // 字母键函数（含入口）
+		private const int KeySpace = 127;         // Luraph 的数字键最大到 127
 
-		// 可用的标准库成员（Lua 5.1 保证存在，或至少取属性不会报错）
+		// VM 本体需要的整库：作为形参注入，函数体里 string.xxx 之类全是局部变量访问
+		private static readonly string[] WholeLibs =
+		{
+			"string", "table", "math", "bit", "print", "getfenv", "setmetatable", "select", "unpack", "tonumber"
+		};
+
+		// 细粒度库成员池：只挑 Lua 5.1 里确实存在的，保证表里的值都是真函数
 		private static readonly string[] Pool =
 		{
 			"string.byte", "string.char", "string.sub", "string.rep", "string.upper", "string.lower",
 			"string.len", "string.reverse", "string.gsub", "string.gmatch", "string.find", "string.format",
 			"string.match", "string.dump",
-			"table.concat", "table.insert", "table.remove", "table.sort", "table.maxn", "table.pack",
-			"table.unpack",
+			"table.concat", "table.insert", "table.remove", "table.sort", "table.maxn", "table.foreach",
 			"math.floor", "math.ceil", "math.abs", "math.max", "math.min", "math.sqrt", "math.pow",
 			"math.fmod", "math.modf", "math.random", "math.randomseed", "math.ldexp", "math.frexp",
 			"math.log", "math.exp", "math.sin", "math.cos", "math.tan", "math.asin", "math.acos",
-			"math.atan", "math.deg", "math.rad", "math.huge", "math.pi",
-			"os.time", "os.clock", "os.date", "os.difftime", "os.getenv",
-			"io.write", "io.read", "io.lines", "io.open", "io.close", "io.flush",
+			"math.atan", "math.deg", "math.rad", "math.atan2",
+			"os.time", "os.clock", "os.date", "os.difftime", "os.getenv", "os.remove",
+			"io.write", "io.read", "io.lines", "io.open", "io.close", "io.flush", "io.type",
 			"coroutine.create", "coroutine.resume", "coroutine.yield", "coroutine.status",
 			"coroutine.wrap", "coroutine.running",
-			"debug.traceback", "debug.getinfo",
+			"debug.traceback", "debug.getinfo", "debug.getlocal", "debug.setmetatable",
 			"tostring", "tonumber", "type", "next", "pairs", "ipairs", "select", "unpack", "error",
 			"assert", "pcall", "xpcall", "setmetatable", "getmetatable", "rawget", "rawset", "rawequal",
 			"collectgarbage", "loadstring", "load", "dofile", "require", "getfenv", "setfenv", "print"
 		};
-
-		private static readonly string[] Foreign =
-		{
-			"buffer.create", "buffer.tostring", "buffer.fromstring", "buffer.len", "buffer.readu8",
-			"buffer.readi8", "buffer.readu16", "buffer.readi16", "buffer.readu32", "buffer.readi32",
-			"buffer.readf32", "buffer.readf64", "buffer.readstring", "buffer.writeu8", "buffer.writeu16",
-			"buffer.writeu32", "buffer.writei8", "buffer.writei16", "buffer.writei32", "buffer.writef32",
-			"buffer.writef64", "buffer.writestring", "buffer.readbits", "buffer.writebits", "buffer.fill",
-			"buffer.copy",
-			"bit32.band", "bit32.bor", "bit32.bxor", "bit32.bnot", "bit32.lshift", "bit32.rshift",
-			"bit32.lrotate", "bit32.rrotate", "bit32.countlz", "bit32.countrz",
-			"table.create", "table.clear", "table.move", "table.find"
-		};
-
-		private static string Render(string name)
-		{
-			if (name.StartsWith("buffer."))
-				return "(buffer or {})." + name.Substring(7);
-			if (name.StartsWith("bit32."))
-				return "(bit32 or {})." + name.Substring(6);
-			return name;
-		}
-
-		private static string Pick(Random r, List<string> bag, int idx)
-		{
-			// 前 90 项从 Lua 5.1 池里取，后面掺一些别的运行时成员，形态上更像真实映射表
-			if (idx < 90)
-				return bag[idx];
-
-			string f = Foreign[r.Next(Foreign.Length)];
-			return f;
-		}
-
-		// VM 需要的标准库/全局，全部作为形参注入（与旧 select 外壳一致）
-		private const string VmParams = "string,table,math,bit,print,getfenv,setmetatable,select,unpack,tonumber";
-		private const string VmArgs = "string,table,math,bit,print,getfenv,setmetatable,select,unpack,tonumber";
 
 		private static readonly HashSet<string> Reserved = new HashSet<string>
 		{
@@ -86,12 +59,23 @@ namespace IronBrew2.Obfuscator
 			"local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while"
 		};
 
+		private static List<T> Shuffled<T>(List<T> src, Random r)
+		{
+			for (int i = src.Count - 1; i > 0; i--)
+			{
+				int j = r.Next(i + 1);
+				T t = src[i]; src[i] = src[j]; src[j] = t;
+			}
+
+			return src;
+		}
+
 		private static string Name(Random r, HashSet<string> used)
 		{
 			const string a = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 			const string b = a + "0123456789";
 
-			for (int tries = 0; tries < 64; tries++)
+			for (int tries = 0; tries < 128; tries++)
 			{
 				string n;
 				if (r.Next(100) < 62)
@@ -109,109 +93,267 @@ namespace IronBrew2.Obfuscator
 			return fallback;
 		}
 
-		// 一段「状态机小步」形状的函数体：参数 3~12 个，内部一条二分条件 + 元组返回
-		private static string SmallBody(Random r, int api)
+		// 形参：j 恒为表本身（Luraph 同款），后面 5~11 个随机短名，偶尔重名遮蔽
+		private static string[] Params(Random r)
 		{
-			int s1 = r.Next(2, 200), s2 = s1 + r.Next(1, 60), s3 = s2 + r.Next(1, 60);
-			int k = r.Next(1, api + 1);
-			int m = r.Next(1, 512), n = r.Next(1, 512);
+			string[] pool = { "o", "w", "E", "Z", "h", "Y", "U", "e", "f", "O", "T", "n" };
+			int count = r.Next(5, pool.Length + 1);
+			string[] p = new string[count + 1];
+			p[0] = "j";
 
-			switch (r.Next(4))
+			for (int i = 1; i <= count; i++)
+			{
+				string name = (r.Next(100) < 10 && i > 1) ? pool[r.Next(1, i) - 1] : pool[i - 1];
+				p[i] = name;
+			}
+
+			return p;
+		}
+
+		private static string Num(Random r, int lo, int hi)
+		{
+			return r.Next(lo, hi + 1).ToString();
+		}
+
+		private static string V(Random r, string[] p, int n)
+		{
+			// 取值：多数是形参，少数是常量
+			if (r.Next(100) < 78)
+				return p[r.Next(1, Math.Min(n, p.Length - 1) + 1)];
+
+			return Num(r, 0, 255);
+		}
+
+		private static string Ret(Random r, string[] p, int n)
+		{
+			int k = r.Next(3, 7);
+			StringBuilder sb = new StringBuilder("return ").Append(Num(r, 2, 250));
+
+			for (int i = 0; i < k; i++)
+			{
+				if (r.Next(100) < 12)
+					sb.Append(",{").Append(V(r, p, n)).Append(",nil,").Append(V(r, p, n)).Append("-").Append(V(r, p, n)).Append(',')
+					  .Append(V(r, p, n)).Append("+0}");
+				else
+					sb.Append(',').Append(V(r, p, n));
+			}
+
+			return sb.Append(';').ToString();
+		}
+
+		private static void Stmt(StringBuilder sb, Random r, string[] p, int n, Func<int> slot, Func<string> method)
+		{
+			string a = p[r.Next(1, n + 1)], b = p[r.Next(1, n + 1)], c = p[r.Next(1, n + 1)];
+			string k = "j[" + slot() + "]";
+			string k2 = "j[" + slot() + "]";
+
+			switch (r.Next(11))
 			{
 				case 0:
-					return "if E<=" + s1 + " then local w=j[" + k + "](Z,o);return " + s2 + ",w,Z;"
-					     + "elseif E<=" + s2 + " then local E=j[" + k + "](o+1);return 128<=E and " + s3 + " or " + s1 + ",E,w;"
-					     + "else return " + s3 + ",j[" + k + "](Z)," + m + ";end";
+					sb.Append("local ").Append(a).Append('=').Append(k).Append('(').Append(b).Append(',').Append(c).Append(");");
+					break;
 				case 1:
-					return "if E<=" + s1 + " then local w=(o-128)*" + m + "+Z-128;return " + s2 + ",w,Z;"
-					     + "elseif E<=" + s2 + " then return j[" + k + "](w,Z)<128 and " + s3 + " or " + s1 + ",Z,w;"
-					     + "else local U=Z[" + n + "];return " + s3 + ",U,Z,w;end";
+					sb.Append("local ").Append(a).Append(',').Append(b).Append("=(").Append(c).Append("-128)*").Append(Num(r, 128, 4096))
+					  .Append('+').Append(b).Append("-128,").Append(k).Append('(').Append(c).Append(',').Append(Num(r, 1, 8)).Append(");");
+					break;
 				case 2:
-					return "if o<=" + s1 + " then local E=j[" + k + "](w,3+Z);return " + s2 + ",E,Z+4;"
-					     + "elseif o<=" + s2 + " then return " + s3 + ",j[" + k + "](E,Z),w,Z;"
-					     + "else local o=(E-128)*128+Z;return " + s1 + ",o,w,E;end";
+					sb.Append(a).Append('[').Append(Num(r, -4, 8)).Append("]=").Append(b).Append(';');
+					break;
+				case 3:
+					sb.Append("local ").Append(a).Append("={").Append(b).Append(",nil,").Append(k).Append('(').Append(c).Append("),")
+					  .Append(Num(r, 0, 3)).Append("+0,").Append(b).Append("};");
+					break;
+				case 4:
+					sb.Append(a).Append('=').Append(k2).Append('(').Append(b).Append(',').Append(a).Append(");");
+					break;
+				case 5:
+					sb.Append("for ").Append(a).Append("=1,").Append(Num(r, 1, 4)).Append(" do ").Append(b).Append('[').Append(a)
+					  .Append("]=").Append(k).Append('(').Append(b).Append(',').Append(a).Append(");end;");
+					break;
+				case 6:
+					sb.Append(a).Append(',').Append(b).Append('=').Append(k).Append('(').Append(c).Append(',').Append(a)
+					  .Append("),").Append(Num(r, 1, 9)).Append(';');
+					break;
+				case 7:
+					sb.Append(a).Append("=(").Append(a).Append('+').Append(Num(r, 1000, 900000)).Append(")%").Append(Num(r, 65536, 268435456))
+					  .Append(';').Append(a).Append("=(").Append(Num(r, 3, 900)).Append('*').Append(a).Append('+').Append(Num(r, 3, 900000))
+					  .Append(")%").Append(Num(r, 65536, 268435456)).Append(';');
+					break;
+				case 8:
+					sb.Append(b).Append('[').Append(Num(r, -4, 8)).Append("]=").Append(k).Append('(').Append(a).Append(')');
+					sb.Append(';').Append(c).Append('[').Append(Num(r, -4, 8)).Append("]=").Append(a).Append(';');
+					break;
+				case 9:
+					sb.Append("j:").Append(method()).Append('(').Append(a).Append(',').Append(b).Append(',').Append(Num(r, 1, 200)).Append(");");
+					break;
 				default:
-					return "if E<=" + s1 + " then Z[4]=Z;Z[5]=w[" + m + "];Z[6]=" + n + ";return " + s2 + ",Z,w;"
-					     + "elseif E<=" + s2 + " then return " + s3 + ",Z[5],w,Z;"
-					     + "else return " + s1 + ",Z,w,E;end";
+					sb.Append("local ").Append(a).Append(',').Append(b).Append('=').Append(k).Append('(').Append(c).Append('+')
+					  .Append(Num(r, 1, 8)).Append("),").Append(k2).Append('(').Append(a).Append(");");
+					break;
 			}
 		}
 
-		private static string Params(Random r)
+		private static void Stmts(StringBuilder sb, Random r, string[] p, int n, Func<int> slot, Func<string> method, int count)
 		{
-			string[] p = { "j", "o", "w", "E", "Z", "h", "Y", "U", "e", "f", "O", "T" };
-			int count = r.Next(5, p.Length + 1);
-			StringBuilder sb = new StringBuilder("j");
+			for (int i = 0; i < count; i++)
+				Stmt(sb, r, p, n, slot, method);
+		}
 
-			for (int i = 1; i < count; i++)
+		// handler 形态：嵌套二分的状态机分支，返回元组
+		private static string HandlerBody(Random r, string[] p, Func<int> slot, Func<string> method)
+		{
+			int n = Math.Min(p.Length - 1, 6);
+			int cls = r.Next(100);
+			int branches = cls < 55 ? r.Next(2, 4) : cls < 85 ? r.Next(3, 5) : r.Next(4, 8);
+			int extra = cls >= 99 ? r.Next(45, 80) : cls >= 96 ? r.Next(20, 42) : cls >= 85 ? r.Next(3, 9) : 0;
+			string x = p[r.Next(1, n + 1)];
+			StringBuilder sb = new StringBuilder();
+			int v = 0;
+
+			for (int i = 0; i < branches - 1; i++)
 			{
-				// 故意偶尔重名（Luraph 的形参遮蔽手法）
-				string name = r.Next(100) < 12 && i > 1 ? p[r.Next(1, i)] : p[i];
-				sb.Append(',').Append(name);
+				v += r.Next(8, 64);
+				sb.Append(i == 0 ? "if " : "elseif ").Append(x).Append("<=").Append(v).Append(" then ");
+
+				if (cls >= 90 && r.Next(100) < 50)
+				{
+					int inner = v - r.Next(1, 8);
+					sb.Append("if ").Append(x).Append("<=").Append(inner).Append(" then ");
+					Stmts(sb, r, p, n, slot, method, 1);
+					sb.Append(Ret(r, p, n)).Append("else ");
+					Stmts(sb, r, p, n, slot, method, 1);
+					sb.Append(Ret(r, p, n)).Append("end;");
+				}
+				else
+				{
+					Stmts(sb, r, p, n, slot, method, cls < 55 ? r.Next(1, 3) : r.Next(2, 4));
+					sb.Append(Ret(r, p, n));
+				}
 			}
 
+			sb.Append("else ");
+			Stmts(sb, r, p, n, slot, method, (cls < 55 ? r.Next(1, 3) : r.Next(2, 4)) + extra);
+			sb.Append(Ret(r, p, n)).Append("end");
+			return sb.ToString();
+		}
+
+		// [数字]=function 的小闭包：层层 return function(...) 的形态，尺寸 185 B ~ 3.7 KB
+		private static string NumericHelper(Random r, string[] p, Func<int> slot, int weight)
+		{
+			StringBuilder sb = new StringBuilder();
+			sb.Append("function(j,").Append(string.Join(",", p, 1, Math.Min(3, p.Length - 1))).Append(")");
+			sb.Append("local Z,h,Y,U,e=1,0,0,0;");
+			sb.Append("return function(...)local f,O,T=j[").Append(slot()).Append("],j[").Append(slot())
+			  .Append("],j[").Append(slot()).Append("];");
+			sb.Append("while Z do if Z<=1 then ");
+			sb.Append("Z,h=2,O(f,h);");
+			sb.Append("elseif Z<=2 then ");
+			sb.Append("if h>=128 then Z,Y=3,T(Z,1);else Z,h=1,0;end;");
+			sb.Append("else ");
+
+			for (int i = 0; i < weight; i++)
+			{
+				sb.Append("Y=(Y+").Append(Num(r, 1, 999999)).Append(")%").Append(Num(r, 65536, 268435456))
+				  .Append(';');
+				if (i % 3 == 0)
+					sb.Append("U,").Append('Y').Append('=').Append("j[").Append(slot()).Append("](Y),Y+")
+					  .Append(Num(r, 1, 9)).Append(';');
+				if (i % 5 == 4)
+					sb.Append("e={h,nil,").Append(Num(r, 0, 255)).Append(",e};");
+			}
+
+			sb.Append("return Y;end;end end end;");
 			return sb.ToString();
 		}
 
 		public static string Build(string vm, Random r)
 		{
-			StringBuilder sb = new StringBuilder(vm.Length + 48000);
+			StringBuilder sb = new StringBuilder(vm.Length + 96000);
 			HashSet<string> used = new HashSet<string>();
 
-			// 入口名（1~2 个字母，避免与 j/o/w 这种太容易撞的极短名重复出现太多次）
+			// ---- 键位分配：1..127 打散 ----
+			List<int> keys = new List<int>();
+			for (int i = 1; i <= KeySpace; i++) keys.Add(i);
+			Shuffled(keys, r);
+			int ki = 0;
+
+			// ---- 库成员：10 个整库 + 76 个细成员，全部会被 j[k] 取用 ----
+			Dictionary<string, int> wholeSlot = new Dictionary<string, int>();
+			foreach (string w in WholeLibs) wholeSlot[w] = keys[ki++];
+
+			List<string> fine = Shuffled(new List<string>(Pool), r).GetRange(0, LibCount - WholeLibs.Length);
+			Dictionary<string, int> fineSlot = new Dictionary<string, int>();
+			foreach (string f in fine) fineSlot[f] = keys[ki++];
+
+			List<int> numericKeys = new List<int>();
+			for (int i = 0; i < NumericFuncs; i++) numericKeys.Add(keys[ki++]);
+
+			// 所有库槽位：handler 轮流引用，保证每个成员都“用上”
+			List<int> callSlots = new List<int>(wholeSlot.Values);
+			callSlots.AddRange(fineSlot.Values);
+			Shuffled(callSlots, r);
+			int cursor = 0;
+			Func<int> TakeSlot = () => callSlots[cursor++ % callSlots.Count];
+
+			// ---- 匿名函数（成员按洗牌后的顺序拼接）----
+			List<string> members = new List<string>();
+			List<string> alphaNames = new List<string>();
+			Func<string> AnyMethod = () => alphaNames[r.Next(alphaNames.Count)];
+
+			// VM 本体：第一个形参是表本身，整库从表里取出来当局部变量（darklua 会把它们改名成单字母）
+			StringBuilder giant = new StringBuilder(vm.Length + 512);
+			giant.Append('[').Append(numericKeys[0]).Append("]=function(j,...)local ");
+			giant.Append(string.Join(",", WholeLibs)).Append('=');
+			List<string> wholeRefs = new List<string>();
+			foreach (string w in WholeLibs) wholeRefs.Add("j[" + wholeSlot[w] + "]");
+			giant.Append(string.Join(",", wholeRefs)).Append(';').Append(vm).Append("\nend");
+			members.Add(giant.ToString());
+
+			for (int i = 1; i < NumericFuncs; i++)
+			{
+				string[] p = Params(r);
+				int weight = i == 1 ? r.Next(30, 45) : (i < 4 ? r.Next(6, 14) : r.Next(0, 3));
+				members.Add('[' + numericKeys[i].ToString() + "]=" + NumericHelper(r, p, TakeSlot, weight));
+			}
+
+			// 入口：状态机壳子，最终把 VM 的返回值原样丢出去
 			string entry = Name(r, used);
-
-			List<string> bag = new List<string>(Pool);
-			// 洗牌：数字键与库成员之间的对应关系每次不同
-			for (int i = bag.Count - 1; i > 0; i--)
-			{
-				int j = r.Next(i + 1);
-				string t = bag[i]; bag[i] = bag[j]; bag[j] = t;
-			}
-
-			sb.Append("return setmetatable({\n");
-
-			// [1..127] 数字键 -> 库成员：前 88 个用 Lua 5.1 池，后 39 个用 buffer/bit32/table 成员
-			List<string> foreign = new List<string>(Foreign);
-			for (int i = foreign.Count - 1; i > 0; i--)
-			{
-				int j = r.Next(i + 1);
-				string t = foreign[i]; foreign[i] = foreign[j]; foreign[j] = t;
-			}
-
-			int fi = 0;
-			for (int i = 1; i <= ApiCount; i++)
-			{
-				string item = i <= bag.Count
-					? bag[i - 1]
-					: foreign[(fi++) % foreign.Count];
-
-				sb.Append('[').Append(i).Append("]=").Append(Render(item)).Append(',');
-
-				if (i % 12 == 0) sb.Append('\n');
-			}
-
-			// [128] VM 本体；[129..138] 闭包工厂
-			sb.Append("\n[128]=function(" + VmParams + ")\n").Append(vm).Append("\nend,");
-
-			for (int i = 129; i <= 128 + NumericFuncs - 1; i++)
-			{
-				sb.Append('[').Append(i).Append("]=function(j,o,w)return function(...)local h,Y,U=1;"
-					+ "while true do if h<=1 then if h<=0 then return;else h,Y,U=2,j[" + r.Next(1, 128) + "](w);end;"
-					+ "elseif h<=2 then h,Y=3,Y+1;else return Y;end;end end end,");
-			}
-
-			// 字母键函数：入口 + 一堆同签名的小函数
-			sb.Append('\n').Append(entry).Append("=function(j)return function(self,...)return j[128](" + VmArgs + ")end end,");
+			alphaNames.Add(entry);
+			// 入口本身也做成状态机：走完一圈后返回一个闭包，最外层 (...) 再把它调起来，
+			// 闭包里才真正跑 VM —— 和 Luraph 的 :字母()(...) 语义一致
+			members.Add(entry + "=function(j,...)local o,w,E=1,nil;while o do if o<=1 then "
+				+ "if w==nil then return function(...)return j[" + numericKeys[0] + "](j)end;else o=nil;end;"
+				+ "elseif o<=2 then o,E=j[" + numericKeys[1] + "](j,o);else o=nil;end;end end");
 
 			for (int i = 1; i < NamedFuncs; i++)
 			{
 				string n = Name(r, used);
-				sb.Append('\n').Append(n).Append("=function(").Append(Params(r)).Append(')')
-					.Append(SmallBody(r, ApiCount)).Append(" end,");
+				string[] p = Params(r);
+				members.Add(n + "=function(" + string.Join(",", p) + ")" + HandlerBody(r, p, TakeSlot, AnyMethod) + " end");
+				alphaNames.Add(n);
 			}
 
-			sb.Append("\n}, {}):").Append(entry).Append("()(...)");
+			// ---- 库成员也参与洗牌（真实样本里它们散落在任意位置）----
+			foreach (KeyValuePair<string, int> kv in wholeSlot)
+				members.Add("[" + kv.Value + "]=" + kv.Key);
+			foreach (KeyValuePair<string, int> kv in fineSlot)
+				members.Add("[" + kv.Value + "]=" + kv.Key);
+
+			Shuffled(members, r);
+
+			sb.Append("return setmetatable({");
+			for (int i = 0; i < members.Count; i++)
+			{
+				if (i > 0) sb.Append(',');
+
+				// 成员末尾的 ';' 会和分隔符 ',' 拼成 ";,"，Lua 不认，先剪掉
+				string m = members[i].TrimEnd();
+				if (m.EndsWith(";")) m = m.Substring(0, m.Length - 1);
+
+				sb.Append(m).Append(' ');
+			}
+
+			sb.Append("}, {}):").Append(entry).Append("()(...)");
 			return sb.ToString();
 		}
 	}
