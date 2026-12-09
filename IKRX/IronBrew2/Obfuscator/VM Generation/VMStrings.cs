@@ -212,7 +212,7 @@ local zC = function(m)
 	m = GSub(ToStr(m), '^[^:]*:%d+:%s*', '')
 	return (GSub(m, '[\r\n\t]+', ' '))
 end;
-local zR, zN = Rv(XPCall(function() return Wrap(Deserialize(), {}, GetFEnv())() end, zC))
+local zR, zN = Rv(XPCall(function() return Wrap(Deserialize(), {}, HostEnv)() end, zC))
 if not zR[1] then Error('PFX: ' .. zR[2], 0) end
 return Unpack(zR, 2, zN);
 ";
@@ -274,7 +274,7 @@ local function Wrap(Chunk, Upvalues, Env)
 		end;
 	end;
 end;	
-return Wrap(Deserialize(), {}, GetFEnv())();
+return Wrap(Deserialize(), {}, HostEnv)();
 ";
 	}
 }

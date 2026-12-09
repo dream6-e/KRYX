@@ -612,7 +612,7 @@ local Sub          = string.sub;
 local Concat       = table.concat;
 local Insert       = table.insert;
 local LDExp        = math.ldexp;
-local GetFEnv      = getfenv or function() return _ENV end;
+local HostEnv      = getfenv and getfenv() or _ENV or _G;
 local Setmetatable = setmetatable;
 local Select       = select;
 
