@@ -98,7 +98,12 @@ namespace IronBrew2.Obfuscator
 			return fallback;
 		}
 
-		// 形参：j 恒为表本身（Luraph 同款），后面的名字**每轮洗牌**，个数也随机，
+		// 外壳表本身的那个短名（原来固定叫 j）：每轮随机一个单字母，大小写都有可能。
+		// 生成时全程还写 j，最后用 Rename.Identifier 做一次 token 级替换 —— 只换标识符，
+		// 不碰字符串（payload 是 base85 密文，里面本来就有 j）。
+		private static string TableParam = "j";
+
+		// 形参：TableParam 恒为表本身（Luraph 同款），后面的名字**每轮洗牌**，个数也随机，
 		// 偶尔还会重名遮蔽（真样本里也有 `function(j,o,w,o)` 这种东西）。
 		private static readonly string[] ParamPool =
 		{
@@ -106,12 +111,22 @@ namespace IronBrew2.Obfuscator
 			"M", "G", "z", "W", "v", "r", "m", "K"
 		};
 
+		private static readonly string[] Letters =
+		{
+			"a","b","c","d","e","f","g","h","i","j","k","l","m","n","o","p","q","r","s","t","u","v","w","x","y","z",
+			"A","B","C","D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U","V","W","X","Y","Z"
+		};
+
+		// 表形参：单字母，大小写随机（26+26 里挑）
+		private static string RandomLetter(Random r) => Letters[r.Next(Letters.Length)];
+
 		private static string[] Params(Random r)
 		{
 			// 池子每轮先 Fisher–Yates 一遍：同一串名字不会再按固定顺序落到形参位上
 			List<string> pool = Shuffled(new List<string>(ParamPool), r);
+			pool.Remove(TableParam);      // 形参不能遮住「整张表」那个名字
 
-			int count = r.Next(4, ParamPool.Length + 1);
+			int count = r.Next(4, Math.Min(12, pool.Count) + 1);
 			string[] p = new string[count + 1];
 			p[0] = "j";
 
@@ -128,6 +143,7 @@ namespace IronBrew2.Obfuscator
 		private static string WrapParam(Random r)
 		{
 			List<string> pool = Shuffled(new List<string>(ParamPool), r);
+			pool.Remove(TableParam);
 			return pool[0];
 		}
 
@@ -289,8 +305,30 @@ namespace IronBrew2.Obfuscator
 
 		public static string Build(string vm, Random r)
 		{
+			// 表形参的短名要从「整份产物里没被任何局部量占用」的字母里挑：
+			// 一旦撞上（某个假 handler 里写着 local w=… 之类），那个函数里的 `w[k](…)`
+			// 就会指向局部量而不是表 —— 只能换一个字母重来一遍。
+			// 52 个字母里通常只有几个被占用，一两次就能命中。
+			for (int attempt = 0; attempt < 60; attempt++)
+			{
+				string cand = RandomLetter(r);
+				string body = BuildOnce(vm, r, cand);
+				if (body != null) return body;
+			}
+
+			throw new InvalidOperationException("shell table: no free letter for the table parameter");
+		}
+
+		private static string BuildOnce(string vm, Random r, string cand)
+		{
 			StringBuilder sb = new StringBuilder(vm.Length + 96000);
 			HashSet<string> used = new HashSet<string>();
+
+			// 表本身的短名每轮随机（原来固定 j），并且让改名器把它当保留名
+			TableParam = cand;
+			used.Add(cand);
+			Rename.Extra.Clear();
+			Rename.Extra.Add(cand);
 
 			if (Environment.GetEnvironmentVariable("IKRX_DUMP_VM_RAW") != null)
 				System.IO.File.WriteAllText("vm_raw.lua", vm);
@@ -420,7 +458,13 @@ namespace IronBrew2.Obfuscator
 			}
 
 			sb.Append("}, {}):").Append(entry).Append("()(...)");
-			return sb.ToString();
+
+			// 先把整段文本里已经用掉的标识符扫一遍：cand 只要出现过（说明被某个手写函数体
+			// 的局部量占了），这次作废，外面会换一个字母重来
+			string text = sb.ToString();
+			if (Rename.Identifiers(text).Contains(TableParam)) return null;
+
+			return Rename.Identifier(text, "j", TableParam);
 		}
 	}
 }

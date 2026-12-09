@@ -579,11 +579,12 @@ return Unpack(zR, 2, zN);
 改由 `Obfuscator/ShellTable.cs` 的 `ShellTable.Build(vm, r)` 生成整段外壳：
 
 ```lua
-return setmetatable({[87]=function(j,...)local string,table,math,bit,print,getfenv,setmetatable,
+-- 下面这个 X 就是「整张表」的形参：每轮是随机的单个字母（j / L / P / Q / J / H …），不再是固定的 j
+return setmetatable({[87]=function(X,...)local string,table,math,bit,print,getfenv,setmetatable,
                                     select,unpack,tonumber=j[74],j[13],…;  …整段 VM…  end,
-                     uV=function(j,o,w,E,Z,h,Y,U,h,f,f,T,n) … end,
+                     uV=function(X,w,r,L,M) … end,
                      [22]=loadstring,[62]=table.foreach,
-                     FD=function(j,o,w,E,Z,h,Y,U) … end, … },{}):AQ()(...)
+                     FD=function(X,G,d,v,U) … end, … },{}):AQ()(...)
 ```
 
 #### 真实样本到底是什么形状（把 `Luraph15.2.lua` 逐成员切开得到）
@@ -642,10 +643,14 @@ return setmetatable({[87]=function(j,...)local string,table,math,bit,print,getfe
 3. **不是一个大函数**：VM 本体一个（约 35 KB，对应 Luraph 的 `[87]` 38 KB），
    另外 10 个 `[数字]=function` 是 `function(...)…return function(...)…end end` 形态的小闭包（222 B ~ 1.4 KB），
    138 个字母键函数中位 335 B、最大 2.9 KB，里面是嵌套二分分支 + 元组返回 + `j[k](...)` 调用。
-4. **形态细节**：形参 `j` 恒为表本身，后面 4~12 个短名 —— **名字池每轮洗牌**，
+4. **形态细节**：**表本身那个形参也是每轮随机的单个字母**（`a..z` / `A..Z` 里挑，实测出现过 `j / L / P / Q / J / H / G`），
+   后面的 4~12 个短名 —— **名字池每轮洗牌**，
    所以不会再固定成 `j,o,w,E,Z,h,…` 这一串（`j,w,r,L,M` / `j,G,d,v,U` / `j,e,e,W,o` 都可能），
    连「偶发重名遮蔽」也留着（`function(j,e,e,W,o)` 这种在真样本里有同款）；包裹函数的形参同样随机
    （以前写死 `o`，现在是 `d/z/U/W/K/G…` 任取）；键名排除 Lua 关键字；
+   **撞名检查**：表形参挑好以后要扫一遍整段文本（token 级，跳过 payload 那种长字符串），
+   只有当这个字母没被任何手写假 handler 的局部量占用时才采用，否则换个字母重新生成——
+   否则 `X[数字](…)` 会指向那个局部量。
    成员末尾若带 `;` 会被剪掉（否则和分隔符拼成 `;,` 解析失败）；函数体末尾补空格（`end` 紧挨 `,` 会变 `endend`）。
    **变量改名自己做**（`Obfuscator/Rename.cs`）：darklua 的 `rename_variables` 字母表带 `0-9`，
    一个作用域里局部量超过 53 个就会吐出 `a0`、`B3` 这类名字，所以 minify 配置里只剩

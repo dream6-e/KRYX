@@ -33,6 +33,10 @@ namespace IronBrew2.Obfuscator
 			"local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while"
 		};
 
+		// 外壳表形参这个名字本轮是随机的，构建前塞进来：既不能被当成局部量改名，
+		// 也不能被别的局部量遮住（否则 giantBody 里 `名字[..]` 会指向一个局部量）。
+		public static readonly HashSet<string> Extra = new HashSet<string>();
+
 		// VM 模板里按名字访问的全局（这几个由外壳以局部变量注入，其余是标准库）
 		private static readonly HashSet<string> Keep = new HashSet<string>
 		{
@@ -41,6 +45,8 @@ namespace IronBrew2.Obfuscator
 			"rawequal", "pcall", "xpcall", "error", "assert", "require", "loadstring", "load", "dofile",
 			"collectgarbage", "os", "io", "coroutine", "debug", "_ENV", "_G", "self", "arg", "j"
 		};
+
+		private static bool Reserved(string name) => Keep.Contains(name) || Extra.Contains(name);
 
 		private enum Kind
 		{
@@ -258,7 +264,7 @@ namespace IronBrew2.Obfuscator
 
 			Action<string, int> declare = (name, at) =>
 			{
-				if (Keep.Contains(name)) return;
+				if (Reserved(name)) return;
 				frames[frames.Count - 1].Decl.Add(new KeyValuePair<string, int>(name, at));
 			};
 
@@ -385,12 +391,13 @@ namespace IronBrew2.Obfuscator
 			{
 				if (toks[i].Kind != Kind.Name) continue;
 				string name = Text(src, toks[i]);
-				if (Keep.Contains(name) || live.ContainsKey(name)) continue;
+				if (Reserved(name) || live.ContainsKey(name)) continue;
 				if (NotVariable(src, toks, i)) continue;
 				globals.Add(name);
 			}
 
 			HashSet<string> banned = new HashSet<string>(Keep);
+			foreach (string x in Extra) banned.Add(x);
 			banned.Add("j");
 			foreach (string kw in Keywords) banned.Add(kw);
 			foreach (string g in globals) banned.Add(g);
@@ -442,6 +449,35 @@ namespace IronBrew2.Obfuscator
 				}
 			}
 
+			return sb.ToString();
+		}
+
+		// 源码里出现过的所有标识符（跳过字符串 / 长字符串 / 注释）
+		public static HashSet<string> Identifiers(string src)
+		{
+			HashSet<string> set = new HashSet<string>();
+			foreach (Tok t in Lex(src))
+				if (t.Kind == Kind.Name) set.Add(src.Substring(t.Start, t.End - t.Start));
+			return set;
+		}
+
+		// 把源码里所有「独立的」标识符 from 换成 to：字符串 / 长字符串 / 注释里的字符不动。
+		// payload 是 base85 密文，字母表里什么字母都有，只能靠词法来区分。
+		public static string Identifier(string src, string from, string to)
+		{
+			List<Tok> toks = Lex(src);
+			StringBuilder sb = new StringBuilder(src.Length);
+			int at = 0;
+
+			foreach (Tok t in toks)
+			{
+				sb.Append(src, at, t.Start - at);
+				string txt = src.Substring(t.Start, t.End - t.Start);
+				sb.Append(t.Kind == Kind.Name && txt == from ? to : txt);
+				at = t.End;
+			}
+
+			sb.Append(src, at, src.Length - at);
 			return sb.ToString();
 		}
 
