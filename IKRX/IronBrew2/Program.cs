@@ -150,7 +150,8 @@ namespace IronBrew2
 					File.WriteAllText(Path.Combine(path, "vm_pre.lua"), c, _fuckingLua);
 
 				// 控制流平坦化：把壳里面的代码碎成最小块，用状态机串起来
-				if (settings.FlattenControlFlow)
+				// （排查用：IKRX_NO_FLATTEN=1 跳过，产物保留可读结构）
+				if (settings.FlattenControlFlow && Environment.GetEnvironmentVariable("IKRX_NO_FLATTEN") == null)
 				{
 					Console.WriteLine("Flattening...");
 					c = new IronBrew2.Obfuscator.Control_Flow.Flattener().Flatten(c);

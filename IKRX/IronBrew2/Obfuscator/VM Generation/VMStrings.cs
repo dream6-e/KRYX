@@ -198,7 +198,7 @@ local function Wrap(Chunk, Upvalues, Env)
 
 		local Inst;
 		local Enum;	
-
+MC
 		while true do
 			Inst		= Instr[InstrPoint];
 			Enum		= Inst[OP_ENUM];";
@@ -250,7 +250,7 @@ local function Wrap(Chunk, Upvalues, Env)
 
 			local Inst;
 			local Enum;	
-
+MC
 			while true do
 				Inst		= Instr[InstrPoint];
 				Enum		= Inst[OP_ENUM];";

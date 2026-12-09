@@ -515,8 +515,10 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			// handler 塑形用的两张表：q 是只读的运行时值（门控条件、草稿槽的键），
 			// sp 是只写不读的草稿区
 			string qn = FreshName(vmNames), spn = FreshName(vmNames);
+			string ccn = FreshName(vmNames), czn = FreshName(vmNames), cyn = FreshName(vmNames);
 			List<string> qEntries = new List<string>();
 			HandlerShader shader;
+			MicroCode micro;
 			string jk0 = "0x" + r.Next(2, 0x40).ToString("X2");
 			string jk1 = "0x" + r.Next(2, 0x40).ToString("X2");
 			string jk2 = "0x" + r.Next(2, 0x40).ToString("X2");
@@ -619,6 +621,7 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			}
 
 			shader = new HandlerShader(r, qn, spn);
+			micro = new MicroCode(r, ccn, czn, cyn);
 			
 			vm += @"
 local Byte         = string.byte;
@@ -779,8 +782,19 @@ end;";
 			// 死叶子预算：整棵树的假分支总数上限，防止产物无节制膨胀
 			int deadBudget = 16;
 
-			string Handler(int idx, bool shape = true) =>
-				shape ? shader.Shape(virtuals[idx].GetObfuscated(_context)) : virtuals[idx].GetObfuscated(_context);
+			// handler 一律先编译成微码（语义只剩解释器里那一条），编译不了才回落：
+			// 结构体 handler -> 闭包表；带 return 的怪东西 -> 上一轮的塑形
+			string Handler(int idx, bool shape = true)
+			{
+				string body = virtuals[idx].GetObfuscated(_context);
+				string microCode = micro.Emit(body);
+				if (Environment.GetEnvironmentVariable("IKRX_DUMP_MICRO") != null)
+					Console.WriteLine("[mch] " + virtuals[idx].GetType().Name + " : " + micro.Path);
+				if (microCode != null)
+					return microCode;
+
+				return shape ? shader.Shape(body) : body;
+			}
 
 			// 阈值表：每条从 payload 里随机位置取 2 字节，加一个补偿常数，
 			// 运行时正好等于要的比较值；静态看只有一堆字节下标和十六进制数
@@ -1017,7 +1031,12 @@ end;";
 					: $"if {Cond("<=", threshold)} then {DeadLeaf()}{GetStr(left)} else {DeadLeaf()}{GetStr(right)} end;";
 			}
 
-			vm += GetStr(Enumerable.Range(0, virtuals.Count).ToList());
+			string tree = GetStr(Enumerable.Range(0, virtuals.Count).ToList());
+
+			// 解释器必须放在 while 之前（局部函数在循环里重建就废了），
+			// 而它引用的微码表要在树生成完之后才齐，所以这里回填
+			vm = vm.Replace("\u0007MC\u0007", micro.Source());
+			vm += tree;
 			vm += settings.PreserveLineInfo ? VMStrings.VMP3_LI : VMStrings.VMP3;
 
 			vm = vm.Replace("\u0007TB\u0007",
