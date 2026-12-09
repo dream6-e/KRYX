@@ -132,6 +132,27 @@ namespace IronBrew2.Obfuscator.VM_Generation
 		public const string PayloadWatermarkLua = "mm()";
 		public const string PayloadMask = "??????";
 
+		// ---- payload 逐字节仿射掩码（照 15.2 的形态）----
+		// 编码：m[i] = data[i] XOR ((A*i+B) % 256) XOR C，i 从 1 起；
+		// 解码端用 16x16 半字节异或表还原（纯 5.1 没有 bit32，不依赖任何位运算库）。
+		public static int MaskA = 167;
+		public static int MaskB = 83;
+		public static int MaskC = 91;
+
+		private static int Xor8(int a, int b)
+		{
+			int r = 0, m = 1;
+			for (int i = 0; i < 8; i++)
+			{
+				int x = a & 1, y = b & 1;
+				if (x != y) r |= m;
+				a >>= 1; b >>= 1; m <<= 1;
+			}
+			return r;
+		}
+
+		public static byte MaskByte(int idx) => (byte)Xor8((MaskA * idx + MaskB) & 0xFF, MaskC);
+
 		// 最后一次生成的 payload（Program.cs 用它定位要换成长括号的那段字面量）
 		public static string LastPayload;
 
@@ -161,6 +182,10 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			data.Add((byte)(len & 0xFF));
 			data.AddRange(raw);
 			while (data.Count % 4 != 0) data.Add(0);
+
+			// 先逐字节加仿射掩码，再过 base85（掩码在字节层，输出仍是可打印字符）
+			for (int i = 0; i < data.Count; i++)
+				data[i] = (byte)(data[i] ^ MaskByte(i + 1));
 
 			// 真·base85：4 字节 -> 5 个字符（高位在前）
 			string seed = SeedOverride ?? MakeSeed();
@@ -625,7 +650,20 @@ local GSub    = string.gsub;";
 
 			if (settings.BytecodeCompress)
 			{
+				// 每轮随机的掩码系数 + 一个永不使用的 LCG 闭包（照 15.2 的 2^28 递推）
+				Random mr = new Random();
+				MaskA = mr.Next(3, 250) | 1;
+				MaskB = mr.Next(1, 255);
+				MaskC = mr.Next(1, 255);
+				int lcgA = mr.Next(1000, 2000000) | 1;
+				int lcgC = mr.Next(1000, 268435000);
+				int lcgS = mr.Next(1, 268435000);
+
 				vm += PayloadWatermarkDefs
+					+ "local LcgCell={" + lcgS + "};local LcgStep=function(t)t[1]=(" + lcgA
+					+ "*t[1]+" + lcgC + ")%268435456;return t[1] end;"
+					+ "local XorTab={}for a=0,15 do for b=0,15 do local r,m,p,q=0,1,a,b for k=0,3 do local x,y=p%2,q%2 if x~=y then r=r+m end p=(p-x)/2 q=(q-y)/2 m=m*2 end XorTab[a*16+b]=r end end;"
+					+ "local function Xor8(a,b)local ah=(a-a%16)/16 local bh=(b-b%16)/16 return XorTab[ah*16+bh]*16+XorTab[(a%16)*16+(b%16)] end;"
 					+ "local function decompress(b)local S=Sub(b,1," + SeedLength + ")b=Sub(b," + (SeedLength + 1) + ");"
 					+ "local P={}for c=33,126 do if c~=34 and c~=39 and c~=63 and c~=91 and c~=92 and c~=93 then P[#P+1]=Char(c)end end;"
 					+ "local s=0 for k=1,#S do s=(s*31+Byte(S,k))%2147483647 end if s==0 then s=1 end;"
@@ -634,9 +672,8 @@ local GSub    = string.gsub;";
 					+ "local A=Concat(P,'',1,85)local V={}for h=0,84 do local x=(h+1)%85 V[Sub(A,x+1,x+1)]=h end;"
 					+ "local W=" + PayloadWatermarkLua + " local p=string.find(b,'" + PayloadMask + "',1,true)"
 					+ "if p then b=Sub(b,1,p-1)..W..Sub(b,p+6)b=Sub(b,1,p-1)..Sub(b,p+#W)end;"
-					+ "local t={}local i=1;while i<=#b do local v=0;for h=i,i+4 do v=v*85+V[Sub(b,h,h)]end;i=i+5;"
-					+ "t[#t+1]=Char(math.floor(v/16777216)%256)t[#t+1]=Char(math.floor(v/65536)%256)"
-					+ "t[#t+1]=Char(math.floor(v/256)%256)t[#t+1]=Char(v%256)end;"
+					+ "local t={}local i=1;local n=0;while i<=#b do local v=0;for h=i,i+4 do v=v*85+V[Sub(b,h,h)]end;i=i+5;"
+					+ "for h=3,0,-1 do n=n+1;t[n]=Char(Xor8(Xor8(math.floor(v/256^h)%256,(" + MaskA + "*n+" + MaskB + ")%256)," + MaskC + "))end end;"
 					+ "local q=Concat(t);local L=Byte(q,1)*16777216+Byte(q,2)*65536+Byte(q,3)*256+Byte(q,4);q=Sub(q,5,L+4);"
 					+ "local c,d,e='','',{}local f=256;local g={}for h=0,f-1 do g[h]=Char(h)end;i=1;"
 					+ "local function k()local l=Byte(q,i)i=i+1;local m=0;for h=i,i+l-1 do m=m*256+Byte(q,h)end i=i+l;return m end;"
