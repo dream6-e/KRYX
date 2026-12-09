@@ -177,6 +177,10 @@ namespace IronBrew2.Obfuscator.VM_Generation
 		public static byte MaskByte(int idx) => (byte)Xor8((MaskA * idx + MaskB) & 0xFF, MaskC);
 
 		// ---- ⑤ 容器格式：每轮随机（长度头字节数/字节序、LZW 码字节序、补位填充、长括号层数）----
+		// payload 层自己的链式流密码参数（又一套独立常数）
+		public static int PayMod, PaySM, PayMul, PayMB, PayCK, PayCP, PayNR, PayRA, PayAB, PayD2;
+		public static int PayD1 => PayMod / 256;
+
 		public static int HdrBytes = 4;
 		public static bool HdrBig = true;
 		public static bool CodeBig = true;
@@ -220,20 +224,54 @@ namespace IronBrew2.Obfuscator.VM_Generation
 				}
 			}
 
-			// 头：HdrBytes 字节长度（字节序随机），尾部补随机字节到 4 的倍数（解码端按长度截掉）
-			List<byte> data = new List<byte>(raw.Count + HdrBytes + 4);
-			int len = raw.Count;
+			Random r = new Random();
+
+			// 头：HdrBytes 字节的「码数」（字节序随机）+ 1 字节诱饵。
+			// 诱饵字节解码端会读进来、参与一次假运算然后丢掉 —— 看起来像校验位，其实没有校验。
+			List<byte> data = new List<byte>(raw.Count + HdrBytes + 12);
+			int codes = compressed.Count;
 			for (int k = 0; k < HdrBytes; k++)
 			{
 				int sh = HdrBig ? (HdrBytes - 1 - k) : k;
-				data.Add((byte)((len >> (8 * sh)) & 0xFF));
+				data.Add((byte)((codes >> (8 * sh)) & 0xFF));
 			}
-			data.AddRange(raw);
-			while (data.Count % 4 != 0) data.Add(PadByte);
+			data.Add((byte)r.Next(0, 256));
 
-			// 先逐字节加仿射掩码，再过 base85（掩码在字节层，输出仍是可打印字符）
+			data.AddRange(raw);
+
+			// 尾巴：1~8 个随机字节。解码端按「码数」停，这些字节永远不会被读到。
+			int tail = r.Next(1, 9);
+			for (int k = 0; k < tail; k++)
+				data.Add((byte)r.Next(0, 256));
+			while (data.Count % 4 != 0)
+				data.Add((byte)r.Next(0, 256));
+
+			// 链式流密码：K1 减、K2 异或，状态拿明文回灌，每 PayNR 字节重播种。
+			// 同一字节出现在不同位置、不同前缀下，密文都不一样 —— 统计上看不出结构。
+			long st = 0;
+			string seed0 = SeedOverride ?? MakeSeed();
+			foreach (char c in seed0)
+				st = (st * PaySM + c) % PayMod;
+			if (st == 0) st = 1;
+
+			long acc = 1, cnt = 0;
 			for (int i = 0; i < data.Count; i++)
-				data[i] = (byte)(data[i] ^ MaskByte(i + 1));
+			{
+				byte b = data[i];
+				int k1 = (int)((st / PayD1) % 256);
+				int k2 = (int)((st / PayD2) % 256);
+				int enc = (((b - k1) % 256) + 256) % 256;
+				enc ^= k2;
+				data[i] = (byte)enc;
+
+				cnt++;
+				st = (st * PayMul + (long)b * PayMB + PayCK + cnt * PayCP) % PayMod;
+				acc = (acc * PayAB + b) % PayMod;
+				if (cnt % PayNR == 0)
+					st = (st * PayRA + acc + cnt) % PayMod;
+				if (st == 0) st = 1;
+				if (acc == 0) acc = 1;
+			}
 
 			// 真·base85：4 字节 -> 5 个字符（高位在前）
 			string seed = SeedOverride ?? MakeSeed();
@@ -253,12 +291,11 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			}
 
 			string payload = sb.ToString();
-			Random rnd = new Random();
-			int pos = payload.Length / 4 + rnd.Next(Math.Max(1, payload.Length / 2));
+			int pos = payload.Length / 4 + r.Next(Math.Max(1, payload.Length / 2));
 			payload = payload.Substring(0, pos) + PayloadMask + payload.Substring(pos);
 
 			// 开头挂固定魔数头 "IKRX"：解码端把它切下来当种子，用来重建 base85 字母表
-			// 记下来：Program.cs 要在 darklua 之后把这段字符串改用 [=[ ... ]=] 长括号包裹
+			// 记下来：Program.cs 要在 darklua 之后把这段字符串改用长括号包裹
 			LastPayload = seed + payload;
 			return LastPayload;
 		}
@@ -301,7 +338,10 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			string hdrRead = HdrBig
 				? "local n=0 for h=1," + HdrBytes + " do n=n*256+Byte(q,h)end "
 				: "local n=0 for h=0," + (HdrBytes - 1) + " do n=n+Byte(q,h+1)*256^h end ";
-			string hdrSlice = "Sub(q," + (HdrBytes + 1) + ",n+" + HdrBytes + ")";
+
+			// 头后面还有一个诱饵字节：读进来搅一下「校验变量」，然后就丢掉（不做任何校验）。
+			// q 一直取到串尾，尾巴那 1~8 个字节留给 LZW 循环，按码数停下来之后它们不会被消费。
+			string hdrSlice = "Sub(q," + (HdrBytes + 2) + ",#q)";
 
 			string codeRead = CodeBig
 				? "local m=0 for h=i,i+l-1 do m=m*256+Byte(q,h)end i=i+l "
@@ -318,8 +358,12 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			string BY = SL("bytes"), RN = SL("rng"), CN = SL("cnt"), RS = SL("result");
 			string DI = SL("dict"), CU = SL("cur"), DS = SL("dsize"), OU = SL("out");
 			string CI = SL("cidx"), BI = SL("bidx"), BC = SL("bcnt"), BV = SL("bval");
+			// payload 层的链式状态：顶层局部量（handler 里当 upvalue 用），名字交给 Rename 再改
+			string PS = "PU", PACC = "PV", PN = "PW";
 
-			Add("split", SD + "=Sub(" + PB + ",1," + seedLen + ")" + PB + "=Sub(" + PB + "," + (seedLen + 1) + ")" + PO + "={}");
+			Add("split", SD + "=Sub(" + PB + ",1," + seedLen + ")" + PB + "=Sub(" + PB + "," + (seedLen + 1) + ")" + PO + "={} "
+				+ PS + "=0 for i=1,#" + SD + " do " + PS + "=(" + PS + "*" + PaySM + "+Byte(" + SD + ",i))%" + PayMod + " end "
+				+ "if " + PS + "==0 then " + PS + "=1 end " + PACC + "=1 " + PN + "=0");
 			Add("pool", "local k=" + PO + " for i=33,126 do if i~=34 and i~=39 and i~=63 and i~=91 and i~=92 and i~=93 then k[#k+1]=Char(i) end end");
 			Add("hash", "local u=0 for i=1,#" + SD + " do u=(u*" + HashMul + "+Byte(" + SD + ",i))%" + LcgM
 				+ " end if u==0 then u=1 end " + RN + "=u " + CN + "=#" + PO);
@@ -331,7 +375,7 @@ namespace IronBrew2.Obfuscator.VM_Generation
 				+ " if p then local b=" + PB + " b=Sub(b,1,p-1)..W..Sub(b,p+6) " + PB + "=Sub(b,1,p-1)..Sub(b,p+#W) end");
 			Add("b85i", BY + "={} " + BI + "=1 " + BC + "=0");
 
-			string emitTail = "local n=" + BC + " for h=3,0,-1 do n=n+1 " + BY + "[n]=Char(Xor8(Xor8(L(v/256^h)%256," + mk + ")," + mc + "))end " + BC + "=n";
+			string emitTail = "local n=" + BC + " for h=3,0,-1 do n=n+1 local K1,K2=Pk() local C=L(v/256^h)%256 local P=(Xor8(C,K2)+K1)%256 " + BY + "[n]=Char(P) Pz(P) end " + BC + "=n";
 
 			if (splitB85)
 				Add("b85c", "local B=" + PB + " local i=" + BI + " local go=i<=#B if go then local v=0 for h=i,i+4 do v=v*85+" + RV + "[Sub(B,h,h)] end " + BI + "=i+5 " + BV + "=v end", "go", "b85e", "len");
@@ -341,10 +385,13 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			if (splitB85)
 				Add("b85e", "local v=" + BV + " " + emitTail);
 
-			Add("len", "local q=Concat(" + BY + ") " + hdrRead + BY + "=" + hdrSlice);
+			Add("len", "local q=Concat(" + BY + ") " + hdrRead + " local CH=Byte(q," + (HdrBytes + 1) + ") CH=(CH*7+n)%251 "
+				+ BY + "=" + hdrSlice + " " + CN + "=n " + CI + "=1");
 			Add("dic", "local g={}for i=0,255 do g[i]=Char(i)end " + DI + "=g " + CU + "='' " + DS + "=256 " + OU + "={} " + CI + "=1");
-			Add("first", "local q=" + BY + " local i=" + CI + " local l=" + "Byte(q,i)i=i+1 " + codeRead + CI + "=i local c=Char(m) " + CU + "=c " + OU + "[1]=c");
-			Add("loop", "local q=" + BY + " local i=" + CI + " local go2=i<#q if go2 then local l=Byte(q,i)i=i+1 " + codeRead + CI + "=i"
+			Add("first", "local q=" + BY + " local i=" + CI + " local l=Byte(q,i)i=i+1 " + codeRead + CI + "=i "
+				+ PN + "=1 local c=Char(m) " + CU + "=c " + OU + "[1]=c");
+			Add("loop", "local q=" + BY + " local i=" + CI + " local go2=" + PN + "<" + CN + " and i<=#q if go2 then local l=Byte(q,i)i=i+1 " + codeRead + CI + "=i "
+				+ PN + "=" + PN + "+1"
 				+ " local g=" + DI + " local c=" + CU + " local d if g[m]then d=g[m]else d=c..Sub(c,1,1)end g[" + DS + "]=c..Sub(d,1,1)"
 				+ OU + "[#" + OU + "+1]=d " + CU + "=d " + DS + "=" + DS + "+1 end", "go2", "loop");
 			Add("done", RS + "=Concat(" + OU + ")");
@@ -392,6 +439,19 @@ namespace IronBrew2.Obfuscator.VM_Generation
 
 			StringBuilder sb = new StringBuilder();
 			sb.Append(xo);
+			// payload 层链式解密：密钥两字节由状态派生，状态吃明文回灌
+			sb.Append("local ").Append(PS).Append("=0;local ").Append(PACC).Append("=1;local ").Append(PN).Append("=0;");
+			sb.Append("local function Pk()return L(").Append(PS).Append("/").Append(PayD1)
+			  .Append(")%256,L(").Append(PS).Append("/").Append(PayD2).Append(")%256 end;");
+			sb.Append("local function Pz(V)").Append(PN).Append("=").Append(PN).Append("+1 ")
+			  .Append(PS).Append("=(").Append(PS).Append("*").Append(PayMul).Append("+V*").Append(PayMB)
+			  .Append("+").Append(PayCK).Append("+").Append(PN).Append("*").Append(PayCP).Append(")%").Append(PayMod)
+			  .Append(" ").Append(PACC).Append("=(").Append(PACC).Append("*").Append(PayAB).Append("+V)%").Append(PayMod)
+			  .Append(" if ").Append(PN).Append("%").Append(PayNR).Append("==0 then ").Append(PS).Append("=(")
+			  .Append(PS).Append("*").Append(PayRA).Append("+").Append(PACC).Append("+").Append(PN).Append(")%").Append(PayMod)
+			  .Append(" end if ").Append(PS).Append("==0 then ").Append(PS).Append("=1 end if ")
+			  .Append(PACC).Append("==0 then ").Append(PACC).Append("=1 end end;");
+
 			sb.Append("local PayFn={};local PaySt={};");
 
 			foreach (var g in groups)
@@ -942,8 +1002,20 @@ local L       = math.floor;";
 				HashMul = mr.Next(17, 97);
 
 				// ⑤ 容器：长度头宽度/字节序、LZW 码字节序、补位填充、长括号层数
+				// payload 层链式流密码：又一套独立常数
+				PayMod = RandomPrime(mr, 1000000000, 2147483600);
+				PaySM = mr.Next(17, 252) | 1;
+				PayMul = mr.Next(1000, 900000) | 1;
+				PayMB = mr.Next(1, 65536);
+				PayCK = mr.Next(0, PayMod);
+				PayCP = mr.Next(1, 4096);
+				PayNR = mr.Next(4, 17);
+				PayRA = mr.Next(1000, 900000) | 1;
+				PayAB = mr.Next(3, 252);
+				PayD2 = 1 << mr.Next(8, 21);
+
 				List<int> comp = Compress(bs);
-				int rawLen = RawLen(comp);
+				int rawLen = comp.Count;              // 头里写的是「码数」，不是字节数
 				HdrBytes = 2;
 				while (HdrBytes < 4 && rawLen >= (1 << (8 * HdrBytes))) HdrBytes++;
 				if (HdrBytes < 4 && mr.Next(2) == 0) HdrBytes++;
