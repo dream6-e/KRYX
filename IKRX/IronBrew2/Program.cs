@@ -149,15 +149,6 @@ namespace IronBrew2
 				if (Environment.GetEnvironmentVariable("IKRX_DUMP_VM") != null)
 					File.WriteAllText(Path.Combine(path, "vm_pre.lua"), c, _fuckingLua);
 
-				// 加一层外壳：整段 VM 被包进一个函数，用到的标准库/全局全部作为参数传进去，
-				// 外面再套 select(2, "IKRX", ...) —— "IKRX" 只是诱饵字符串，select 会把它丢掉，
-				// 真正的返回值（被混淆脚本自己的 return）原样透传出去。
-				const string shellParams =
-					"string,table,math,bit,print,getfenv,setmetatable,select,unpack,tonumber";
-				c = "return select(2,\"IKRX\",(function(" + shellParams + ")\n"
-					+ c
-					+ "\nend)(" + shellParams + "))";
-
 				// 片段是首尾直接相接的，handler 体自己带分号时会出现 ";;"，
 				// Lua 5.1 不允许空语句，这里先折叠掉
 				c = IronBrew2.Obfuscator.LuaText.CollapseEmptyStatements(c);

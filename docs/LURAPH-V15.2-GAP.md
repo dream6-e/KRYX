@@ -84,14 +84,14 @@
 
 产物里目前写着这些明文，任何一个逆向的人第一眼就看得到：
 
-| 指纹 | 现状 | 修法 |
-|---|---|---|
-| 文件头 banner | `--[[ IronBrew:tm: obfuscation; Version 2.7.0 …]]`（ASCII 艺术） | 直接删掉（`Program.cs:224`） |
-| payload 水印 | `IKRX` + 4 位随机，明写在 base85 串开头 | 换成不透明魔数，或把种子从常量池里派生 |
-| 错误前缀 | `ERROR IN IRONBREW SCRIPT [LINE n]: …` | 改成 `xpcall` + 行号剥离 + 中性前缀（照 §4.7） |
-| 外壳诱饵串 | `select(2,"IKRX",(function(…))` | 换成随机串或别的等价写法 |
+| 指纹 | 当时现状 | 修法 | 状态 |
+|---|---|---|---|
+| 文件头 banner | `--[[ IronBrew:tm: obfuscation; Version 2.7.0 …]]`（ASCII 艺术） | 直接删掉（`Program.cs:224`） | 已删 |
+| payload 水印 | `IKRX` + 4 位随机，明写在 base85 串开头 | 换成不透明魔数 | 已改为固定魔数头 |
+| 错误前缀 | `ERROR IN IRONBREW SCRIPT [LINE n]: …` | 改成 `xpcall` + 行号剥离 + 中性前缀（照 §4.7） | 已改为固定前缀 `IKRX: ` |
+| 外壳诱饵串 | `select(2,"IKRX",(function(…))` | 换成随机串或别的等价写法 | 已整段换掉，外壳改为 `return setmetatable({…},{}):字母()(...)`（见 `DEPLOY.md` §3.6） |
 
-这四条加起来不到 1 小时的活，却是「看起来像不像 Luraph」的 80%。
+这四条加起来不到 1 小时的活，却是「看起来像不像 Luraph」的 80% —— 四条现已全部落地。
 
 ---
 

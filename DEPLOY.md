@@ -501,7 +501,7 @@ end
 
 | 指纹 | 之前 | 现在 |
 |---|---|---|
-| 文件头 | `--[[ IronBrew:tm: obfuscation; Version 2.7.0 …（ASCII 艺术） ]]` | 直接不写 banner，产物第一行就是 `return select(2,…)` |
+| 文件头 | `--[[ IronBrew:tm: obfuscation; Version 2.7.0 …（ASCII 艺术） ]]` | 直接不写 banner，产物第一行就是 `return setmetatable({…},{}):字母()(...)` |
 | payload 头 | `IKRX` + 4 位随机 | 固定魔数头 `IKRX`（见 3.5），不含版本、不含随机段 |
 | 运行时错误 | `ERROR IN IRONBREW SCRIPT [LINE n]: …`，且带内部行号 | `IKRX: <msg>`，消息里的 `文件:行号:` 被剥掉 |
 
@@ -527,26 +527,53 @@ return Unpack(zR, 2, zN);
 内部文件名与行号都不再出现，只剩统一前缀。回归仍是 `PASS=20 / PASS*=1 / KNOWN=2 / FAIL=0`
 （`error` 用例本来就是「仅报错文本不同」那一档）。
 
-**还剩一处明文**：外壳的诱饵串 `select(2,"IKRX",(function(…))` —— 它不在本轮范围内，等确认后再改。
+**外壳的明文指纹也已经清掉**：旧的诱饵串 `select(2,"IKRX",(function(…))` 不再出现，外壳换成 Luraph 15.2
+同形状的 `return setmetatable({…}, {}):字母()(...)`（见 3.6），里面只剩随机字母键和数字键。
 
-### 3.6 外层壳：`return select(2, "IKRX", (function(...) ... end)(...))`
+### 3.6 外层壳：`return setmetatable({ … }, {}):字母()(...)`（对齐 Luraph 15.2）
 
-`Program.cs` 在把 VM 写进 `t2.lua` 之前，给整段代码套了一层壳：
+旧壳是 `return select(2,"IKRX",(function(标准库…)
+ …VM… 
+end)(标准库…))`：字符串诱饵 + 一个
+把标准库当形参注入的大函数。为了和 `Luraph15.2.lua` 逐字同形，`Program.cs` 里的这段已经
+删除，改由 `Obfuscator/ShellTable.cs` 的 `ShellTable.Build(vm, r)` 生成整段外壳：
 
 ```lua
-return select(2,"IKRX",(function(string,table,math,bit,print,getfenv,setmetatable,select,unpack,tonumber)
-    ... 整个 VM + payload ...
-    return Wrap(Deserialize(),{},g())()
-end)(string,table,math,bit,print,getfenv,setmetatable,select,unpack,tonumber))
+return setmetatable({
+    [1]=coroutine.wrap,[2]=string.char,…,[127]=os.difftime,      -- 127 个库函数，洗牌后按序填数字键
+    [128]=function(string,table,math,bit,print,getfenv,setmetatable,select,unpack,tonumber)
+        …整段 VM + payload + 错误包装…
+    end,
+    [129]=function(j,o,w,E,Z) … end,                              -- 129..138 闭包工厂
+    …
+    Xy=function(j,o,w,E,Z,h,Y,w,e) … end,                        -- 137 个「字母=函数」小状态机
+    kQ=function(j)return function(self,...)return j[128](string,table,math,bit,print,getfenv,setmetatable,select,unpack,tonumber)end end,
+}, {}):kQ()(...)
 ```
 
-- **为什么是 `select(2, ...)`**：`"IKRX"` 是诱饵，`select` 从第 2 个参数开始返回，所以外面看起来
-  在「返回一个字符串」，实际返回的是被混淆脚本自己的 `return`；脚本不返回值时这里也不返回。
-- **为什么要包函数**：用到的标准库和全局一次性作为**形参**传进去，函数体里 `string.xxx` / `table.xxx`
-  全是局部变量访问，不再是全局查找；顺带把 `print`、`getfenv` 这些也一起塞进去。
-- 参数表固定为 `string,table,math,bit,print,getfenv,setmetatable,select,unpack,tonumber`；
-  其中 `bit`/`unpack` 在纯 Lua 5.1 下可能是 nil，VM 里本来就做了 `bit and bit.bxor or ...` 兜底。
-- darklua 会把形参重命名（`a,b,c...`），所以产物里看不出这是 `string`/`table`。
+结构按 `docs/LURAPH-SPLIT-20.md` 第四节的统计对齐：
+
+| 位置 | 数量 | 内容 |
+|---|---|---|
+| `[1]..[127]` | 127 | Lua 5.1 标准库成员；前 88 个取自 `string/table/math/os/io/debug/coroutine` 等库，后 39 个取自 `buffer.* / bit32.* / table.*`（Roblox 侧函数），洗牌后填坑 |
+| `[128]` | 1 | 整段 VM 本体 |
+| `[129]..[138]` | 10 | 闭包工厂（带 `while true do` + 嵌套二分派发的小函数） |
+| 字母键 | 138 | 入口 1 个 + 137 个 5–12 形参的小状态机函数（尽量碎，平均约 150 B） |
+
+细节：
+
+- `buffer`/`bit32` 在纯 Lua 5.1 下不存在，所以外部池成员写成 `(buffer or {}).writeu8` /
+  `(bit32 or {}).band`：值可能是 `nil`，但**构造表时不会报错**，而且这些槽位永远不被调用。
+- **入口返回值**：`:字母()` 是方法调用，所以入口第一个形参拿到的是表本身；它返回一个闭包，
+  闭包里再 `j[128](string,table,…)` —— 既保住了「标准库作形参注入」，又让最外层的 `(...)`
+  有东西可调。语义与旧壳一致：被混淆脚本自己的 `return` 原样透传（脚本不返回值时这里也不返回）。
+- **函数体末尾必须留空格**（`" end,"`）：`end` 直接跟 `,` 会被 darklua 粘成 `endend` 解析失败。
+- 键名生成排除 Lua 关键字（`in`/`do`/`or`/`end` …），否则表里会出现 `in=function(...)` 这种非法成员。
+- darklua 会把形参/局部变量重命名成 `a,b,c…`，所以产物里看不出 `string`/`table` 这些名字。
+
+实测（`sample/demo.lua`）：产物 63,826 B，`luac5.1 -p` 通过，输出与源码逐字相同；
+回归 `PASS=20 / PASS*=1 / KNOWN=2 / FAIL=0`；`bit` 用例产物 135,934 B、`sha` 175,097 B，
+`sha` 墙钟约 3.3 s —— 都远在 Lua 5.1 单函数 47–53 万字节的上限之内。
 
 ---
 

@@ -857,7 +857,10 @@ end;";
 				.Replace("STATE_PA", _context.PosAdd.ToString());
 
 			
-			return vm;
+			// 外形对齐 Luraph：return setmetatable({...}, {}):入口()(...)
+			//   [1..127] = 标准库成员，[128] = 整段 VM，[129..138] = 闭包工厂，
+			//   字母键 = 入口 + 一堆同签名的小函数
+			return ShellTable.Build(vm, r);
 		}
 	}
 }
