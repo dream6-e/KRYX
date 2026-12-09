@@ -181,7 +181,8 @@ namespace IronBrew2.Obfuscator
 					for (int k = 0; k < exprs.Count; k++)
 						if (alias[exprs[k]] == n) { idx = k; break; }
 
-					if (idx >= 0 && onlyCalled[n])
+					// 只有 select 走「包裹函数」这条路，其余成员照旧取成局部变量直接调
+					if (idx >= 0 && onlyCalled[n] && exprs[idx] == "select")
 					{
 						if (!wrapped.Contains(idx)) wrapped.Add(idx);
 						outSb.Append(Mark(idx));
