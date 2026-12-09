@@ -149,14 +149,6 @@ namespace IronBrew2
 				if (Environment.GetEnvironmentVariable("IKRX_DUMP_VM") != null)
 					File.WriteAllText(Path.Combine(path, "vm_pre.lua"), c, _fuckingLua);
 
-				// 控制流平坦化：把壳里面的代码碎成最小块，用状态机串起来
-				// （排查用：IKRX_NO_FLATTEN=1 跳过，产物保留可读结构）
-				if (settings.FlattenControlFlow && Environment.GetEnvironmentVariable("IKRX_NO_FLATTEN") == null)
-				{
-					Console.WriteLine("Flattening...");
-					c = new IronBrew2.Obfuscator.Control_Flow.Flattener().Flatten(c);
-				}
-
 				// 加一层外壳：整段 VM 被包进一个函数，用到的标准库/全局全部作为参数传进去，
 				// 外面再套 select(2, "IKRX", ...) —— "IKRX" 只是诱饵字符串，select 会把它丢掉，
 				// 真正的返回值（被混淆脚本自己的 return）原样透传出去。
@@ -165,6 +157,10 @@ namespace IronBrew2
 				c = "return select(2,\"IKRX\",(function(" + shellParams + ")\n"
 					+ c
 					+ "\nend)(" + shellParams + "))";
+
+				// 片段是首尾直接相接的，handler 体自己带分号时会出现 ";;"，
+				// Lua 5.1 不允许空语句，这里先折叠掉
+				c = IronBrew2.Obfuscator.LuaText.CollapseEmptyStatements(c);
 
 				File.WriteAllText(t2, c, _fuckingLua);
 

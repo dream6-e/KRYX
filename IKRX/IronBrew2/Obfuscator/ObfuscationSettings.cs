@@ -5,7 +5,6 @@ namespace IronBrew2.Obfuscator
 		public bool EncryptStrings;
 		public bool EncryptImportantStrings;
 		public bool ControlFlow;
-		public bool FlattenControlFlow;
 		public bool BytecodeCompress;
 		public int DecryptTableLen;
 		public bool PreserveLineInfo;
@@ -20,7 +19,6 @@ namespace IronBrew2.Obfuscator
 			EncryptStrings = false;
 			EncryptImportantStrings = false;
 			ControlFlow = true;
-			FlattenControlFlow = true;
 			BytecodeCompress = true;
 			DecryptTableLen = 500;
 			PreserveLineInfo = false;

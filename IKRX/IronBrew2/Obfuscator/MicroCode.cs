@@ -131,7 +131,7 @@ namespace IronBrew2.Obfuscator
 			}
 
 			// 结构体 handler：进闭包表，由解释器的 Z 指令调用
-			// （不能内联成解释器分支：控制流平坦化会搬块，带 local 的块被搬过就错了）
+			// （不能内联成解释器分支：这些体是多语句 + 循环/分支的复合体，内联会让派发树顶穿 Lua 5.1 上限）
 			Path = "Z";
 			List<int> zc = new List<int>();
 			zc.Add(Index["Z"] + 1);
