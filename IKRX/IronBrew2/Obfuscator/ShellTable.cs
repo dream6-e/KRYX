@@ -364,7 +364,19 @@ namespace IronBrew2.Obfuscator
 				+ "if w==nil then return function(...)return j[" + numericKeys[0] + "](j)end;else o=nil;end;"
 				+ "elseif o<=2 then o,E=j[" + numericKeys[1] + "](j,o);else o=nil;end;end end");
 
-			for (int i = 1; i < NamedFuncs - wrappedIdx.Count; i++)
+			// Luraph 里的「一行怪函数」：把第一个可变参数当表、第二个当下标；
+			// 随机决定加不加、以及是 return 取值还是直接写 nil（两句都是死代码）
+			int trait = r.Next(100) < 70 ? 1 : 0;
+			if (trait == 1)
+			{
+				string tn = Name(r, used);
+				members.Add(r.Next(2) == 0
+					? tn + "=function(j,...)return(...)[...]end"
+					: tn + "=function(j,...)(...)[...]=nil end");
+				alphaNames.Add(tn);
+			}
+
+			for (int i = 1; i < NamedFuncs - wrappedIdx.Count - trait; i++)
 			{
 				string n = Name(r, used);
 				string[] p = Params(r);
