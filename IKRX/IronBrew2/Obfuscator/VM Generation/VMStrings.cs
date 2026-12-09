@@ -60,26 +60,37 @@ local function gBits16()
     return (X*256) + W;
 end;
 
--- 常量池流加密：状态由 water-mark 种子 PaySeed 派生（Park–Miller LCG），
--- 每读一个常量字节推进一次；模 256 相加还原
-local CState = 0;
-for Idx = 1, #PaySeed do CState = (CState * 33 + Byte(PaySeed, Idx)) % 2147483647 end;
-if CState == 0 then CState = 1 end;
+-- 常量池流加密：状态由 water-mark 种子 PaySeed 派生，每读一个常量字节推进一次。
+-- 每个字节过两道：先减主密钥字节，再异或副密钥字节；回灌同时吃「明文」和「已读字节数」，
+-- 每 @CK_NR@ 个字节再拿明文累加器重新播种 —— 第 n 个字节的密钥取决于前 n-1 个字节解出来的内容。
+local CMod = @CK_MOD@;
+local CSt = 0;
+for Idx = 1, #PaySeed do CSt = (CSt * @CK_SM@ + Byte(PaySeed, Idx)) % CMod end;
+if CSt == 0 then CSt = 1 end;
+local CAcc = 1;
+local CCnt = 0;
 
-local function cNext()
-	local Hi = math.floor(CState / 127773);
-	local Lo = CState - Hi * 127773;
-	CState = 16807 * Lo - 2836 * Hi;
-	if CState < 0 then CState = CState + 2147483647 end;
-	return math.floor(CState / 8388608);
+local function cKey()
+	return math.floor(CSt / @CK_D1@) % 256, math.floor(CSt / @CK_D2@) % 256;
+end;
+
+local function cMix(V)
+	CCnt = CCnt + 1;
+	CSt = (CSt * @CK_MUL@ + V * @CK_MB@ + @CK_CK@ + CCnt * @CK_CP@) % CMod;
+	CAcc = (CAcc * @CK_AB@ + V) % CMod;
+	if CCnt % @CK_NR@ == 0 then
+		CSt = (CSt * @CK_RA@ + CAcc + CCnt) % CMod;
+	end;
+	if CSt == 0 then CSt = 1 end;
+	if CAcc == 0 then CAcc = 1 end;
 end;
 
 local function cByte()
+	local K1, K2 = cKey();
 	local C = BitXOR(Byte(ByteString, Pos), XOR_KEY);
 	Pos = Pos + 1;
-	local V = (C + cNext()) % 256;
-	CState = (CState * 48271 + V + 1) % 2147483647;
-	if CState == 0 then CState = 1 end;
+	local V = (BitXOR(C, K2) + K1) % 256;
+	cMix(V);
 	return V;
 end;
 

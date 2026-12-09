@@ -61,6 +61,14 @@ namespace IronBrew2.Obfuscator
 		// 也用来派生常量池的流加密初始状态
 		public string PaySeed;
 
+		// 常量池流加密的参数（每轮随机）：写端 Serializer 和读端 VM 模板内联同一组。
+		//   CSt  = 状态，CAcc = 明文累加器，CCnt = 已读常量字节数
+		//   每字节：K1 = ⌊CSt/D1⌋%256，K2 = ⌊CSt/D2⌋%256，V = ((C+K1)%256) XOR K2
+		//   回灌：CSt = (CSt*Mul + V*MB + CK + CCnt*CP) % Mod，CAcc = (CAcc*AB + V) % Mod
+		//   每 NR 个字节再 CSt = (CSt*RA + CAcc + CCnt) % Mod（拿明文重新播种）
+		public int ConstMod, ConstSeedMul, ConstMul, ConstMB, ConstCK, ConstCP, ConstNR, ConstRA, ConstAB, ConstD2;
+		public int ConstD1 => ConstMod / 256;
+
 		public int PrimaryXorKey;
 			
 		public int IXorKey1;

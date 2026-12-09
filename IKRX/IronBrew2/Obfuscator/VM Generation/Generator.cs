@@ -851,6 +851,19 @@ namespace IronBrew2.Obfuscator.VM_Generation
 
 			_context.PaySeed = SeedOverride = MakeSeed();
 
+			// 常量池流加密的参数：每轮随机，写端 Serializer 与读端 VM 模板共用同一组。
+			// 大小都控制住，保证两端 double 精确（CSt*Mul < 2^53）。
+			_context.ConstMod = RandomPrime(r, 1000000000, 2147483600);
+			_context.ConstSeedMul = r.Next(17, 252) | 1;
+			_context.ConstMul = r.Next(1000, 900000) | 1;
+			_context.ConstMB = r.Next(1, 65536);
+			_context.ConstCK = r.Next(0, _context.ConstMod);
+			_context.ConstCP = r.Next(1, 4096);
+			_context.ConstNR = r.Next(4, 17);
+			_context.ConstRA = r.Next(1000, 900000) | 1;
+			_context.ConstAB = r.Next(3, 252);
+			_context.ConstD2 = 1 << r.Next(8, 21);
+
 			string vm = "";
 
 			byte[] bs = new Serializer(_context, settings).SerializeLChunk(_context.HeadChunk);
@@ -960,6 +973,17 @@ local L       = math.floor;";
 			ComputeConstants(_context.HeadChunk);
 
 			vm += VMStrings.VMP1
+				.Replace("@CK_MOD@", _context.ConstMod.ToString())
+				.Replace("@CK_SM@", _context.ConstSeedMul.ToString())
+				.Replace("@CK_MUL@", _context.ConstMul.ToString())
+				.Replace("@CK_MB@", _context.ConstMB.ToString())
+				.Replace("@CK_CK@", _context.ConstCK.ToString())
+				.Replace("@CK_CP@", _context.ConstCP.ToString())
+				.Replace("@CK_NR@", _context.ConstNR.ToString())
+				.Replace("@CK_RA@", _context.ConstRA.ToString())
+				.Replace("@CK_AB@", _context.ConstAB.ToString())
+				.Replace("@CK_D1@", _context.ConstD1.ToString())
+				.Replace("@CK_D2@", _context.ConstD2.ToString())
 				.Replace("XOR_KEY", _context.PrimaryXorKey.ToString())
 				.Replace("CONST_BOOL", _context.ConstantMapping[1].ToString())
 				.Replace("CONST_FLOAT", _context.ConstantMapping[2].ToString())

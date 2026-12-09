@@ -29,8 +29,8 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 			|| op == Opcode.Eq || op == Opcode.Lt || op == Opcode.Le
 			|| op == Opcode.Test || op == Opcode.TestSet;
 
-		// 常量池流加密的状态（Park–Miller LCG，和 VM 侧完全同构）
-		private long _constState;
+		// 常量池流加密的状态（和 VM 侧完全同构）：状态 + 明文累加器 + 已写字节数
+		private long _constState, _constAcc, _constCount;
 
 		public Serializer(ObfuscationContext context, ObfuscationSettings settings)
 		{
@@ -39,21 +39,15 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 
 			string seed = context.PaySeed ?? "IKRX0000";
 			foreach (char c in seed)
-				_constState = (_constState * 33 + c) % 2147483647;
+				_constState = (_constState * context.ConstSeedMul + c) % context.ConstMod;
 			if (_constState == 0)
 				_constState = 1;
+			_constAcc = 1;
 		}
 
-		// 下一个密钥字节：0..255
-		private byte NextConstKey()
-		{
-			long hi = _constState / 127773;
-			long lo = _constState - hi * 127773;
-			_constState = 16807 * lo - 2836 * hi;
-			if (_constState < 0)
-				_constState += 2147483647;
-			return (byte)(_constState / 8388608);
-		}
+		// 当前状态派生出的两个密钥字节：主密钥（减）+ 副密钥（异或）
+		private int ConstKey1() => (int)((_constState / _context.ConstD1) % 256);
+		private int ConstKey2() => (int)((_constState / _context.ConstD2) % 256);
 
 
 		
@@ -100,10 +94,22 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 			{
 				foreach (byte b in raw)
 				{
-					WriteByte((byte)((((b - NextConstKey()) % 256) + 256) % 256));
-					_constState = (_constState * 48271L + b + 1) % 2147483647L;
-					if (_constState == 0)
-						_constState = 1;
+					int k1 = ConstKey1(), k2 = ConstKey2();
+					int enc = (((b - k1) % 256) + 256) % 256;
+					enc ^= k2;
+					WriteByte((byte)enc);
+
+					_constCount++;
+					_constState = (_constState * _context.ConstMul + (long)b * _context.ConstMB
+						+ _context.ConstCK + _constCount * _context.ConstCP) % _context.ConstMod;
+					_constAcc = (_constAcc * _context.ConstAB + b) % _context.ConstMod;
+
+					// 每 NR 个字节拿明文累加器重新播种一次：后面的密钥依赖前面解出的内容
+					if (_constCount % _context.ConstNR == 0)
+						_constState = (_constState * _context.ConstRA + _constAcc + _constCount) % _context.ConstMod;
+
+					if (_constState == 0) _constState = 1;
+					if (_constAcc == 0) _constAcc = 1;
 				}
 			}
 
