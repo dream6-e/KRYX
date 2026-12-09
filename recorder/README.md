@@ -118,18 +118,68 @@ make            # 输出 ./envlog，需要 Environment/vendor/luau-0.735 完整�
 --jsonl PATH    JSONL 事件日志（默认 ./envlog.jsonl；--no-jsonl 关闭）
 --no-callbacks  不自动触发作为参数传入的闭包（Connect/spawn 风格回调）
 --no-wrap       禁用所有边界包装器（裸奔模式，仅用于排查）
+--debug-hooks   合成 debug.sethook/gethook（record-only，永不触发 hook；默认缺省，见“debug / os 库”章节）
 ENVLOG_DEBUG=1  出错时向 stderr 转储调用栈+局部变量+upvalue+表内容（Roblox 反调试定位利器）
 ENVLOG_DUMP_LOCALS=1  额外把 >400B 的局部字符串落盘到 /tmp/local-*-*.bin
 ENVLOG_DUMP=路径 把传给 loadstring/load 的完整源码落盘
 ENVLOG_NOWRAP=1 同 --no-wrap
 ```
 
+## debug / os 库（2026-12-05 完善）
+
+股票 Luau 的 `debug` 只有 `info`/`traceback`、`os` 只有 `clock/date/difftime/time`。
+记录器现在补齐 **Lua 5.1 / 执行器生态常见表面**，全部可记录、无真实副作用：
+
+### debug（缺失成员由记录器直接实现）
+
+| 成员 | 语义 |
+|---|---|
+| `getinfo([thread,] f\|level [, what])` | **真实 VM 栈帧信息**（`lua_getinfo`），默认 `what="flnSu"`；表字段 `source/short_src/linedefined/lastlinedefined/what/currentline/nups/name/namewhat/func`；越界 level 返回 nil（5.1 同为 nil） |
+| `getlocal([thread,] level, n)` | 真实局部变量（`lua_getlocal`），返回 `name, value`；越界 level 按 5.1 抛错（pcall 可捕获） |
+| `setlocal([thread,] level, n, value)` | 真实写局部，返回变量名；越界 level 抛错 |
+| `getupvalue(f, n)` / `setupvalue(f, n, v)` | 真实 upvalue（`lua_getupvalue/lua_setupvalue`）；**C 函数的 upvalue 不可见**，与 5.1 一致返回 0 个值 |
+| `getregistry()` | 返回**空哑表**（真实 registry 含记录器内部状态，不外泄），记录 DEBUG_GETREGISTRY |
+| `getmetatable` / `setmetatable` | **无视 `__metatable`**（5.1 语义），记录 DEBUG_GETMETATABLE / DEBUG_SETMETATABLE |
+| `debug.debug()` | no-op（未进入交互控制台、不阻塞），记录 DEBUG_DEBUG |
+| `traceback` / `info` | 保留原始实现 + 包装记录（DEBUG_TRACEBACK / DEBUG_INFO） |
+| `sethook` / `gethook` | **默认缺省（nil）**，与股票 Luau / 执行器一致；仅 `--debug-hooks` 时合成，记录 DEBUG_SETHOOK / DEBUG_GETHOOK，**永不派发 hook**（Luau VM 无 hook 回调链）——对含 sethook 完整性自检的反调试样本会改变其分支选择（实测 print.obfuscated.lua 自旋死循环），故默认关闭 |
+
+- `getinfo/getlocal/setlocal` 的 level 语义与 5.1 对齐（level 0 = 调用 `debug.*` 的 C 帧本身，1 = 调用者）；
+  `what` 不支持 `L`（activelines，Luau 无概念），`S` 被翻译为 Luau 的 `s`；
+  `lastlinedefined` Luau 不提供，近似为 `linedefined`；`namewhat` Luau 不区分，固定 `""`。
+
+### os（缺失成员合成）
+
+| 成员 | 语义 |
+|---|---|
+| `getenv(name)` | 恒返回 **nil**（绝不泄露宿主机环境变量），记录 OS 事件 |
+| `exit([code [, close]])` | **blocked**：记录 OS `os.exit(...)`，不终止进程、不退出解释器 |
+| `setlocale(...)` | 恒返回 `"C"`，记录 OS |
+| `tmpname()` | 返回固定假路径 `/tmp/envlog-fake-tmpname`（不触碰文件系统），记录 OS |
+| `tmpfile()` | 返回 nil + `"operation blocked by envlog"`，记录 OS |
+| `remove(path)` / `rename(a, b)` | 返回 false + `"operation blocked by envlog"`（不删除/重命名文件），记录 OS |
+| `time` / `clock` / `date` / `difftime` | 原始实现 + 包装记录（OS 事件） |
+
+### `_ENV` 与 `getfenv()` 快照身份一致（修复）
+
+此前 `_ENV.debug` / `_ENV.os` 返回**原始**库表（无包装、无记录），而 `getfenv()` 快照返回包装表，
+`_ENV.debug == getfenv().debug` 为 false，且样本经由 `_ENV` 调用的 debug/os 流量全部不被记录。
+现已统一：`_ENV.debug`/`_ENV.os` 与快照返回**同一包装表**（内含全部合成成员）。
+
+**与 stock luau 的口径差异（有意为之）**：stock 画像的 `debug` 现在比真实 stock luau 多出上述成员
+（样本用 `debug.getinfo ~= nil` 探测会得到 true）。已验证 `print.obfuscated.lua` stdout 与
+vendored stock luau **逐字节一致**、`lph-hi.lua`（Luraph）与 Voltils 样本行为不变、
+`out-1.lua` 仍在 `game:HttpGet(...)` 明文 URL 处正常截获。
+
 ## 事件类型（» 行 / JSONL kind）
 
 `GET_GLOBAL / SET_GLOBAL / CALL / PROXYCALL / NAMECALL / CALLBACK_FIRE / CALLBACK_ERROR /
 PCALL / XPALL / PRINT / WARN / ERROR / RET / MOCK / LOADSTRING / LOAD / REQUIRE / GETFENV /
 SETFENV / GETMETATABLE / SETMETATABLE / RAWOP / OS / COLLECTGARBAGE / FUEL_EXCEEDED / DONE /
-ASSIGN / GLB_GET / HTTP_GET`
+ASSIGN / GLB_GET / HTTP_GET /
+DEBUG_INFO / DEBUG_GETINFO / DEBUG_GETLOCAL / DEBUG_SETLOCAL / DEBUG_GETUPVALUE /
+DEBUG_SETUPVALUE / DEBUG_GETREGISTRY / DEBUG_GETMETATABLE / DEBUG_SETMETATABLE /
+DEBUG_DEBUG（--debug-hooks 时另有 DEBUG_SETHOOK / DEBUG_GETHOOK）`
 （仅 `--verbose`：`GET_PROP / LEN / ARITH / ARITH_ERR / CONCAT / CONCAT_ERR / EQ / TOSTRING /
 ITERATE / ITERATE_ERR`）
 

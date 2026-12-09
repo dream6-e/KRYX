@@ -33,6 +33,7 @@ static FILE* g_jsonl = nullptr;
 static bool g_quiet = false;
 static bool g_verbose = false;
 static bool g_noExec = false;   // --no-exec：loadstring/load 只记录源码并报错，不编译不执行
+static bool g_debugHooks = false;   // --debug-hooks：合成 debug.sethook/gethook（record-only，永不触发 hook；可能改变反调试样本的分支选择）
 static bool g_callbacks = true;
 static long g_seq = 0;
 static int g_varCounter = 0;      // vN 临时变量计数
@@ -1370,6 +1371,365 @@ static void buildWrappedTable(lua_State* L, int origTableRef, const char* /*name
     lua_pop(L, 1);
 }
 
+// ==================== 完善 debug / os 库（合成缺失成员） ====================
+// 股票 Luau 的 debug 只有 info/traceback、os 只有 clock/date/difftime/time。
+// 为贴近真实 Lua 5.1 / 执行器环境并做到“可记录、无真实副作用”，
+// 这里补齐缺失成员：
+//   - getinfo/getlocal/setlocal/getupvalue/setupvalue 用 Luau 原生 lua_* API 实现，
+//     语义与 Lua 5.1 对齐（信息来自 VM 真实栈帧）；我们的 C 帧占据 level 0，
+//     因此 level≥0 时统一 +1 补偿（与 buildOrigCall 的 levelShiftArg 相同思路）。
+//   - sethook/gethook 只记录 hook 状态，**绝不真正触发 hook**；
+//   - getregistry 返回空哑表（不暴露真实 registry / 记录器内部状态）；
+//   - getmetatable/setmetatable 无视 __metatable（5.1 语义）；
+//   - debug.debug 为 no-op（不进入交互式控制台、不阻塞）；
+//   - os.getenv 恒返回 nil（绝不泄露宿主机环境变量）；
+//   - os.exit / os.tmpfile / os.remove / os.rename 只记录、不执行（exit 不终止进程）；
+//   - os.setlocale 返回 "C"；os.tmpname 返回固定假路径（不触碰文件系统）。
+// 每个合成函数都记录对应的 DEBUG_* / OS 事件。
+
+static void addSynthetic(lua_State* L, int tableRef, const char* key, lua_CFunction cfn, const char* dbg) {
+    lua_getref(L, tableRef);                        // [.., table]
+    lua_pushstring(L, key);
+    lua_rawget(L, -2);                              // [.., table, cur]
+    bool absent = lua_isnil(L, -1);
+    lua_pop(L, 1);                                  // 弹 cur → [.., table]
+    if (absent) {                                   // 已有真实实现则保留（含包装器）
+        lua_pushcfunction(L, cfn, dbg);
+        lua_setfield(L, -2, key);
+    }
+    lua_pop(L, 1);                                  // 弹 table
+}
+
+// ---- 小工具：把当前表顶的字段设置到栈中表（设完表留在栈顶） ----
+static void tabSetStr(lua_State* L, const char* key, const char* v) {
+    if (v) { lua_pushstring(L, v); } else { lua_pushnil(L); }
+    lua_setfield(L, -2, key);
+}
+static void tabSetInt(lua_State* L, const char* key, lua_Integer v) {
+    lua_pushinteger(L, v);
+    lua_setfield(L, -2, key);
+}
+
+// ---- getinfo（5.1：返回表；默认 what="flnSu"） ----
+static int recDbgGetInfo(lua_State* L) {
+    int arg = 1;
+    lua_State* L1 = L;
+    if (lua_isthread(L, 1)) { L1 = lua_tothread(L, 1); arg = 2; }
+    int nargs = lua_gettop(L);
+    int luauLevel = 0;
+    bool isFunc = false;
+    int lvl5 = -1;
+    if (lua_isnumber(L, arg)) {
+        lvl5 = (int)lua_tointeger(L, arg);
+        luauLevel = lvl5;   // 直接合成实现：5.1 level 0 = 本 C 帧，无需偏移
+    } else if (lua_isfunction(L, arg) && L1 == L) {
+        isFunc = true;
+        luauLevel = -(nargs - arg + 1);
+    } else {
+        luaL_argerror(L, arg, "function or level expected");
+        return 0;
+    }
+    const char* optsC = luaL_optstring(L, arg + 1, "flnSu");
+    std::string opts = optsC ? optsC : "flnSu";
+    std::string lu;
+    bool s_ = false, l_ = false, u_ = false, n_ = false, f_ = false;
+    for (size_t i = 0; i < opts.size(); i++) {
+        char c = opts[i];
+        switch (c) {
+            case 'S': case 's': if (!s_) { lu += 's'; s_ = true; } break;
+            case 'l':           if (!l_) { lu += 'l'; l_ = true; } break;
+            case 'u':           if (!u_) { lu += 'u'; u_ = true; } break;
+            case 'n':           if (!n_) { lu += 'n'; n_ = true; } break;
+            case 'f':           if (!f_) { lu += 'f'; f_ = true; } break;
+            case 'a':           lu += 'a'; break;
+            case 'p':           lu += 'p'; break;
+            default:            break;   // 'L'(activelines) Luau 无对应，忽略
+        }
+    }
+    lua_Debug ar;
+    if (!lua_getinfo(L1, luauLevel, lu.c_str(), &ar)) {
+        std::string argStr = isFunc ? std::string("<function>") : std::to_string(lvl5);
+        logEvent("DEBUG_GETINFO", "getinfo(" + argStr + ") => nil（level 越界）");
+        lua_pushnil(L);
+        return 1;
+    }
+    int funcIdx = -1;
+    if (f_) {                                        // lua_getinfo 会把闭包压到 L1 栈顶
+        if (L1 != L) lua_xmove(L1, L, 1);
+        funcIdx = lua_gettop(L);
+    }
+    lua_newtable(L);                                 // [.., (func), table]
+    if (s_) {
+        tabSetStr(L, "source", ar.source);
+        tabSetStr(L, "short_src", ar.short_src);
+        tabSetInt(L, "linedefined", ar.linedefined);
+        tabSetInt(L, "lastlinedefined", ar.linedefined);  // Luau 无 lastlinedefined；近似为 linedefined
+        tabSetStr(L, "what", ar.what);
+    }
+    if (l_) tabSetInt(L, "currentline", ar.currentline);
+    if (u_) tabSetInt(L, "nups", ar.nupvals);
+    if (n_) {
+        tabSetStr(L, "name", ar.name);
+        tabSetStr(L, "namewhat", "");                // Luau 不区分 namewhat
+    }
+    if (f_ && funcIdx > 0) {
+        lua_pushvalue(L, funcIdx);
+        lua_setfield(L, -2, "func");
+    }
+    {
+        std::string argStr = isFunc ? std::string("<function>") : std::to_string(lvl5);
+        logEvent("DEBUG_GETINFO", "getinfo(" + argStr + ", \"" + opts + "\") => table");
+    }
+    if (funcIdx > 0) lua_remove(L, funcIdx);         // [.., table]
+    return 1;
+}
+
+// ---- level 参数越界时按 5.1 报错；否则返回 true ----
+static bool levelInRange(lua_State* L, lua_State* L1, int luauLevel, int argErrorIndex) {
+    (void)argErrorIndex;
+    lua_Debug probe;
+    return lua_getinfo(L1, luauLevel, "", &probe) != 0;
+}
+
+// ---- getlocal（5.1：返回 name, value；越界 level 报错） ----
+static int recDbgGetLocal(lua_State* L) {
+    int arg = 1;
+    lua_State* L1 = L;
+    if (lua_isthread(L, 1)) { L1 = lua_tothread(L, 1); arg = 2; }
+    int lvl5 = (int)luaL_checkinteger(L, arg);
+    int n = (int)luaL_checkinteger(L, arg + 1);
+    int luauLevel = lvl5;   // 直接合成实现：5.1 level 0 = 本 C 帧
+    if (!levelInRange(L, L1, luauLevel, arg)) {
+        luaL_argerror(L, arg, "level out of range");
+        return 0;
+    }
+    const char* name = lua_getlocal(L1, luauLevel, n);
+    if (!name) {
+        logEvent("DEBUG_GETLOCAL", "getlocal(" + std::to_string(lvl5) + ", " + std::to_string(n) + ") => nil");
+        lua_pushnil(L);
+        return 1;
+    }
+    if (L1 != L) lua_xmove(L1, L, 1);                // 把值移到 L 栈顶
+    lua_pushstring(L, name);                         // [.., value, name]
+    lua_insert(L, -2);                               // [.., name, value]
+    logEvent("DEBUG_GETLOCAL", "getlocal(" + std::to_string(lvl5) + ", " + std::to_string(n) + ") => " + name + " = " + renderValue(L, -1));
+    return 2;
+}
+
+// ---- setlocal（5.1：返回 name；越界 level 报错） ----
+static int recDbgSetLocal(lua_State* L) {
+    int arg = 1;
+    lua_State* L1 = L;
+    if (lua_isthread(L, 1)) { L1 = lua_tothread(L, 1); arg = 2; }
+    int lvl5 = (int)luaL_checkinteger(L, arg);
+    int n = (int)luaL_checkinteger(L, arg + 1);
+    luaL_checkany(L, arg + 2);
+    int luauLevel = lvl5;   // 直接合成实现：5.1 level 0 = 本 C 帧
+    if (!levelInRange(L, L1, luauLevel, arg)) {
+        luaL_argerror(L, arg, "level out of range");
+        return 0;
+    }
+    std::string valStr = renderValue(L, arg + 2);
+    if (L1 != L) {
+        lua_settop(L, arg + 2);
+        lua_xmove(L, L1, 1);                         // 值在 L1 栈顶（lua_setlocal 期望）
+    } else {
+        lua_settop(L, arg + 2);                      // 值必须在栈顶
+    }
+    const char* name = lua_setlocal(L1, luauLevel, n);
+    if (L1 != L) lua_pushstring(L, name ? name : ""); // 统一在 L 上返回
+    else if (name) lua_pushstring(L, name); else lua_pushnil(L);
+    logEvent("DEBUG_SETLOCAL", "setlocal(" + std::to_string(lvl5) + ", " + std::to_string(n) + ") => " + (name ? name : "nil") + " (new value = " + valStr + ")");
+    return 1;
+}
+
+// ---- getupvalue / setupvalue（5.1：C 函数的 upvalue 不可访问 → 0 个返回值） ----
+static int recDbgGetUpvalue(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TFUNCTION);
+    int n = (int)luaL_checkinteger(L, 2);
+    if (lua_iscfunction(L, 1)) {
+        logEvent("DEBUG_GETUPVALUE", "getupvalue(<C 函数>, " + std::to_string(n) + ") => （C upvalue 不可见）");
+        return 0;
+    }
+    const char* name = lua_getupvalue(L, 1, n);      // 命中时把 value 压栈
+    if (!name) {
+        logEvent("DEBUG_GETUPVALUE", "getupvalue(" + std::to_string(n) + ") => nil");
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_pushstring(L, name);                         // [.., value, name]
+    lua_insert(L, -2);                               // [.., name, value]
+    logEvent("DEBUG_GETUPVALUE", "getupvalue(" + std::to_string(n) + ") => " + name + " = " + renderValue(L, -1));
+    return 2;
+}
+
+static int recDbgSetupValue(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TFUNCTION);
+    int n = (int)luaL_checkinteger(L, 2);
+    luaL_checkany(L, 3);
+    if (lua_iscfunction(L, 1)) {
+        logEvent("DEBUG_SETUPVALUE", "setupvalue(<C 函数>, " + std::to_string(n) + ") => （C upvalue 不可见）");
+        return 0;
+    }
+    std::string valStr = renderValue(L, 3);
+    lua_settop(L, 3);                                // 值必须在栈顶
+    const char* name = lua_setupvalue(L, 1, n);
+    if (!name) { logEvent("DEBUG_SETUPVALUE", "setupvalue(" + std::to_string(n) + ") => nil"); lua_pushnil(L); return 1; }
+    logEvent("DEBUG_SETUPVALUE", "setupvalue(" + std::to_string(n) + ") => " + name + " = " + valStr);
+    lua_pushstring(L, name);
+    return 1;
+}
+
+// ---- 调试 hook 状态（只记录，不触发） ----
+static const char kDbgHookKey[] = "envlog.dbg.hook";
+static void hookStateTable(lua_State* L) {           // 压入 {hook, mask, count} 表
+    lua_pushstring(L, kDbgHookKey);
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_pushstring(L, "mask");  lua_pushstring(L, ""); lua_rawset(L, -3);
+        lua_pushstring(L, "count"); lua_pushinteger(L, 0); lua_rawset(L, -3);
+        lua_pushstring(L, kDbgHookKey);
+        lua_pushvalue(L, -2);
+        lua_rawset(L, LUA_REGISTRYINDEX);
+    }
+}
+
+static int recDbgSethook(lua_State* L) {
+    int arg = 1;
+    if (lua_isthread(L, 1)) arg = 2;                 // 接受 thread 参数（记录器按单线程记录一份状态）
+    bool clear = lua_isnoneornil(L, arg);            // 必须先于压入状态表判断
+    const char* mask = nullptr;
+    int count = 0;
+    if (!clear) {
+        luaL_checktype(L, arg, LUA_TFUNCTION);
+        mask = luaL_checkstring(L, arg + 1);
+        count = (int)luaL_optinteger(L, arg + 2, 0);
+    }
+    int tbl;
+    hookStateTable(L);
+    tbl = lua_gettop(L);
+    if (clear) {                                     // 清除 hook
+        lua_pushstring(L, "hook");  lua_pushnil(L);      lua_rawset(L, tbl);
+        lua_pushstring(L, "mask");  lua_pushstring(L, ""); lua_rawset(L, tbl);
+        lua_pushstring(L, "count"); lua_pushinteger(L, 0); lua_rawset(L, tbl);
+        lua_pop(L, 1);
+        logEvent("DEBUG_SETHOOK", "sethook() 已清除（记录器不实际触发 hook）");
+        return 0;
+    }
+    lua_pushstring(L, "hook");  lua_pushvalue(L, arg);   lua_rawset(L, tbl);
+    lua_pushstring(L, "mask");  lua_pushstring(L, mask); lua_rawset(L, tbl);
+    lua_pushstring(L, "count"); lua_pushinteger(L, count); lua_rawset(L, tbl);
+    lua_pop(L, 1);
+    logEvent("DEBUG_SETHOOK", "sethook(<function>, \"" + std::string(mask) + "\", " + std::to_string(count) + ")（仅记录，不触发 hook）");
+    return 0;
+}
+
+static int recDbgGetHook(lua_State* L) {
+    int tbl;
+    hookStateTable(L);
+    tbl = lua_gettop(L);
+    lua_pushstring(L, "hook");  lua_rawget(L, tbl);
+    lua_pushstring(L, "mask");  lua_rawget(L, tbl);
+    lua_pushstring(L, "count"); lua_rawget(L, tbl);
+    std::string maskStr = lua_tostring(L, -2) ? lua_tostring(L, -2) : "";
+    lua_Integer cnt = luaL_optinteger(L, -1, 0);
+    logEvent("DEBUG_GETHOOK", "gethook() => hook=" + std::string(lua_isfunction(L, -3) ? "<function>" : "nil") + ", mask=\"" + maskStr + "\", count=" + std::to_string((int)cnt));
+    lua_remove(L, tbl);                              // [.., hook, mask, count]
+    return 3;
+}
+
+// ---- getregistry（返回空哑表；真实 registry 含记录器内部状态，不外泄） ----
+static int recDbgGetRegistry(lua_State* L) {
+    logEvent("DEBUG_GETREGISTRY", "getregistry() => dummy table（记录器不暴露真实 registry）");
+    lua_newtable(L);
+    return 1;
+}
+
+// ---- getmetatable / setmetatable（5.1：无视 __metatable；仅表/userdata/基础类型的全局元表） ----
+static int recDbgGetMetatable(lua_State* L) {
+    luaL_checkany(L, 1);
+    bool has = lua_getmetatable(L, 1) != 0;          // 命中时元表已被压栈
+    logEvent("DEBUG_GETMETATABLE", std::string("getmetatable(") + renderValue(L, 1) + ") => " + (has ? "table" : "nil"));
+    if (!has) lua_pushnil(L);
+    return 1;
+}
+
+static int recDbgSetMetatable(lua_State* L) {
+    luaL_checkany(L, 1);
+    int t = lua_type(L, 2);
+    luaL_argcheck(L, t == LUA_TNIL || t == LUA_TTABLE, 2, "nil or table expected");
+    std::string objStr = renderValue(L, 1);
+    lua_settop(L, 2);                                // [obj, metatable]
+    lua_setmetatable(L, 1);                          // 弹 metatable；obj 保留
+    logEvent("DEBUG_SETMETATABLE", "setmetatable(" + objStr + ", <metatable>)");
+    if (t == LUA_TNIL) { lua_pushnil(L); return 1; }  // 5.1：设 nil 后返回原对象（此处 Lua 值已为 nil，返回 nil）
+    lua_pushvalue(L, 1);                             // 返回原对象
+    return 1;
+}
+
+// ---- debug.debug（交互控制台未实现；必须立即返回，绝不阻塞） ----
+static int recDbgDebug(lua_State* L) {
+    logEvent("DEBUG_DEBUG", "debug.debug() 调用（未进入交互控制台，直接返回）");
+    return 0;
+}
+
+// ==================== 完善 os 库（合成缺失成员） ====================
+static int recOsGetenv(lua_State* L) {
+    const char* name = lua_tostring(L, 1);           // 宽松处理（不抛错）
+    std::string var = name ? std::string(name) : renderValue(L, 1);
+    logEvent("OS", "os.getenv(\"" + var + "\") => nil（记录器恒返回 nil，不泄露宿主机环境变量）");
+    lua_pushnil(L);
+    return 1;
+}
+
+static int recOsExit(lua_State* L) {
+    int n = lua_gettop(L);
+    std::string args = n >= 1 ? renderArgs(L, 1, n) : std::string();
+    logEvent("OS", "os.exit(" + args + ")（blocked：不终止进程，不执行退出）");
+    return 0;
+}
+
+static int recOsLocale(lua_State* L) {
+    int n = lua_gettop(L);
+    std::string args = n >= 1 ? renderArgs(L, 1, n) : std::string();
+    logEvent("OS", "os.setlocale(" + args + ") => \"C\"");
+    lua_pushstring(L, "C");
+    return 1;
+}
+
+static int recOsTmpname(lua_State* L) {
+    logEvent("OS", "os.tmpname() => \"/tmp/envlog-fake-tmpname\"（假路径，不触碰文件系统）");
+    lua_pushstring(L, "/tmp/envlog-fake-tmpname");
+    return 1;
+}
+
+static int recOsTmpfile(lua_State* L) {
+    logEvent("OS", "os.tmpfile() => nil（blocked：不创建文件）");
+    lua_pushnil(L);
+    lua_pushstring(L, "operation blocked by envlog");
+    return 2;
+}
+
+static int recOsRemove(lua_State* L) {
+    int n = lua_gettop(L);
+    std::string args = n >= 1 ? renderArgs(L, 1, n) : std::string();
+    logEvent("OS", "os.remove(" + args + ") => false（blocked：不删除文件）");
+    lua_pushboolean(L, 0);
+    lua_pushstring(L, "operation blocked by envlog");
+    return 2;
+}
+
+static int recOsRename(lua_State* L) {
+    int n = lua_gettop(L);
+    std::string args = n >= 1 ? renderArgs(L, 1, n) : std::string();
+    logEvent("OS", "os.rename(" + args + ") => false（blocked：不重命名文件）");
+    lua_pushboolean(L, 0);
+    lua_pushstring(L, "operation blocked by envlog");
+    return 2;
+}
+
 // ==================== 事件泵（task.wait 触发帧事件） ====================
 // Roblox 每帧会调度 RenderStepped/Heartbeat/Stepped 回调；Voltils 用“帧是否推进”
 // 做环境判定。这里在 task.wait 时泵一次帧事件，模拟真实调度。
@@ -1722,6 +2082,40 @@ static void setupEnvironment(lua_State* L) {
     buildWrappedTable(L, g_osOrigRef, "os", osEntries, sizeof(osEntries) / sizeof(osEntries[0]), &g_osWrapRef);
     EBEACON("os table wrapped");
 
+    // 完善：补齐缺失成员（股票 Luau 之外的 Lua 5.1 / 执行器生态表面）
+    addSynthetic(L, g_debugWrapRef, "getinfo",     &recDbgGetInfo,     "debug.getinfo");
+    addSynthetic(L, g_debugWrapRef, "getlocal",    &recDbgGetLocal,    "debug.getlocal");
+    addSynthetic(L, g_debugWrapRef, "setlocal",    &recDbgSetLocal,    "debug.setlocal");
+    addSynthetic(L, g_debugWrapRef, "getupvalue",  &recDbgGetUpvalue,  "debug.getupvalue");
+    addSynthetic(L, g_debugWrapRef, "setupvalue",  &recDbgSetupValue,  "debug.setupvalue");
+    // sethook/gethook：股票 Luau 与 Roblox 执行器均不提供该 API；
+    // 本记录器无法派发 Lua hook（Luau VM 无 hook 回调链），合成的“装得上、永不触发”的 hook
+    // 会把样本反调试完整性检查送进 CPU 自旋分支（实测 KRYX 样本死循环）。默认保持缺省（nil），
+    // 与目标环境一致；仅 --debug-hooks 时合成（record-only），用于确实需要“hook 已安装”语义的实验。
+    if (g_debugHooks) {
+        addSynthetic(L, g_debugWrapRef, "sethook",     &recDbgSethook,     "debug.sethook");
+        addSynthetic(L, g_debugWrapRef, "gethook",     &recDbgGetHook,     "debug.gethook");
+    }
+    addSynthetic(L, g_debugWrapRef, "getregistry", &recDbgGetRegistry, "debug.getregistry");
+    addSynthetic(L, g_debugWrapRef, "getmetatable", &recDbgGetMetatable, "debug.getmetatable");
+    addSynthetic(L, g_debugWrapRef, "setmetatable", &recDbgSetMetatable, "debug.setmetatable");
+    addSynthetic(L, g_debugWrapRef, "debug",       &recDbgDebug,       "debug.debug");
+    addSynthetic(L, g_osWrapRef, "getenv",         &recOsGetenv,       "os.getenv");
+    addSynthetic(L, g_osWrapRef, "exit",           &recOsExit,         "os.exit");
+    addSynthetic(L, g_osWrapRef, "setlocale",      &recOsLocale,       "os.setlocale");
+    addSynthetic(L, g_osWrapRef, "tmpname",        &recOsTmpname,      "os.tmpname");
+    addSynthetic(L, g_osWrapRef, "tmpfile",        &recOsTmpfile,      "os.tmpfile");
+    addSynthetic(L, g_osWrapRef, "remove",         &recOsRemove,       "os.remove");
+    addSynthetic(L, g_osWrapRef, "rename",         &recOsRename,       "os.rename");
+    // _ENV 与 getfenv 快照一致：_ENV.debug/_ENV.os 也返回包装表（同一身份）
+    lua_pushstring(L, "envlog.wrap.debug");
+    lua_getref(L, g_debugWrapRef);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+    lua_pushstring(L, "envlog.wrap.os");
+    lua_getref(L, g_osWrapRef);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+    EBEACON("synthetic debug/os members added");
+
     EBEACON("build getfenv snapshot");
     // 构建 getfenv 快照普通表：与 _ENV 的读取结果一致（包装器优先，引用共享），
     // 使 pairs/next/rawget 迭代可见（stock 语义）；_G/_ENV 自引用
@@ -1929,6 +2323,8 @@ static void usage(const char* argv0) {
         "  --autovivify     所有未知全局都实体化为代理（信息最多，可能触发蜜罐）\n"        "  --no-exec        loadstring/load 收到源码后只记录并 ENVLOG_DUMP 落盘，然后报错；不编译、不执行（只报错不运行）\n"
         "  --http-response PATH  伪造 HTTP(S) 请求：game:HttpGet 等返回该文件内容\n"
         "                   （样本随后 loadstring 该字符串，ENVLOG_DUMP 可落盘；注意转储的是注入的假内容）\n"
+        "  --debug-hooks    合成 debug.sethook/gethook（只记录、永不触发 hook；股票 Luau/执行器无此 API，\n"
+        "                   对含 sethook 完整性自检的反调试样本可能改变行为分支，默认关闭）\n"
         "  --mock K=V       mock 一个全局（可多次）；V: nil|true|false|num:N|str:S|obj|obj:成员,...|objx:成员,...|fn:true|fn:false|fn:num:N\n"
         "                   obj=可索引真值子代理（auto-vivify）；obj:a,b=白名单外成员返回 nil；objx:a,b=白名单外成员报错；fn: 前缀=该成员返回 function\n"
         "                   obj=真值可索引但不可裸调用的对象代理（模拟 Enum/game 等 Roblox 对象）\n"
@@ -1951,6 +2347,7 @@ int main(int argc, char** argv) {
         if (strcmp(a, "--no-callbacks") == 0) { g_callbacks = false; continue; }
         if (strcmp(a, "--verbose") == 0) { g_verbose = true; continue; }
         if (strcmp(a, "--no-exec") == 0) { g_noExec = true; continue; }
+        if (strcmp(a, "--debug-hooks") == 0) { g_debugHooks = true; continue; }
         if (strcmp(a, "--mock") == 0 && i + 1 < argc) { parseMockArg(argv[++i]); continue; }
         if (strcmp(a, "--autovivify") == 0) { g_persona = 2; continue; }
         if (strcmp(a, "--roblox") == 0) { g_persona = 1; continue; }

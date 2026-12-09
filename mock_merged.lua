@@ -1,6 +1,6 @@
 -- mock_merged: unified Roblox/Delta mock and full client environment.
 -- Executor globals, services, Workspace, players and capture hooks are all here.
-local V3 = {}
+V3 = {}
 V3.__typename = "Vector3"
 V3.__index = function(self, k)
   if k == "Magnitude" then
@@ -48,7 +48,7 @@ V3.yAxis = V3.new(0, 1, 0)
 V3.zAxis = V3.new(0, 0, 1)
 Vector3 = V3
 
-local V2 = {}
+V2 = {}
 V2.__typename = "Vector2"
 V2.__index = function(self, k)
   if k == "Magnitude" then return math.sqrt(self.X * self.X + self.Y * self.Y) end
@@ -86,21 +86,21 @@ typeof = typeof or function(v)
   return type(v)
 end
 
-local TASK_NOW = 0
-local TASK_THREADS = {}
-local TASK_ERRORS = {}
-local VCLOCK = { t = 0, reads = 0, rate = 0, callRate = 0 }
-local function vclockSync()
+TASK_NOW = 0
+TASK_THREADS = {}
+TASK_ERRORS = {}
+VCLOCK = { t = 0, reads = 0, rate = 0, callRate = 0 }
+function vclockSync()
   if type(getgenv) == "function" then
     local g = getgenv()
     local cap = type(g) == "table" and rawget(g, "__CAP") or nil
     if type(cap) == "table" then cap.virtual = VCLOCK.t end
   end
 end
-local function taskPack(...)
+function taskPack(...)
   return table.pack(...)
 end
-local function taskResume(th)
+function taskResume(th)
   if th.dead or coroutine.status(th.co) == "dead" then th.dead = true return false end
   local args = th.args
   th.args = nil
@@ -119,13 +119,13 @@ local function taskResume(th)
   if coroutine.status(th.co) == "dead" then th.dead = true end
   return true
 end
-local function taskNew(f, delay, ...)
+function taskNew(f, delay, ...)
   if type(f) ~= "function" then return nil end
   local th = { co = coroutine.create(f), due = VCLOCK.t + (tonumber(delay) or 0), args = taskPack(...), dead = false }
   TASK_THREADS[th.co] = th
   return th
 end
-local function taskNextDue()
+function taskNextDue()
   local best, bestTh = nil, nil
   for co, th in pairs(TASK_THREADS) do
     if not th.dead and th.due and (not best or th.due < best) then best, bestTh = th.due, th end
@@ -204,7 +204,7 @@ wait = function(t) return task.wait(t) end
 delay = function(t, f, ...) return task.delay(t, f, ...) end
 spawn = function(f, ...) return task.spawn(f, ...) end
 
-local function mkclass(name)
+function mkclass(name)
   local mt = {}
   mt.__typename = name
   mt.__tostring = function() return name end
@@ -299,7 +299,7 @@ DockWidgetPluginGuiInfo = mkclass("DockWidgetPluginGuiInfo")
 Secret = mkclass("Secret")
 SecurityCapability = mkclass("SecurityCapability")
 
-local INST = {}
+INST = {}
 INST.__typename = "Instance"
 INST.__tostring = function(self) return self.ClassName or "Instance" end
 INST.__index = function(self, k)
@@ -320,7 +320,7 @@ Instance = {
   end,
 }
 
-local RND = {}
+RND = {}
 RND.__typename = "Random"
 RND.__tostring = function() return "Random" end
 RND.__index = function(self, k)
@@ -332,8 +332,8 @@ RND.__index = function(self, k)
 end
 Random = { new = function(seed) return setmetatable({ Seed = seed or 0 }, RND) end }
 
-local CF_STR = "0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1"
-local CF = {}
+CF_STR = "0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1"
+CF = {}
 CF.__typename = "CFrame"
 CF.__tostring = function() return CF_STR end
 CF.__index = function(self, k)
@@ -347,7 +347,7 @@ CF.__index = function(self, k)
   if k == "Rotation" then return setmetatable({}, CF) end
   return nil
 end
-local function newCF(...) return setmetatable({}, CF) end
+function newCF(...) return setmetatable({}, CF) end
 CFrame = {
   new = newCF,
   Angles = newCF,
@@ -359,9 +359,9 @@ CFrame = {
   identity = setmetatable({}, CF),
 }
 
-local _G2 = _G
-local RAWGET, RAWSET = rawget, rawset
-local NAMES = {
+_G2 = _G
+RAWGET, RAWSET = rawget, rawset
+NAMES = {
   "readbspval", "rconsolehide", "getbspval", "getsenv", "clear_teleport_queue", "cansignalreplicate",
   "oth.hook", "oth.get_original_thread", "oth.unhook", "oth.is_hook_thread", "oth.get_root_callback", "debug.dumpheap",
   "debug.getconstants", "debug.getproto", "debug.setmemorycategory", "debug.profilebegin", "debug.loadmodule", "debug.traceback",
@@ -427,16 +427,16 @@ local NAMES = {
   "getgc",
 }
 
-local API = {}
-local function def(n, f) API[n] = f end
+API = {}
+function def(n, f) API[n] = f end
 def("wait", function(t) return task.wait(t) end)
 def("delay", function(t, f, ...) return task.delay(t, f, ...) end)
 def("spawn", function(f, ...) return task.spawn(f, ...) end)
 
-local ALLOW = {}
+ALLOW = {}
 for _, n in ipairs(NAMES) do ALLOW[n] = true end
-local GENV = nil
-local function makeGenv()
+GENV = nil
+function makeGenv()
   local env = getfenv(0)
   local t = {}
   local proxy = setmetatable(t, {
@@ -448,10 +448,10 @@ local function makeGenv()
   })
   return proxy
 end
-local REGISTRY = {}
-local CLIPBOARD = ""
-local FPS_CAP = 60
-local HWID = "6f1c2b9a4d7e3f05"
+REGISTRY = {}
+CLIPBOARD = ""
+FPS_CAP = 60
+HWID = "6f1c2b9a4d7e3f05"
 
 def("identifyexecutor", function() return "Delta", "Delta" end)
 def("getexecutorname", function() return "Delta" end)
@@ -484,7 +484,7 @@ def("getluastate", function() return {} end)
 def("getpcd", function() return nil end)
 def("getpcdprop", function() return nil end)
 
-local function isFunc(f) return type(f) == "function" end
+function isFunc(f) return type(f) == "function" end
 def("islclosure", function(f) return isFunc(f) end)
 def("is_l_closure", function(f) return isFunc(f) end)
 def("iscclosure", function(f) return false end)
@@ -500,7 +500,7 @@ def("isdeltafunction", function(f) return isFunc(f) end)
 def("checkclosure", function(f) return isFunc(f) end)
 def("filtergc", function() return {} end)
 
-local function swaper(orig, repl) return orig end
+function swaper(orig, repl) return orig end
 def("hookfunction", swaper)
 def("hookfunc", swaper)
 def("replaceclosure", swaper)
@@ -526,8 +526,8 @@ def("hookmetamethod", function(o, mm, hook) return function() end end)
 def("getnamecallmethod", function() return "FindFirstChild" end)
 def("setnamecallmethod", function() return true end)
 
-local readonly = setmetatable({}, {__mode = "k"})
-local function mk(o) readonly[o] = true; return o end
+readonly = setmetatable({}, {__mode = "k"})
+function mk(o) readonly[o] = true; return o end
 def("make_readonly", mk)
 def("makereadonly", mk)
 def("makewritable", function(o) readonly[o] = nil; return o end)
@@ -575,7 +575,7 @@ def("getinstances", function() return {} end)
 def("getnilinstances", function() return {} end)
 def("get_nil_instances", function() return {} end)
 def("getloadedmodules", function() return {} end)
-local PART_PROPERTIES = {
+PART_PROPERTIES = {
   "RightParamB",
   "DraggingV1",
   "NetworkOwnershipRule",
@@ -661,10 +661,10 @@ local PART_PROPERTIES = {
   "Archivable",
   "BrickColor",
 }
-local GENERIC_PROPERTIES = {
+GENERIC_PROPERTIES = {
   "Name", "ClassName", "Parent", "Archivable", "RobloxLocked", "Attributes",
 }
-local function copyProps(list)
+function copyProps(list)
   local out = {}
   for _, n in ipairs(list) do out[n] = true end
   return out
@@ -725,11 +725,11 @@ def("runonactor", function() return nil end)
 def("run_on_actor", function() return nil end)
 def("get_signal_cons", function() return {} end)
 
-local FS = {}
-local FOLDERS = {[""] = true}
-local function norm(p) return (tostring(p):gsub("\\", "/")) end
-local FS_SEEDED = false
-local function seedFS()
+FS = {}
+FOLDERS = {[""] = true}
+function norm(p) return (tostring(p):gsub("\\", "/")) end
+FS_SEEDED = false
+function seedFS()
   if FS_SEEDED then return end
   FS_SEEDED = true
   local ok, genv = pcall(function() return getgenv() end)
@@ -738,8 +738,8 @@ local function seedFS()
   if type(seed) ~= "table" then return end
   for p, v in pairs(seed) do FS[norm(p)] = tostring(v) end
 end
-local HOSTFS = __MOCK_FS
-local function hostFn(name)
+HOSTFS = __MOCK_FS
+function hostFn(name)
   if type(HOSTFS) == "table" then return HOSTFS[name] end
 end
 def("writefile", function(p, d)
@@ -770,7 +770,7 @@ def("listfiles", function(p) local f = hostFn("listfiles"); if f then return f(t
   return out end)
 def("getcustomasset", function(p) return "rbxasset://mock/" .. tostring(p) end)
 
-local function fakeRequest()
+function fakeRequest()
   return { Success = false, StatusCode = 0, StatusMessage = "mock", Body = "", Headers = {} }
 end
 def("request", fakeRequest)
@@ -787,8 +787,8 @@ def("clear_teleport_queue", function() return true end)
 def("cansignalreplicate", function() return true end)
 def("replicatesignal", function() return true end)
 
-local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-local function b64enc(s)
+B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+function b64enc(s)
   local out = {}
   for i = 1, #s, 3 do
     local a, b, c = s:byte(i), s:byte(i + 1), s:byte(i + 2)
@@ -802,7 +802,7 @@ local function b64enc(s)
   end
   return table.concat(out)
 end
-local function b64dec(s)
+function b64dec(s)
   s = s:gsub("[^%w%+/=]", "")
   local map = {}
   for i = 1, 64 do map[B64:sub(i,i)] = i - 1 end
@@ -949,7 +949,7 @@ def("oth.get_root_callback", function() return nil end)
 def("oth.hook", function(f) return f end)
 def("oth.unhook", function() return true end)
 
-local bitlib = {}
+bitlib = {}
 bitlib.band = bit32.band
 bitlib.bor = bit32.bor
 bitlib.bxor = bit32.bxor
@@ -1045,18 +1045,18 @@ def("mouse2press", function() return true end)
 def("getfunctionhash", function() return nil end)
 def("hookproto", function() return nil end)
 
-local band, bor, bxor, bnot = bit32.band, bit32.bor, bit32.bxor, bit32.bnot
-local rshift, lshift, ror = bit32.rshift, bit32.lshift, bit32.rrotate
-local byte, char, sub, rep = string.byte, string.char, string.sub, string.rep
-local floor = math.floor
-local M32 = 4294967295
+band, bor, bxor, bnot = bit32.band, bit32.bor, bit32.bxor, bit32.bnot
+rshift, lshift, ror = bit32.rshift, bit32.lshift, bit32.rrotate
+byte, char, sub, rep = string.byte, string.char, string.sub, string.rep
+floor = math.floor
+M32 = 4294967295
 
-local function u32(x) return x % 4294967296 end
-local function tohex(s)
+function u32(x) return x % 4294967296 end
+function tohex(s)
   return (s:gsub(".", function(c) return string.format("%02x", byte(c)) end))
 end
 
-local K256 = {
+K256 = {
   0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
   0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
   0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
@@ -1067,7 +1067,7 @@ local K256 = {
   0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
 }
 
-local function sha256(msg)
+function sha256(msg)
   local h0,h1,h2,h3,h4,h5,h6,h7 =
     0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
   local len = #msg
@@ -1155,7 +1155,7 @@ def("crypt.random", function(n)
   return table.concat(t)
 end)
 
-local function xorCrypt(s, key)
+function xorCrypt(s, key)
   key = tostring(key or "delta")
   local out = {}
   for i = 1, #s do
@@ -1166,7 +1166,7 @@ end
 def("crypt.encrypt", function(data, key) return b64enc(xorCrypt(tostring(data), key)) end)
 def("crypt.decrypt", function(data, key) return xorCrypt(b64dec(tostring(data)), key) end)
 
-local function lz4_decompress(src)
+function lz4_decompress(src)
   src = tostring(src)
   local out = ""
   local i = 1
@@ -1204,7 +1204,7 @@ local function lz4_decompress(src)
   return out
 end
 
-local function lz4_compress(s)
+function lz4_compress(s)
   s = tostring(s)
   local n = #s
   local out = {}
@@ -1225,13 +1225,13 @@ def("lz4_compress", lz4_compress)
 def("lz4decompress", lz4_decompress)
 def("lz4_decompress", lz4_decompress)
 
-local function isC(f)
+function isC(f)
   if type(f) ~= "function" then return false end
   local ok, s = pcall(debug.info, f, "s")
   if ok and type(s) == "string" then return s == "[C]" end
   return false
 end
-local EXEC_C = setmetatable({}, { __mode = "k" })
+EXEC_C = setmetatable({}, { __mode = "k" })
 
 def("iscclosure", function(f) return isC(f) end)
 def("is_c_closure", function(f) return isC(f) end)
@@ -1256,7 +1256,7 @@ def("isexecutorclosure", function(f) return EXEC_C[f] == true end)
 def("isourclosure", function(f) return EXEC_C[f] == true end)
 def("is_our_closure", function(f) return EXEC_C[f] == true end)
 
-local HOOKS = {}
+HOOKS = {}
 def("hookfunction", function(orig, repl)
   if type(orig) ~= "function" or type(repl) ~= "function" then
     error("hookfunction: expected function", 2)
@@ -1278,7 +1278,7 @@ def("isfunctionhooked", function(f) return HOOKS[f] ~= nil end)
 def("is_function_hooked", function(f) return HOOKS[f] ~= nil end)
 def("getfunctionhash", function(f) return sha256(tostring(f)):sub(1, 16) end)
 
-local function signalHandlers(sig)
+function signalHandlers(sig)
   if sig == nil then return {} end
   local h = rawget(sig, "_handlers") or rawget(sig, "handlers")
   return type(h) == "table" and h or {}
@@ -1311,7 +1311,7 @@ def("setconnectionenabled", function(c, v) return true end)
 def("getsignalarguments", function() return {} end)
 def("getsignalargumentsinfo", function() return {} end)
 
-local function collect(root, out, seen)
+function collect(root, out, seen)
   if type(root) ~= "table" then return end
   if seen[root] then return end
   seen[root] = true
@@ -1342,7 +1342,7 @@ def("get_nil_instances", function() return API["getnilinstances"]() end)
 def("getscripts", function() return {} end)
 def("getrunningscripts", function() return {} end)
 
-local HIDDEN = setmetatable({}, { __mode = "k" })
+HIDDEN = setmetatable({}, { __mode = "k" })
 def("gethiddenproperty", function(inst, prop)
   local t = HIDDEN[inst]
   return t and t[prop] or nil
@@ -1357,7 +1357,7 @@ def("sethiddenprop", function(inst, prop, value) return API["sethiddenproperty"]
 def("gethiddenproperties", function(inst) return HIDDEN[inst] or {} end)
 def("gethiddenprops", function(inst) return HIDDEN[inst] or {} end)
 
-local TELEPORT_QUEUE = {}
+TELEPORT_QUEUE = {}
 def("queue_on_teleport", function(code) TELEPORT_QUEUE[#TELEPORT_QUEUE+1] = tostring(code) return true end)
 def("queueonteleport", function(code) return API["queue_on_teleport"](code) end)
 def("clearqueue_on_teleport", function() TELEPORT_QUEUE = {} return true end)
@@ -1370,9 +1370,9 @@ def("getcallbackvalue", function(cb) return cb and cb.Value end)
 def("getcbvalue", function(cb) return cb and cb.Value end)
 def("get_callback_value", function(cb) return cb and cb.Value end)
 
-local SRC_OF = setmetatable({}, { __mode = "k" })
-local LOADED = {}
-local rawLoad = loadstring
+SRC_OF = setmetatable({}, { __mode = "k" })
+LOADED = {}
+rawLoad = loadstring
 def("loadstring", function(src, chunkname)
   if type(src) == "string" then
     LOADED[#LOADED + 1] = { src = src, name = tostring(chunkname or "=mock") }
@@ -1384,8 +1384,8 @@ end)
 def("getscriptbytecode", function(f) return SRC_OF[f] or "" end)
 
 -- Best-effort constants for functions compiled through mock loadstring.
-local CONST_CACHE = setmetatable({}, { __mode = "k" })
-local function extractSourceConstants(src)
+CONST_CACHE = setmetatable({}, { __mode = "k" })
+function extractSourceConstants(src)
   local out, seen = {}, {}
   local n = #src
   local i = 1
@@ -1469,7 +1469,7 @@ local function extractSourceConstants(src)
   return out
 end
 
-local function constantsOf(f)
+function constantsOf(f)
   local cached = CONST_CACHE[f]
   if cached then return cached end
   local src = SRC_OF[f]
@@ -1520,7 +1520,7 @@ end)
 def("debug.isuntouched", function() return false end)
 def("debug.setuntouched", function() return true end)
 
-local MOCK_REGISTRY = {}
+MOCK_REGISTRY = {}
 for i = 1, 1709 do MOCK_REGISTRY[i] = true end
 def("debug.getregistry", function() return MOCK_REGISTRY end)
 def("debug.getcallstack", function()
@@ -1535,7 +1535,7 @@ def("debug.dumpcodesize", function()
   error("dumpcodesize can only be called from CommandBar", 2)
 end)
 
-local PROF = {}
+PROF = {}
 def("debug.profilebegin", function(label)
   PROF[#PROF+1] = { label = tostring(label), t = os.clock() }
 end)
@@ -1545,7 +1545,7 @@ def("debug.profileend", function()
   return top and top.elapsed
 end)
 
-local DRAW_PROPS = { Visible = true, Color = {R=1,G=1,B=1}, Transparency = 0,
+DRAW_PROPS = { Visible = true, Color = {R=1,G=1,B=1}, Transparency = 0,
   Thickness = 1, Filled = false, ZIndex = 1, Position = {X=0,Y=0}, Size = {X=100,Y=100},
   Text = "", Font = 0, Center = false, Outline = false, Remove = nil }
 def("Drawing.new", function(kind)
@@ -2076,7 +2076,7 @@ zstd_decompress = API["zstd_decompress"]
 zstdcompress = API["zstdcompress"]
 zstddecompress = API["zstddecompress"]
 
-local GETTER = {
+GETTER = {
   ["readbspval"] = function() return readbspval end,
   ["rconsolehide"] = function() return rconsolehide end,
   ["getbspval"] = function() return getbspval end,
@@ -2465,7 +2465,7 @@ function __check_executor_api()
   end
   return missing, #NAMES
 end
-local function newSignal()
+function newSignal()
   local s = { handlers = {} }
   function s:Connect(fn)
     local c = { fn = fn, connected = true }
@@ -2494,8 +2494,8 @@ local function newSignal()
   return s
 end
 
-local services = {}
-local function svc(name, extra)
+services = {}
+function svc(name, extra)
   local s = { ClassName = name, Name = name }
   if extra then for k, v in pairs(extra) do s[k] = v end end
   function s:GetPropertyChangedSignal()
@@ -2506,7 +2506,7 @@ local function svc(name, extra)
   return s
 end
 
-local runService = svc("RunService", {
+runService = svc("RunService", {
   Heartbeat = newSignal(),
   Stepped = newSignal(),
   PreRender = newSignal(),
@@ -2514,9 +2514,9 @@ local runService = svc("RunService", {
   RenderStepped = newSignal(),
 })
 
-local workspaceSvc = svc("Workspace", {})
-local players = svc("Players", {})
-local lighting = svc("Lighting", {})
+workspaceSvc = svc("Workspace", {})
+players = svc("Players", {})
+lighting = svc("Lighting", {})
 
 game = {
   ClassName = "DataModel",
@@ -2552,26 +2552,26 @@ function __bind_runservice()
   end
   return false
 end
-local env = getfenv(0)
+env = getfenv(0)
 rawset(env, "_renv", env)
 
-local SHARED = {}
+SHARED = {}
 rawset(env, "_G", SHARED)
 
-local FAKE_SCRIPT
+FAKE_SCRIPT = nil
 pcall(function() FAKE_SCRIPT = Instance.new("LocalScript") end)
-local G0 = { script = FAKE_SCRIPT }
+G0 = { script = FAKE_SCRIPT }
 setmetatable(G0, { __index = env })
 rawset(env, "script", FAKE_SCRIPT)
 rawset(G0, "bit32", bit32)
 rawset(G0, "buffer", buffer)
 if rawget(env, "warn") == nil then rawset(env, "warn", function(...) print("WARN", ...) end) end
 if rawget(env, "G") == nil then rawset(env, "G", env) end
-local realGetfenv = getfenv
+realGetfenv = getfenv
 -- Real getfenv: the script's globals are the actual environment table.
 getfenv = realGetfenv
 
-local GENV_FULL = nil
+GENV_FULL = nil
 getgenv = function()
     if not GENV_FULL then
         local t = {}
@@ -2601,7 +2601,7 @@ end
 
 getrenv = function() return env end
 
-local realgetmt = getmetatable
+realgetmt = getmetatable
 -- Real getmetatable, including the engine's protected string metatable.
 getmetatable = realgetmt
 
@@ -2629,7 +2629,7 @@ pcall(function()
     end
 end)
 
-local realsetfenv = setfenv
+realsetfenv = setfenv
 -- Native setfenv: no wrapper frame on the VM call stack.
 setfenv = realsetfenv
 
@@ -2640,8 +2640,8 @@ if rawget(debug, "setupvalue") == nil and __setupvalue then
     debug.setupvalue = __setupvalue
 end
 
-local READONLY = {}
-local function lockTable(t, name)
+READONLY = {}
+function lockTable(t, name)
     if type(t) ~= "table" or READONLY[t] then return end
     READONLY[t] = true
     local mt = {}
@@ -2655,11 +2655,11 @@ local function lockTable(t, name)
     pcall(setmetatable, t, mt)
 end
 
-local LOCK_NAMES = {"string", "table", "math", "buffer", "bit32", "utf8", "os", "coroutine", "debug", "task", "Vector3", "Vector2", "CFrame", "UDim", "UDim2", "Color3", "BrickColor", "Enum", "Random", "Instance", "NumberRange", "NumberSequence", "ColorSequence", "TweenInfo", "Rect", "Ray", "Region3", "Faces", "Axes", "PhysicalProperties", "DateTime"}
-local PENDING_LOCK = {}
+LOCK_NAMES = {"string", "table", "math", "buffer", "bit32", "utf8", "os", "coroutine", "debug", "task", "Vector3", "Vector2", "CFrame", "UDim", "UDim2", "Color3", "BrickColor", "Enum", "Random", "Instance", "NumberRange", "NumberSequence", "ColorSequence", "TweenInfo", "Rect", "Ray", "Region3", "Faces", "Axes", "PhysicalProperties", "DateTime"}
+PENDING_LOCK = {}
 for _, n in ipairs(LOCK_NAMES) do PENDING_LOCK[#PENDING_LOCK + 1] = n end
 
-local realsetreadonly = setreadonly
+realsetreadonly = setreadonly
 setreadonly = function(t, v)
     if v == false then
         if type(t) == "table" then pcall(setmetatable, t, nil) READONLY[t] = nil end
@@ -2670,9 +2670,9 @@ setreadonly = function(t, v)
 end
 isreadonly = function(t) return READONLY[t] == true end
 
-local realtype0 = type
-local realtypeof0 = typeof
-local function isInst(v)
+realtype0 = type
+realtypeof0 = typeof
+function isInst(v)
     if realtype0(v) ~= "table" then return false end
     local ok, cn = pcall(function() return v.ClassName end)
     if not ok or realtype0(cn) ~= "string" then return false end
@@ -2680,7 +2680,7 @@ local function isInst(v)
     return ok2 and realtype0(isa) == "function"
 end
 
-local realtype = realtype0
+realtype = realtype0
 type = function(v)
     if isInst(v) then return "userdata" end
     if realtype0(v) == "table" then
@@ -2691,7 +2691,7 @@ type = function(v)
     return realtype(v)
 end
 
-local realtypeof = realtypeof0
+realtypeof = realtypeof0
 typeof = function(v)
     if isInst(v) then return "Instance" end
     if realtype0(v) == "table" then
@@ -2704,7 +2704,7 @@ typeof = function(v)
     return t
 end
 
-local realtostring = tostring
+realtostring = tostring
 tostring = function(v)
     if isInst(v) then
         local ok, n = pcall(function() return v.Name end)
@@ -2716,7 +2716,7 @@ end
 pcall(function()
     if type(game) == "userdata" or type(game) == "table" then end
 end)
-local function ensureName(obj, n)
+function ensureName(obj, n)
     local ok, cur = pcall(function() return obj.Name end)
     if ok and cur == nil then pcall(rawset, obj, "Name", n) end
 end
@@ -2729,12 +2729,12 @@ pcall(function()
     end
 end)
 
-local FAKEC = {}
-local CNAME = {}
+FAKEC = {}
+CNAME = {}
 rawset(env, "__MOCK_FAKEC", FAKEC)
 rawset(env, "__MOCK_CNAME", CNAME)
 if type(getrenv) == "function" then FAKEC[getrenv] = true; CNAME[getrenv] = "getrenv" end
-local function markFns(t, depth)
+function markFns(t, depth)
     if realtype0(t) ~= "table" or depth < 0 then return end
     for _, v in next, t do
         if realtype0(v) == "function" then
@@ -2759,7 +2759,7 @@ for _, n in ipairs({"Vector3", "Vector2", "CFrame", "UDim", "UDim2", "Color3", "
     pcall(function() markFns((getfenv(0))[n], 2) end)
 end
 
-local realisc, realisl = iscclosure, islclosure
+realisc, realisl = iscclosure, islclosure
 iscclosure = function(f)
     if realtype0(f) == "function" and FAKEC[f] then return true end
     return realisc(f)
@@ -2791,7 +2791,7 @@ pcall(function()
     rawset(game, "CreatorType", "User")
 end)
 
-local sigHost = rawget(_G, "__signal_factory")
+sigHost = rawget(_G, "__signal_factory")
 if type(sigHost) ~= "function" then
     sigHost = function()
         local s = {}
@@ -2821,7 +2821,7 @@ pcall(function()
     end
 end)
 
-local function nowSec() return VCLOCK.t end
+function nowSec() return VCLOCK.t end
 pcall(function()
     if rawget(env, "time") == nil then rawset(env, "time", nowSec) end
     if rawget(env, "tick") == nil then rawset(env, "tick", function() return 1790000000 + VCLOCK.t end) end
@@ -2829,10 +2829,10 @@ pcall(function()
     if rawget(env, "gcinfo") == nil then rawset(env, "gcinfo", function() return 100 end) end
 end)
 
-local DELTA_KEYS = {"DELTA_VERSION_NUM","Delta","DeltaSignal","Drawing","Duration","LuaStateProxy","RakNet","Raknet","Regex","Signal","Stopwatch","WebSocket","_G","appendfile","base64","base64_decode","base64_encode","base64decode","base64encode","bit","cache","cansignalreplicate","checkcaller","checkclosure","checkparallel","clear_teleport_queue","cleardrawcache","clearqueue_on_teleport","clearqueueonteleport","clearteleportqueue","clonefunc","clonefunction","cloneref","clonereference","compareinstances","consoleclear","consolecreate","consoledestroy","consoleinput","consoleprint","consolesettitle","create_comm_channel","crypt","debug","decompile","deletefolder","delfile","delfolder","detour_function","detourfunction","dofile","dumpbytecode","dumpstring","filtergc","fireclickdetector","fireproximityprompt","firesignal","firetouchinterest","get_actors","get_callback_value","get_comm_channel","get_current_actor","get_deleted_actors","get_destroyed_actors","get_fps_cap","get_hidden_gui","get_hidden_properties","get_nil_instances","get_original_thread","get_properties","get_renderstepped_list","get_signal_cons","get_thread_context","get_thread_identity","getactors","getactorstates","getallactors","getallthreads","getbspval","getcallbackmember","getcallbackvalue","getcallingscript","getcallstack","getcbvalue","getconnectionfunction","getconnections","getconnectionthread","getconstant","getconstants","getcurrentactor","getcustomasset","getdeletedactors","getdestroyedactors","getexecutorname","getfenv","getfflag","getfpscap","getfunctionbytecode","getfunctionhash","getgamestate","getgc","getgenv","gethiddenproperties","gethiddenproperty","gethiddenprops","gethui","gethwid","getidentity","getinfo","getinstancecache","getinstances","getloadedmodules","getluastate","getmenv","getmousepos","getnamecallmethod","getnilinstances","getobjects","getpcd","getpcdprop","getproperties","getprops","getproto","getprotos","getproximitypromptduration","getrawmetatable","getreg","getrenderproperty","getrenderstepcallbacks","getrendersteppedlist","getrenv","getrunningscripts","getscriptbytecode","getscriptclosure","getscriptfromthread","getscriptfunction","getscripthash","getscripts","getscriptsthatrun","getscriptthread","getsenv","getsignalarguments","getsignalargumentsinfo","getsignalwhitelist","getsimulationradius","getstack","getthreadcontext","getthreadidentity","getupvalue","getupvalues","glooperror","hookfunc","hookfunction","hookmetamethod","hookproto","http","http_request","httpget","httppost","identifyexecutor","is_c_closure","is_delta_closure","is_executor_closure","is_function_hooked","is_l_closure","is_our_closure","iscclosure","isconnectionenabled","iscustomcclosure","isdeltafunction","isexecutorclosure","isexecutorthread","isfile","isfolder","isfunctionhooked","isgameactive","isgamescriptconnection","ishooked","islclosure","isluaconnection","isnetworkowner","isnewcclosure","isourclosure","isourthread","isparallel","isprotohooked","isrbxactive","isreadonly","isrenderobj","isscriptable","isvalidlevel","iswaitingconnection","iswindowactive","iswritable","keyclick","keypress","keyrelease","keytap","listfiles","loadfile","loadstring","lz4_compress","lz4_decompress","lz4compress","lz4decompress","make_readonly","make_writeable","makefolder","makereadonly","makewritable","messagebox","mouse1click","mouse1press","mouse1release","mouse2click","mouse2press","mouse2release","mousemoveabs","mousemoverel","mousescroll","newcclosure","newlclosure","oth","pibble","queue_on_teleport","queueonteleport","raknet","rconsoleclear","rconsolecreate","rconsoledestroy","rconsoleerr","rconsolehide","rconsoleinfo","rconsoleinput","rconsolename","rconsoleprint","rconsolesettitle","rconsoleshow","rconsolewarn","readbinarystring","readbinarystringpropertyvalue","readbspval","readfile","replaceclosure","replacefunc","replacefunction","replicatesignal","request","restoreclosure","restorefunc","restorefunction","restoreproto","rnet","run_on_actor","runonactor","server","set_clipboard","set_fps_cap","set_hidden_property","set_raw_metatable","set_rbx_clipboard","set_thread_context","set_thread_identity","setclipboard","setconnectionenabled","setconstant","setfflag","setfpscap","sethiddenprop","sethiddenproperty","setidentity","setnamecallmethod","setproximitypromptduration","setrawmetatable","setrbxclipboard","setreadonly","setrenderproperty","setscriptable","setsimulationradius","setstack","setstackhidden","setthreadcontext","setthreadidentity","setupvalue","shared","toclipboard","validlevel","websocket","writefile","zstd_compress","zstd_decompress","zstdcompress","zstddecompress"}
+DELTA_KEYS = {"DELTA_VERSION_NUM","Delta","DeltaSignal","Drawing","Duration","LuaStateProxy","RakNet","Raknet","Regex","Signal","Stopwatch","WebSocket","_G","appendfile","base64","base64_decode","base64_encode","base64decode","base64encode","bit","cache","cansignalreplicate","checkcaller","checkclosure","checkparallel","clear_teleport_queue","cleardrawcache","clearqueue_on_teleport","clearqueueonteleport","clearteleportqueue","clonefunc","clonefunction","cloneref","clonereference","compareinstances","consoleclear","consolecreate","consoledestroy","consoleinput","consoleprint","consolesettitle","create_comm_channel","crypt","debug","decompile","deletefolder","delfile","delfolder","detour_function","detourfunction","dofile","dumpbytecode","dumpstring","filtergc","fireclickdetector","fireproximityprompt","firesignal","firetouchinterest","get_actors","get_callback_value","get_comm_channel","get_current_actor","get_deleted_actors","get_destroyed_actors","get_fps_cap","get_hidden_gui","get_hidden_properties","get_nil_instances","get_original_thread","get_properties","get_renderstepped_list","get_signal_cons","get_thread_context","get_thread_identity","getactors","getactorstates","getallactors","getallthreads","getbspval","getcallbackmember","getcallbackvalue","getcallingscript","getcallstack","getcbvalue","getconnectionfunction","getconnections","getconnectionthread","getconstant","getconstants","getcurrentactor","getcustomasset","getdeletedactors","getdestroyedactors","getexecutorname","getfenv","getfflag","getfpscap","getfunctionbytecode","getfunctionhash","getgamestate","getgc","getgenv","gethiddenproperties","gethiddenproperty","gethiddenprops","gethui","gethwid","getidentity","getinfo","getinstancecache","getinstances","getloadedmodules","getluastate","getmenv","getmousepos","getnamecallmethod","getnilinstances","getobjects","getpcd","getpcdprop","getproperties","getprops","getproto","getprotos","getproximitypromptduration","getrawmetatable","getreg","getrenderproperty","getrenderstepcallbacks","getrendersteppedlist","getrenv","getrunningscripts","getscriptbytecode","getscriptclosure","getscriptfromthread","getscriptfunction","getscripthash","getscripts","getscriptsthatrun","getscriptthread","getsenv","getsignalarguments","getsignalargumentsinfo","getsignalwhitelist","getsimulationradius","getstack","getthreadcontext","getthreadidentity","getupvalue","getupvalues","glooperror","hookfunc","hookfunction","hookmetamethod","hookproto","http","http_request","httpget","httppost","identifyexecutor","is_c_closure","is_delta_closure","is_executor_closure","is_function_hooked","is_l_closure","is_our_closure","iscclosure","isconnectionenabled","iscustomcclosure","isdeltafunction","isexecutorclosure","isexecutorthread","isfile","isfolder","isfunctionhooked","isgameactive","isgamescriptconnection","ishooked","islclosure","isluaconnection","isnetworkowner","isnewcclosure","isourclosure","isourthread","isparallel","isprotohooked","isrbxactive","isreadonly","isrenderobj","isscriptable","isvalidlevel","iswaitingconnection","iswindowactive","iswritable","keyclick","keypress","keyrelease","keytap","listfiles","loadfile","loadstring","lz4_compress","lz4_decompress","lz4compress","lz4decompress","make_readonly","make_writeable","makefolder","makereadonly","makewritable","messagebox","mouse1click","mouse1press","mouse1release","mouse2click","mouse2press","mouse2release","mousemoveabs","mousemoverel","mousescroll","newcclosure","newlclosure","oth","pibble","queue_on_teleport","queueonteleport","raknet","rconsoleclear","rconsolecreate","rconsoledestroy","rconsoleerr","rconsolehide","rconsoleinfo","rconsoleinput","rconsolename","rconsoleprint","rconsolesettitle","rconsoleshow","rconsolewarn","readbinarystring","readbinarystringpropertyvalue","readbspval","readfile","replaceclosure","replacefunc","replacefunction","replicatesignal","request","restoreclosure","restorefunc","restorefunction","restoreproto","rnet","run_on_actor","runonactor","server","set_clipboard","set_fps_cap","set_hidden_property","set_raw_metatable","set_rbx_clipboard","set_thread_context","set_thread_identity","setclipboard","setconnectionenabled","setconstant","setfflag","setfpscap","sethiddenprop","sethiddenproperty","setidentity","setnamecallmethod","setproximitypromptduration","setrawmetatable","setrbxclipboard","setreadonly","setrenderproperty","setscriptable","setsimulationradius","setstack","setstackhidden","setthreadcontext","setthreadidentity","setupvalue","shared","toclipboard","validlevel","websocket","writefile","zstd_compress","zstd_decompress","zstdcompress","zstddecompress"}
 
-local function stubFn() return nil end
-local GENVD = {}
+function stubFn() return nil end
+GENVD = {}
 for _, k in ipairs(DELTA_KEYS) do
     local v = nil
     local ok, got = pcall(function() return (getfenv(0))[k] end)
@@ -2845,7 +2845,7 @@ end
 for _, k in ipairs({ "bit32", "buffer", "string", "table", "math", "os", "debug", "coroutine", "utf8", "type", "typeof", "tostring", "tonumber", "print", "warn", "error", "pcall", "xpcall", "assert", "pairs", "ipairs", "next", "select", "rawget", "rawset", "rawequal", "rawlen", "setmetatable", "getmetatable", "unpack", "require", "game", "workspace", "script" }) do
     if GENVD[k] == nil then GENVD[k] = env[k] end
 end
-local realGenv = getgenv
+realGenv = getgenv
 
 for k, v in pairs(env) do
     if rawget(GENVD, k) == nil then rawset(GENVD, k, v) end
@@ -2885,11 +2885,11 @@ else
     end
 end
 
-local K311 = {"DELTA_VERSION_NUM","Delta","DeltaSignal","Drawing","Duration","LuaStateProxy","RakNet","Raknet","Regex","Signal","Stopwatch","WebSocket","_G","appendfile","base64","base64_decode","base64_encode","base64decode","base64encode","bit","cache","cansignalreplicate","checkcaller","checkclosure","checkparallel","clear_teleport_queue","cleardrawcache","clearqueue_on_teleport","clearqueueonteleport","clearteleportqueue","clonefunc","clonefunction","cloneref","clonereference","comparefunction","comparefunctions","compareinstances","consoleclear","consolecreate","consoledestroy","consoleinput","consoleprint","consolesettitle","create_comm_channel","createcommchannel","crypt","debug","decompile","deletefolder","delfile","delfolder","detour_function","detourfunction","dofile","dumpbytecode","dumpstring","filtergc","fireclickdetector","fireproximityprompt","firesignal","firetouchinterest","get_actor_threads","get_actors","get_callback_value","get_comm_channel","get_current_actor","get_deleted_actors","get_destroyed_actors","get_fps_cap","get_hidden_gui","get_hidden_properties","get_nil_instances","get_original_thread","get_properties","get_renderstepped_list","get_signal_cons","get_thread_context","get_thread_identity","getactors","getactorstates","getactorthreads","getallactors","getallthreads","getbspval","getcallbackmember","getcallbackvalue","getcallingscript","getcallstack","getcbvalue","getcommchannel","getconnectionfunction","getconnections","getconnectionthread","getconstant","getconstants","getcurrentactor","getcustomasset","getdeletedactors","getdestroyedactors","getexecutorname","getfenv","getfflag","getfilesize","getfpscap","getfunctionbytecode","getfunctionhash","getgamestate","getgc","getgenv","gethiddenproperties","gethiddenproperty","gethiddenprops","gethui","gethwid","getidentity","getinfo","getinstancecache","getinstances","getloadedmodules","getluastate","getmenv","getmetafield","getmodules","getmousepos","getnamecallmethod","getnilinstances","getobjects","getpcd","getpcdprop","getproperties","getprops","getproto","getprotos","getproximitypromptduration","getrawmetatable","getreg","getrenderproperty","getrenderstepcallbacks","getrendersteppedlist","getrenv","getrunningscripts","getscriptbytecode","getscriptclosure","getscriptfromthread","getscriptfunction","getscripthash","getscripts","getscriptsthatrun","getscriptthread","getsenv","getsignalarguments","getsignalargumentsinfo","getsignalwhitelist","getsimulationradius","getstack","gettenv","getthreadcontext","getthreadidentity","getupvalue","getupvalues","glooperror","hasmetafield","hasmetatable","hookfunc","hookfunction","hookmetamethod","hookproto","http","http_request","httpget","httppost","identifyexecutor","is_c_closure","is_delta_closure","is_executor_closure","is_function_hooked","is_l_closure","is_our_closure","iscclosure","isconnectionenabled","iscorescript","iscustomcclosure","isdeltafunction","isexecutorclosure","isexecutorthread","isfile","isfolder","isfunctionhooked","isgameactive","isgamescriptconnection","ishooked","islclosure","isluaconnection","isnetworkowner","isnewcclosure","isourclosure","isourthread","isparallel","isprotohooked","isrbxactive","isreadonly","isrenderobj","isscriptable","isvalidlevel","iswaitingconnection","iswindowactive","iswritable","keyclick","keypress","keyrelease","keytap","listfiles","loadfile","loadstring","lz4_compress","lz4_decompress","lz4compress","lz4decompress","make_readonly","make_writeable","makefolder","makereadonly","makewritable","makewriteable","messagebox","mouse1click","mouse1press","mouse1release","mouse2click","mouse2press","mouse2release","mousemoveabs","mousemoverel","mousescroll","movefile","newcclosure","newlclosure","oth","pibble","queue_on_teleport","queueonteleport","raknet","rconsoleclear","rconsolecreate","rconsoledestroy","rconsoleerr","rconsolehide","rconsoleinfo","rconsoleinput","rconsolename","rconsoleprint","rconsolesettitle","rconsoleshow","rconsolewarn","readbinarystring","readbinarystringpropertyvalue","readbspval","readfile","renamefile","replaceclosure","replacefunc","replacefunction","replicatesignal","request","restoreclosure","restorefunc","restorefunction","restoreproto","rnet","run_on_actor","runonactor","saveinstance","server","set_clipboard","set_fps_cap","set_hidden_property","set_raw_metatable","set_rbx_clipboard","set_thread_context","set_thread_identity","setclipboard","setconnectionenabled","setconstant","setfflag","setfpscap","sethiddenprop","sethiddenproperty","setidentity","setnamecallmethod","setproximitypromptduration","setrawmetatable","setrbxclipboard","setreadonly","setrenderproperty","setscriptable","setsimulationradius","setstack","setstackhidden","setthreadcontext","setthreadidentity","setupvalue","shared","toclipboard","validlevel","websocket","writecustomasset","writefile","zstd_compress","zstd_decompress","zstdcompress","zstddecompress"}
+K311 = {"DELTA_VERSION_NUM","Delta","DeltaSignal","Drawing","Duration","LuaStateProxy","RakNet","Raknet","Regex","Signal","Stopwatch","WebSocket","_G","appendfile","base64","base64_decode","base64_encode","base64decode","base64encode","bit","cache","cansignalreplicate","checkcaller","checkclosure","checkparallel","clear_teleport_queue","cleardrawcache","clearqueue_on_teleport","clearqueueonteleport","clearteleportqueue","clonefunc","clonefunction","cloneref","clonereference","comparefunction","comparefunctions","compareinstances","consoleclear","consolecreate","consoledestroy","consoleinput","consoleprint","consolesettitle","create_comm_channel","createcommchannel","crypt","debug","decompile","deletefolder","delfile","delfolder","detour_function","detourfunction","dofile","dumpbytecode","dumpstring","filtergc","fireclickdetector","fireproximityprompt","firesignal","firetouchinterest","get_actor_threads","get_actors","get_callback_value","get_comm_channel","get_current_actor","get_deleted_actors","get_destroyed_actors","get_fps_cap","get_hidden_gui","get_hidden_properties","get_nil_instances","get_original_thread","get_properties","get_renderstepped_list","get_signal_cons","get_thread_context","get_thread_identity","getactors","getactorstates","getactorthreads","getallactors","getallthreads","getbspval","getcallbackmember","getcallbackvalue","getcallingscript","getcallstack","getcbvalue","getcommchannel","getconnectionfunction","getconnections","getconnectionthread","getconstant","getconstants","getcurrentactor","getcustomasset","getdeletedactors","getdestroyedactors","getexecutorname","getfenv","getfflag","getfilesize","getfpscap","getfunctionbytecode","getfunctionhash","getgamestate","getgc","getgenv","gethiddenproperties","gethiddenproperty","gethiddenprops","gethui","gethwid","getidentity","getinfo","getinstancecache","getinstances","getloadedmodules","getluastate","getmenv","getmetafield","getmodules","getmousepos","getnamecallmethod","getnilinstances","getobjects","getpcd","getpcdprop","getproperties","getprops","getproto","getprotos","getproximitypromptduration","getrawmetatable","getreg","getrenderproperty","getrenderstepcallbacks","getrendersteppedlist","getrenv","getrunningscripts","getscriptbytecode","getscriptclosure","getscriptfromthread","getscriptfunction","getscripthash","getscripts","getscriptsthatrun","getscriptthread","getsenv","getsignalarguments","getsignalargumentsinfo","getsignalwhitelist","getsimulationradius","getstack","gettenv","getthreadcontext","getthreadidentity","getupvalue","getupvalues","glooperror","hasmetafield","hasmetatable","hookfunc","hookfunction","hookmetamethod","hookproto","http","http_request","httpget","httppost","identifyexecutor","is_c_closure","is_delta_closure","is_executor_closure","is_function_hooked","is_l_closure","is_our_closure","iscclosure","isconnectionenabled","iscorescript","iscustomcclosure","isdeltafunction","isexecutorclosure","isexecutorthread","isfile","isfolder","isfunctionhooked","isgameactive","isgamescriptconnection","ishooked","islclosure","isluaconnection","isnetworkowner","isnewcclosure","isourclosure","isourthread","isparallel","isprotohooked","isrbxactive","isreadonly","isrenderobj","isscriptable","isvalidlevel","iswaitingconnection","iswindowactive","iswritable","keyclick","keypress","keyrelease","keytap","listfiles","loadfile","loadstring","lz4_compress","lz4_decompress","lz4compress","lz4decompress","make_readonly","make_writeable","makefolder","makereadonly","makewritable","makewriteable","messagebox","mouse1click","mouse1press","mouse1release","mouse2click","mouse2press","mouse2release","mousemoveabs","mousemoverel","mousescroll","movefile","newcclosure","newlclosure","oth","pibble","queue_on_teleport","queueonteleport","raknet","rconsoleclear","rconsolecreate","rconsoledestroy","rconsoleerr","rconsolehide","rconsoleinfo","rconsoleinput","rconsolename","rconsoleprint","rconsolesettitle","rconsoleshow","rconsolewarn","readbinarystring","readbinarystringpropertyvalue","readbspval","readfile","renamefile","replaceclosure","replacefunc","replacefunction","replicatesignal","request","restoreclosure","restorefunc","restorefunction","restoreproto","rnet","run_on_actor","runonactor","saveinstance","server","set_clipboard","set_fps_cap","set_hidden_property","set_raw_metatable","set_rbx_clipboard","set_thread_context","set_thread_identity","setclipboard","setconnectionenabled","setconstant","setfflag","setfpscap","sethiddenprop","sethiddenproperty","setidentity","setnamecallmethod","setproximitypromptduration","setrawmetatable","setrbxclipboard","setreadonly","setrenderproperty","setscriptable","setsimulationradius","setstack","setstackhidden","setthreadcontext","setthreadidentity","setupvalue","shared","toclipboard","validlevel","websocket","writecustomasset","writefile","zstd_compress","zstd_decompress","zstdcompress","zstddecompress"}
 for _, k in ipairs(K311) do
     if GENVD[k] == nil then GENVD[k] = stubFn end
 end
-local OBJN = {"Drawing","Regex","Signal","Stopwatch","WebSocket","RakNet","Raknet","DeltaSignal","LuaStateProxy","Duration","Delta","cache","bit","crypt","base64","oth","pibble","rnet","server","http","_G","shared","debug"}
+OBJN = {"Drawing","Regex","Signal","Stopwatch","WebSocket","RakNet","Raknet","DeltaSignal","LuaStateProxy","Duration","Delta","cache","bit","crypt","base64","oth","pibble","rnet","server","http","_G","shared","debug"}
 for _, k in ipairs(OBJN) do
     local v = GENVD[k]
     if realtype0(v) ~= "table" then GENVD[k] = {} end
@@ -2904,17 +2904,17 @@ pcall(function() identifyexecutor = GENVD.identifyexecutor end)
 for _, n in ipairs(PENDING_LOCK) do
     pcall(lockTable, rawget(G0, n) or env[n], n)
 end
-local P2DFB = buffer.create(4)
-local function p2df32(x)
+P2DFB = buffer.create(4)
+function p2df32(x)
   buffer.writef32(P2DFB, 0, x)
   return buffer.readf32(P2DFB, 0)
 end
 
-local function p2dResolve(u, W, H)
+function p2dResolve(u, W, H)
   return p2df32(p2df32(u[1] * W) + u[2]), p2df32(p2df32(u[3] * H) + u[4])
 end
 
-local function p2dCoeffs(s)
+function p2dCoeffs(s)
   local n = #s // 2
   local x0, y0 = s[1], s[2]
   local c = { n = n, x0 = x0, y0 = y0 }
@@ -2935,7 +2935,7 @@ local function p2dCoeffs(s)
   return c
 end
 
-local function p2dEval(c, u)
+function p2dEval(c, u)
   if c.n == 2 then
     return p2df32(c.x0 + p2df32(c.c1x * u)), p2df32(c.y0 + p2df32(c.c1y * u))
   elseif c.n == 3 then
@@ -2947,7 +2947,7 @@ local function p2dEval(c, u)
     p2df32(c.y0 + p2df32(p2df32(c.c1y + p2df32(iy * u)) * u))
 end
 
-local function p2dTangent(c, u)
+function p2dTangent(c, u)
   if c.n == 2 then return c.c1x, c.c1y end
   if c.n == 3 then
     local k = p2df32(u * 2)
@@ -2958,12 +2958,12 @@ local function p2dTangent(c, u)
     p2df32(c.c1y + p2df32(u * p2df32(p2df32(c.c2y * 2) + p2df32(c.c3y * k))))
 end
 
-local function p2dDist(ax, ay, bx, by)
+function p2dDist(ax, ay, bx, by)
   local dx, dy = p2df32(bx - ax), p2df32(by - ay)
   return p2df32(math.sqrt(p2df32(p2df32(dx * dx) + p2df32(dy * dy))))
 end
 
-local function p2dEval0(c, u)
+function p2dEval0(c, u)
   if c.n == 2 then
     return p2df32(c.c1x * u), p2df32(c.c1y * u)
   elseif c.n == 3 then
@@ -2973,9 +2973,9 @@ local function p2dEval0(c, u)
   return p2df32(p2df32(c.c1x + p2df32(ix * u)) * u), p2df32(p2df32(c.c1y + p2df32(iy * u)) * u)
 end
 
-local P2DTOL = p2df32(1e-5)
+P2DTOL = p2df32(1e-5)
 
-local function p2dSeglen(c)
+function p2dSeglen(c)
   local function rec(t0, t1, x0, y0, x1, y1, depth)
     local tm = p2df32(p2df32(t0 + t1) * 0.5)
     local xm, ym = p2dEval0(c, tm)
@@ -2989,9 +2989,9 @@ local function p2dSeglen(c)
   return rec(0, 1, x0, y0, x1, y1, 0)
 end
 
-local P2DSIXTH = p2df32(1 / 6)
+P2DSIXTH = p2df32(1 / 6)
 
-local function p2dArcU(c, s)
+function p2dArcU(c, s)
   local d2x, d2y = p2df32(c.c2x * 2), p2df32(c.c2y * 2)
   local d3x, d3y
   if c.n == 4 then d3x, d3y = p2df32(c.c3x * 3), p2df32(c.c3y * 3) end
@@ -3017,7 +3017,7 @@ local function p2dArcU(c, s)
   return u
 end
 
-local function p2dSegments(cps, W, H)
+function p2dSegments(cps, W, H)
   local pts = {}
   for i, cp in ipairs(cps) do
     local px, py = p2dResolve(cp[1], W, H)
@@ -3041,7 +3041,7 @@ local function p2dSegments(cps, W, H)
   return segs
 end
 
-local function p2dLength(segs)
+function p2dLength(segs)
   local t = 0
   for _, c in ipairs(segs) do
     c.len = c.len or p2dSeglen(c)
@@ -3050,7 +3050,7 @@ local function p2dLength(segs)
   return t
 end
 
-local function p2dLocate(segs, t)
+function p2dLocate(segs, t)
   t = p2df32(t)
   if t < 0 then t = 0 elseif t > 1 then t = 1 end
   local n = #segs
@@ -3059,7 +3059,7 @@ local function p2dLocate(segs, t)
   return segs[k + 1], p2df32(x - k)
 end
 
-local function p2dLocateArc(segs, t)
+function p2dLocateArc(segs, t)
   t = p2df32(t)
   if t < 0 then t = 0 elseif t > 1 then t = 1 end
   local L = p2dLength(segs)
@@ -3074,7 +3074,7 @@ local function p2dLocateArc(segs, t)
   return segs[1], 0
 end
 
-local U2MT = {}
+U2MT = {}
 U2MT.__typename = "UDim2"
 U2MT.__index = function(self, k)
   if k == "X" then return { Scale = self[1], Offset = self[2] } end
@@ -3088,7 +3088,7 @@ U2MT.__tostring = function(self)
     .. string.format("%.17g", self[1]) .. ", " .. string.format("%.17g", self[2]) .. "}, {"
     .. string.format("%.17g", self[3]) .. ", " .. string.format("%.17g", self[4]) .. "}"
 end
-local function u2new(a, b, c, d)
+function u2new(a, b, c, d)
   return setmetatable({ tonumber(a) or 0, tonumber(b) or 0, tonumber(c) or 0, tonumber(d) or 0 }, U2MT)
 end
 UDim2 = {
@@ -3097,12 +3097,12 @@ UDim2 = {
   fromOffset = function(x, y) return u2new(0, x, 0, y) end,
 }
 
-local CP = {
+CP = {
   Position = u2new(0, 0, 0, 0),
   LeftTangent = u2new(0, 0, 0, 0),
   RightTangent = u2new(0, 0, 0, 0),
 }
-local CPMT = {}
+CPMT = {}
 CPMT.__typename = "Path2DControlPoint"
 CPMT.__tostring = function() return "Path2DControlPoint" end
 CPMT.__index = function(self, k) return rawget(self, k) end
@@ -3116,7 +3116,7 @@ Path2DControlPoint = {
   end,
 }
 
-local function p2dFrameWH(path)
+function p2dFrameWH(path)
   local parent = rawget(path, "Parent")
   local sz = parent and rawget(parent, "Size")
   if type(sz) ~= "table" then return nil end
@@ -3124,7 +3124,7 @@ local function p2dFrameWH(path)
   return sz[2], sz[4]
 end
 
-local function p2dCpsOf(path)
+function p2dCpsOf(path)
   local points = rawget(path, "_p2dPoints")
   if type(points) ~= "table" then return nil end
   local cps = {}
@@ -3136,7 +3136,7 @@ local function p2dCpsOf(path)
   return cps
 end
 
-local function p2dState(path)
+function p2dState(path)
   local cps = p2dCpsOf(path)
   if not cps then error("Attempting to use Path2D with invalid control points", 2) end
   local W, H = p2dFrameWH(path)
@@ -3146,7 +3146,7 @@ local function p2dState(path)
   return segs, W, H
 end
 
-local function p2dAttr()
+function p2dAttr()
   local handlers = {}
   local sig = {}
   sig.Connect = function(_, fn)
@@ -3163,7 +3163,7 @@ local function p2dAttr()
   return sig
 end
 
-local function p2dAuto(obj)
+function p2dAuto(obj)
   if obj == nil then return obj end
   local mt = getmetatable(obj)
   local newmt = {}
@@ -3184,7 +3184,7 @@ local function p2dAuto(obj)
   return obj
 end
 
-local OldInstanceNew = Instance.new
+OldInstanceNew = Instance.new
 Instance.new = function(cls, parent)
   local inst = OldInstanceNew(cls, parent)
   inst.AttributeChanged = p2dAttr()
@@ -3250,7 +3250,7 @@ if workspace ~= nil then
   workspace.AttributeChanged = workspace.AttributeChanged or p2dAttr()
 end
 
-local C3MT = {}
+C3MT = {}
 C3MT.__typename = "Color3"
 C3MT.__index = function(self, k)
   if k == "R" then return self[1] end
@@ -3270,12 +3270,12 @@ end
 C3MT.__eq = function(a, b)
   return a[1] == b[1] and a[2] == b[2] and a[3] == b[3]
 end
-local function c3clamp(v)
+function c3clamp(v)
   v = tonumber(v) or 0
   if v < 0 then return 0 elseif v > 1 then return 1 end
   return v
 end
-local function c3new(r, g, b)
+function c3new(r, g, b)
   return setmetatable({ c3clamp(r), c3clamp(g), c3clamp(b) }, C3MT)
 end
 Color3 = {
@@ -3286,7 +3286,7 @@ Color3 = {
   toHSV = function(self) return self[1], self[2], self[3] end,
 }
 
-local function p2dStub(name)
+function p2dStub(name)
   local o = { Name = name or "Stub", ClassName = "Instance", Parent = nil }
   o.WaitForChild = function(self, n) return p2dStub(n) end
   o.FindFirstChild = function(self, n) return p2dStub(n) end
@@ -3320,7 +3320,7 @@ if players ~= nil then
   if rawget(players, "PlayerRemoving") == nil then players.PlayerRemoving = p2dAttr() end
 end
 
-local function p2dDecorate(o)
+function p2dDecorate(o)
   if o == nil then return o end
   if getmetatable(o) == nil then p2dAuto(o) end
   if rawget(o, "WaitForChild") == nil then o.WaitForChild = function(self, n) return p2dStub(n) end end
@@ -3348,14 +3348,14 @@ end
 if workspace ~= nil then p2dDecorate(workspace) end
 if players ~= nil then p2dDecorate(players) end
 
-local function p2dHash32(s)
+function p2dHash32(s)
   local h = 2166136261 % 4294967291
   for i = 1, #s do
     h = (h * 131 + string.byte(s, i)) % 4294967291
   end
   return h
 end
-local p2dHwidBase = "MOCK-HOST|" .. tostring(game and game.PlaceId or 0) .. "|" .. tostring(game and game.JobId or "")
+p2dHwidBase = "MOCK-HOST|" .. tostring(game and game.PlaceId or 0) .. "|" .. tostring(game and game.JobId or "")
 gethwid = function()
   local a = p2dHash32(p2dHwidBase)
   local b = p2dHash32(p2dHwidBase .. "|salt")
@@ -3400,7 +3400,7 @@ end
 
 -- full client environment
 if not getgenv().__CORE_ENV_READY then
-local CAP = {
+CAP = {
   t0 = os.clock(), virtual = VCLOCK.t,
   logs = {}, instances = {}, remotes = {}, tasks = {}, ui = {}, errors = {},
   globals = {}, touched = {}, stats = {instances = 0, remotes = 0, tasks = 0, errors = 0},
@@ -3411,13 +3411,13 @@ CAP.genvBefore = {}
 for k, v in pairs(getgenv()) do CAP.genvBefore[k] = v end
 CAP.t0 = os.clock()
 
-local function slog(fmt, ...)
+function slog(fmt, ...)
   local s = string.format(fmt, ...)
   CAP.logs[#CAP.logs + 1] = s
   return s
 end
 
-local function mockPathOf(s)
+function mockPathOf(s)
   local parts = {}
   local x = s
   while x do
@@ -3427,8 +3427,8 @@ local function mockPathOf(s)
   return table.concat(parts, ".")
 end
 
-local function pack(...) return table.pack(...) end
-local function argstr(args)
+function pack(...) return table.pack(...) end
+function argstr(args)
   local out = {}
   for i = 1, (args.n or #args) do
     local v = args[i]
@@ -3442,13 +3442,13 @@ local function argstr(args)
   end
   return table.concat(out, ", ")
 end
-local function safeInfo(f)
+function safeInfo(f)
   local ok, a, b, c = pcall(debug.info, f, "sln")
   if ok then return a, b, c end
   return "?", 0, "?"
 end
 
-local Signal = {}
+Signal = {}
 Signal.__index = Signal
 function Signal.new(name, owner)
   return setmetatable({ name = name, owner = owner, handlers = {} }, Signal)
@@ -3483,11 +3483,11 @@ function Signal:Fire(...)
   end
 end
 
-local IMT = {}
+IMT = {}
 IMT.__typename = "Instance"
 IMT.__tostring = function(self) return self.Name or self.ClassName or "Instance" end
-local adaptiveCreate
-local function adaptiveClassName(n)
+adaptiveCreate = nil
+function adaptiveClassName(n)
   local l = string.lower(tostring(n or ""))
   if string.find(l, "event", 1, true) or string.find(l, "remote", 1, true) then
     if string.find(l, "function", 1, true) or string.find(l, "invoke", 1, true) then
@@ -3630,7 +3630,7 @@ IMT.__index = function(self, k)
   end
   return nil
 end
-local function mockGethuiName()
+function mockGethuiName()
   local t = {}
   for i = 1, 16 do
     local b = math.random(1, 31)
@@ -3665,7 +3665,7 @@ function IMT:_signal(name)
   return s
 end
 
-local function newInstance(cls, parent)
+function newInstance(cls, parent)
   local o = setmetatable({
     ClassName = cls, Name = cls, Parent = nil, _children = {}, _attrs = {}, _signals = {},
   }, IMT)
@@ -3812,8 +3812,8 @@ adaptiveCreate = function(s, n, rec)
 end
 rawset(Instance, "new", newInstance)
 
-local cf0 = CFrame.new()
-local cfmt = getmetatable(cf0)
+cf0 = CFrame.new()
+cfmt = getmetatable(cf0)
 if cfmt then
   rawset(cfmt, "__mul", function(a, b) return a end)
   rawset(cfmt, "__add", function(a, b) return a end)
@@ -3821,14 +3821,14 @@ end
 rawset(CFrame, "fromEulerAnglesYXZ", CFrame.new)
 rawset(CFrame, "fromEulerAnglesXYZ", CFrame.new)
 
-local SVC = {}
-local function service(cls, name)
+SVC = {}
+function service(cls, name)
   local s = newInstance(cls, nil)
   s.Name = name
   SVC[name] = s
   return s
 end
-local SERVICE_NAMES = {
+SERVICE_NAMES = {
     "AccountService", "AchievementService", "ActivityHistoryEventService", "AdService", "AnalyticsService", "AnimatedImageService", "AnimationClipProvider", "AnimationFromVideoCreatorService",
     "AnimationFromVideoCreatorStudioService", "AnnotationsService", "AppAgeSignalsService", "AppLifecycleObserverService", "AppRatingPromptService", "AppStorageService", "AppUpdateService", "AssetCounterService",
     "AssetDeliveryProxy", "AssetImportService", "AssetManagerService", "AssetQualityService", "AssetService", "AudioFocusService", "AuroraScriptService", "AuroraService",
@@ -3877,10 +3877,10 @@ local SERVICE_NAMES = {
     "WrapContentProvider",
 }
 
-local SERVICE_SET = {}
+SERVICE_SET = {}
 for _, n in ipairs(SERVICE_NAMES) do SERVICE_SET[n] = true end
 
-local function mockDataStore()
+function mockDataStore()
     local ds = {}
     function ds:GetAsync() return nil end
     function ds:SetAsync() return true end
@@ -3897,7 +3897,7 @@ local function mockDataStore()
     return ds
 end
 
-local function jsonEscape(s)
+function jsonEscape(s)
     return (s:gsub('[%c"\\]', function(c)
         if c == '"' then return '\\"' end
         if c == "\\" then return "\\\\" end
@@ -3908,7 +3908,7 @@ local function jsonEscape(s)
     end))
 end
 
-local function jsonEncodeValue(v)
+function jsonEncodeValue(v)
     local t = type(v)
     if t == "nil" then return "null" end
     if t == "boolean" then return v and "true" or "false" end
@@ -3934,7 +3934,7 @@ local function jsonEncodeValue(v)
     return "[" .. table.concat(parts, ",") .. "]"
 end
 
-local function mockHttp()
+function mockHttp()
     local h = {}
     function h:GetAsync(url) return "" end
     function h:PostAsync(url, body) return "" end
@@ -3964,7 +3964,7 @@ local function mockHttp()
     return h
 end
 
-local function decorateService(s, name)
+function decorateService(s, name)
     s.ClassName = name
     s.Name = name
     if name == "DataStoreService" then
@@ -4089,18 +4089,18 @@ local function decorateService(s, name)
     return s
 end
 
-local function serviceFor(name)
+function serviceFor(name)
     if SVC[name] then return SVC[name] end
     local s = service(SERVICE_SET[name] and name or "Instance", name)
     return decorateService(s, name)
 end
 
-local players = service("Players", "Players")
-local rs = service("ReplicatedStorage", "ReplicatedStorage")
+players = service("Players", "Players")
+rs = service("ReplicatedStorage", "ReplicatedStorage")
 rawset(rs, "__adaptive", true)
-local run = service("RunService", "RunService")
-local uis = service("UserInputService", "UserInputService")
-local tween = service("TweenService", "TweenService")
+run = service("RunService", "RunService")
+uis = service("UserInputService", "UserInputService")
+tween = service("TweenService", "TweenService")
 rawset(tween, "GetValue", function(_, alpha, style, direction)
   alpha = tonumber(alpha) or 0
   if alpha <= 0 then return 0 end
@@ -4118,9 +4118,9 @@ rawset(tween, "GetValue", function(_, alpha, style, direction)
   if sname:find("Sine") then return 1 - math.cos(alpha * math.pi / 2) end
   return alpha
 end)
-local vim = service("VirtualInputManager", "VirtualInputManager")
-local coregui = service("CoreGui", "CoreGui")
-local gethuiFolder = newInstance("Folder", coregui)
+vim = service("VirtualInputManager", "VirtualInputManager")
+coregui = service("CoreGui", "CoreGui")
+gethuiFolder = newInstance("Folder", coregui)
 rawset(gethuiFolder, "__gethui", true)
 gethuiFolder.Name = "9f2c7a1b4d6e8f03"
 gethui = function() return gethuiFolder end
@@ -4129,17 +4129,17 @@ if getgenv then
   getgenv().gethui = gethui
   getgenv().get_hidden_gui = get_hidden_gui
 end
-local ws = service("Workspace", "Workspace")
+ws = service("Workspace", "Workspace")
 rawset(ws, "__adaptive", true)
-local function sharedIsA(s, c) return c == "Instance" or c == s.ClassName end
+function sharedIsA(s, c) return c == "Instance" or c == s.ClassName end
 game.IsA = sharedIsA
 ws.IsA = sharedIsA
-local replicatedFirst = service("ReplicatedFirst", "ReplicatedFirst")
+replicatedFirst = service("ReplicatedFirst", "ReplicatedFirst")
 
 replicatedFirst.IsFinishedReplicating = function() return true end
 replicatedFirst.RemoveDefaultLoadingScreen = function() end
 replicatedFirst.FinishedReplicating = Signal.new("FinishedReplicating", replicatedFirst)
-local loadingScreen = newInstance("ScreenGui", replicatedFirst)
+loadingScreen = newInstance("ScreenGui", replicatedFirst)
 loadingScreen.Name = "LoadingScreen"
 loadingScreen.Enabled = false
 loadingScreen.IgnoreGuiInset = true
@@ -4226,26 +4226,26 @@ vim.SendKeyEvent = function(self, down, key, ...)
   CAP.logs[#CAP.logs + 1] = string.format("VIM key=%s down=%s", tostring(key and key.Name or key), tostring(down))
 end
 
-local rEvents = newInstance("Folder", rs); rEvents.Name = "rEvents"
-local equipPet = newInstance("RemoteEvent", rEvents); equipPet.Name = "equipPetEvent"
-local rebirthRemote = newInstance("RemoteFunction", rEvents); rebirthRemote.Name = "rebirthRemote"
-local consumeBoost = newInstance("RemoteEvent", rEvents); consumeBoost.Name = "consumeBoostEvent"
-local giftRemote = newInstance("RemoteFunction", rEvents); giftRemote.Name = "giftRemote"
-local openWheel = newInstance("RemoteFunction", rEvents); openWheel.Name = "openFortuneWheelRemote"
+rEvents = newInstance("Folder", rs); rEvents.Name = "rEvents"
+equipPet = newInstance("RemoteEvent", rEvents); equipPet.Name = "equipPetEvent"
+rebirthRemote = newInstance("RemoteFunction", rEvents); rebirthRemote.Name = "rebirthRemote"
+consumeBoost = newInstance("RemoteEvent", rEvents); consumeBoost.Name = "consumeBoostEvent"
+giftRemote = newInstance("RemoteFunction", rEvents); giftRemote.Name = "giftRemote"
+openWheel = newInstance("RemoteFunction", rEvents); openWheel.Name = "openFortuneWheelRemote"
 
-local rsAssets = newInstance("Folder", rs); rsAssets.Name = "Assets"
-local rsModules = newInstance("Folder", rs); rsModules.Name = "Modules"
+rsAssets = newInstance("Folder", rs); rsAssets.Name = "Assets"
+rsModules = newInstance("Folder", rs); rsModules.Name = "Modules"
 rawset(rsModules, "__adaptive", true)
-local rsPackages = newInstance("Folder", rs); rsPackages.Name = "Packages"
-local rsRemotes = newInstance("Folder", rs); rsRemotes.Name = "Remotes"
-local rsConfig = newInstance("Folder", rs); rsConfig.Name = "Configuration"
-local shared = newInstance("Folder", rs); shared.Name = "Shared"
-local sharedConfig = newInstance("ModuleScript", shared); sharedConfig.Name = "GameConfig"
+rsPackages = newInstance("Folder", rs); rsPackages.Name = "Packages"
+rsRemotes = newInstance("Folder", rs); rsRemotes.Name = "Remotes"
+rsConfig = newInstance("Folder", rs); rsConfig.Name = "Configuration"
+shared = newInstance("Folder", rs); shared.Name = "Shared"
+sharedConfig = newInstance("ModuleScript", shared); sharedConfig.Name = "GameConfig"
 sharedConfig.Source = "-- mock GameConfig"
 rs.shared = { catalogs = { fortuneWheelChances = { ["Fortune Wheel"] = 1 } } }
 rs:SetAttribute("MockService", true)
 
-local lp = newInstance("Player", players)
+lp = newInstance("Player", players)
 lp.Name = "WasKKalTeam"
 lp.UserId = 123456789
 lp.MembershipType = Enum.MembershipType.Premium
@@ -4266,29 +4266,29 @@ lp.GetNetworkPing = function() return 0 end
 lp.GetLatency = function() return 0 end
 lp.GetJoinData = function() return { PlaceId = 6929018183, UserId = 123456789, AccountAge = 365 } end
 localplayer = lp
-local playerGui = newInstance("PlayerGui", lp); playerGui.Name = "PlayerGui"; lp.PlayerGui = playerGui
+playerGui = newInstance("PlayerGui", lp); playerGui.Name = "PlayerGui"; lp.PlayerGui = playerGui
 rawset(playerGui, "__adaptive", true)
-local leaderstats = newInstance("Folder", lp); leaderstats.Name = "leaderstats"
-local rebirths = newInstance("NumberValue", leaderstats); rebirths.Name = "Rebirths"; rebirths.Value = 0
-local strength = newInstance("NumberValue", leaderstats); strength.Name = "Strength"; strength.Value = 10000
-local durability = newInstance("NumberValue", lp); durability.Name = "Durability"; durability.Value = 100
+leaderstats = newInstance("Folder", lp); leaderstats.Name = "leaderstats"
+rebirths = newInstance("NumberValue", leaderstats); rebirths.Name = "Rebirths"; rebirths.Value = 0
+strength = newInstance("NumberValue", leaderstats); strength.Name = "Strength"; strength.Value = 10000
+durability = newInstance("NumberValue", lp); durability.Name = "Durability"; durability.Value = 100
 lp.leaderstats = leaderstats
-local pets = newInstance("Folder", lp); pets.Name = "petsFolder"
-local consumables = newInstance("Folder", lp); consumables.Name = "consumablesFolder"
-local gamepasses = newInstance("Folder", lp); gamepasses.Name = "ownedGamepasses"
+pets = newInstance("Folder", lp); pets.Name = "petsFolder"
+consumables = newInstance("Folder", lp); consumables.Name = "consumablesFolder"
+gamepasses = newInstance("Folder", lp); gamepasses.Name = "ownedGamepasses"
 for _, n in ipairs({ "+2 Pet Slots", "+3 Pet Slots" }) do local g = newInstance("Folder", gamepasses); g.Name = n end
-local quests = newInstance("Folder", lp); quests.Name = "Quests"; lp.Quests = quests
-local completed = newInstance("Folder", quests); completed.Name = "completedQuests"
+quests = newInstance("Folder", lp); quests.Name = "Quests"; lp.Quests = quests
+completed = newInstance("Folder", quests); completed.Name = "completedQuests"
 for _, n in ipairs({ "Zero Degrees Training", "Industrial Gains" }) do
   local q = newInstance("Folder", completed); q.Name = n
   local q3 = newInstance("BoolValue", q); q3.Name = "3"; q3.Value = true
 end
-local muscle = newInstance("RemoteEvent", lp); muscle.Name = "muscleEvent"
-local backpack = newInstance("Backpack", lp); backpack.Name = "Backpack"; lp.Backpack = backpack
-local punch = newInstance("Tool", backpack); punch.Name = "Punch"
-local punchNum = newInstance("NumberValue", punch); punchNum.Name = "Hit"; punchNum.Value = 1
+muscle = newInstance("RemoteEvent", lp); muscle.Name = "muscleEvent"
+backpack = newInstance("Backpack", lp); backpack.Name = "Backpack"; lp.Backpack = backpack
+punch = newInstance("Tool", backpack); punch.Name = "Punch"
+punchNum = newInstance("NumberValue", punch); punchNum.Name = "Hit"; punchNum.Value = 1
 
-local petNames = { "Inferno Drake", "Omega Overlord", "Zeus Spark", "Mythic Boss Pet", "Powercore Hound", "Inferno Unicorn", "Rainbow Golem", "Atlas Titan" }
+petNames = { "Inferno Drake", "Omega Overlord", "Zeus Spark", "Mythic Boss Pet", "Powercore Hound", "Inferno Unicorn", "Rainbow Golem", "Atlas Titan" }
 for i, n in ipairs(petNames) do
   local f = newInstance("Folder", pets); f.Name = "Pets" .. i
   local p = newInstance("Model", f); p.Name = n
@@ -4300,18 +4300,18 @@ for _, n in ipairs({ "Protein Bar", "Energy Bar", "TOUGH Bar", "Protein Shake", 
   local c = newInstance("Model", consumables); c.Name = n
 end
 
-local char = newInstance("Model", workspace); char.Name = "WasKKalTeam"
-local hrp = newInstance("Part", char); hrp.Name = "HumanoidRootPart"; hrp.Position = Vector3.new(0, 50, 0); hrp.CFrame = CFrame.new(0, 50, 0); hrp.CanTouch = true
-local hum = newInstance("Humanoid", char); hum.Name = "Humanoid"; hum.Health = 100; hum.MaxHealth = 100
-local animator = newInstance("Animator", hum); animator.Name = "Animator"
-local left = newInstance("Part", char); left.Name = "LeftHand"; left.CanTouch = true
-local right = newInstance("Part", char); right.Name = "RightHand"; right.CanTouch = true
-local head = newInstance("Part", char); head.Name = "Head"; head.CanTouch = true; head.Size = Vector3.new(2, 1, 1)
-local upper = newInstance("Part", char); upper.Name = "UpperTorso"; upper.CanTouch = true
-local lower = newInstance("Part", char); lower.Name = "LowerTorso"; lower.CanTouch = true
-local lfoot = newInstance("Part", char); lfoot.Name = "LeftFoot"; lfoot.CanTouch = true
-local rfoot = newInstance("Part", char); rfoot.Name = "RightFoot"; rfoot.CanTouch = true
-local body = newInstance("LocalScript", char); body.Name = "bodyMovementScript"
+char = newInstance("Model", workspace); char.Name = "WasKKalTeam"
+hrp = newInstance("Part", char); hrp.Name = "HumanoidRootPart"; hrp.Position = Vector3.new(0, 50, 0); hrp.CFrame = CFrame.new(0, 50, 0); hrp.CanTouch = true
+hum = newInstance("Humanoid", char); hum.Name = "Humanoid"; hum.Health = 100; hum.MaxHealth = 100
+animator = newInstance("Animator", hum); animator.Name = "Animator"
+left = newInstance("Part", char); left.Name = "LeftHand"; left.CanTouch = true
+right = newInstance("Part", char); right.Name = "RightHand"; right.CanTouch = true
+head = newInstance("Part", char); head.Name = "Head"; head.CanTouch = true; head.Size = Vector3.new(2, 1, 1)
+upper = newInstance("Part", char); upper.Name = "UpperTorso"; upper.CanTouch = true
+lower = newInstance("Part", char); lower.Name = "LowerTorso"; lower.CanTouch = true
+lfoot = newInstance("Part", char); lfoot.Name = "LeftFoot"; lfoot.CanTouch = true
+rfoot = newInstance("Part", char); rfoot.Name = "RightFoot"; rfoot.CanTouch = true
+body = newInstance("LocalScript", char); body.Name = "bodyMovementScript"
 char.PrimaryPart = hrp
 hum.WalkSpeed = 16
 hum.JumpPower = 50
@@ -4332,7 +4332,7 @@ lp.Character = char
 char.Parent = workspace
 rawset(char, "__adaptive", true)
 
-local others = {}
+others = {}
 for i, n in ipairs({ "Noob1", "Noob2" }) do
   local p = newInstance("Player", players); p.Name = n; p.UserId = 9000 + i
   p.IsFriendsWith = function() return false end
@@ -4348,8 +4348,8 @@ players.LocalPlayer = lp
 players.PlayerAdded = players:_signal("PlayerAdded")
 players.PlayerRemoving = players:_signal("PlayerRemoving")
 
-local events = newInstance("Folder", ws); events.Name = "Events"
-local arena = newInstance("Folder", events); arena.Name = "BossArena"
+events = newInstance("Folder", ws); events.Name = "Events"
+arena = newInstance("Folder", events); arena.Name = "BossArena"
 for i = 1, 6 do
   local n = i == 6 and "BossRainbow" or ("Boss" .. i)
   local bf = newInstance("Folder", arena); bf.Name = n
@@ -4357,17 +4357,17 @@ for i = 1, 6 do
   local hp = newInstance("NumberValue", stats); hp.Name = "Health"; hp.Value = 100
   local b = newInstance("Model", bf); b.Name = "Boss"; b.Position = Vector3.new(0, 55, -1250 + i * 5)
 end
-local machines = newInstance("Folder", ws); machines.Name = "machinesFolder"
-local bench = newInstance("Model", machines); bench.Name = "Bench Press"
-local seat = newInstance("Part", bench); seat.Name = "interactSeat"; seat.CanTouch = true
-local chest = newInstance("Model", ws); chest.Name = "BossChest"
-local chestPart = newInstance("Part", chest); chestPart.Name = "ChestPart"; chestPart.CanTouch = true; chestPart.Transparency = 0
-local prompt = newInstance("ProximityPrompt", chestPart); prompt.Name = "Prompt"; prompt.Enabled = true
-local click = newInstance("ClickDetector", chestPart); click.Name = "Click"
+machines = newInstance("Folder", ws); machines.Name = "machinesFolder"
+bench = newInstance("Model", machines); bench.Name = "Bench Press"
+seat = newInstance("Part", bench); seat.Name = "interactSeat"; seat.CanTouch = true
+chest = newInstance("Model", ws); chest.Name = "BossChest"
+chestPart = newInstance("Part", chest); chestPart.Name = "ChestPart"; chestPart.CanTouch = true; chestPart.Transparency = 0
+prompt = newInstance("ProximityPrompt", chestPart); prompt.Name = "Prompt"; prompt.Enabled = true
+click = newInstance("ClickDetector", chestPart); click.Name = "Click"
 
 ws.Gravity = 196.2
 ws.GetServerTimeNow = function() return VCLOCK.t end
-local camera = newInstance("Camera", ws); camera.Name = "CurrentCamera"; camera.CameraSubject = hum; camera.CameraType = Enum.CameraType.Custom
+camera = newInstance("Camera", ws); camera.Name = "CurrentCamera"; camera.CameraSubject = hum; camera.CameraType = Enum.CameraType.Custom
 camera.FieldOfView = 70
 camera.Focus = CFrame.new(Vector3.new(0, 50, 0))
 camera.CFrame = CFrame.new(Vector3.new(0, 50, 10))
@@ -4393,7 +4393,7 @@ ws.FindPartOnRayWithWhitelist = function() return nil end
 ws.GetPartBoundsInBox = function() return {} end
 ws.GetPartBoundsInRadius = function() return {} end
 ws.GetPartsInPart = function() return {} end
-local terrain = newInstance("Terrain", ws); terrain.Name = "Terrain"
+terrain = newInstance("Terrain", ws); terrain.Name = "Terrain"
 terrain.WaterColor = Color3.fromRGB(12, 90, 180)
 terrain.WaterTransparency = 0.1
 terrain.WaterWaveSize = 0
@@ -4410,10 +4410,10 @@ terrain.Clear = function() end
 terrain.SetMaterial = function() end
 ws.Terrain = terrain
 
-local screen = newInstance("ScreenGui", coregui); screen.Name = "TmgRoot"
+screen = newInstance("ScreenGui", coregui); screen.Name = "TmgRoot"
 
-local oldSpawn = task.spawn
-local oldDelay = task.delay
+oldSpawn = task.spawn
+oldDelay = task.delay
 rawset(task, "spawn", function(f, ...)
   if type(f) == "function" then
     local s, l, n = safeInfo(f)
@@ -4431,7 +4431,7 @@ rawset(task, "delay", function(t, f, ...)
   return oldDelay(t, f, ...)
 end)
 
-local realClock = os.clock
+realClock = os.clock
 pcall(setreadonly, os, false)
 pcall(rawset, os, "clock", function()
   if VCLOCK.callRate > 0 then
@@ -4454,7 +4454,7 @@ getgenv().__CORE_ENV = {
   remotes = { equipPet = equipPet, rebirth = rebirthRemote, consumeBoost = consumeBoost, gift = giftRemote, openWheel = openWheel },
   capture = CAP, slog = slog,
 }
-local function markAdaptiveTree(x)
+function markAdaptiveTree(x)
   if type(x) ~= "table" then return end
   rawset(x, "__adaptive", true)
   for _, c in ipairs(rawget(x, "_children") or {}) do markAdaptiveTree(c) end
@@ -4466,10 +4466,10 @@ markAdaptiveTree(playerGui)
 
 -- Luraph anti-tamper: legitimate decoder writes full 32-bit words sequentially.
 -- Scattered single-byte writes into a large buffer are tamper and must be undone.
-local __lastBufOff = -1
-local __bufUndo = {}
-local __tamperCount = 0
-local function __guardBufferWrite(orig)
+__lastBufOff = -1
+__bufUndo = {}
+__tamperCount = 0
+function __guardBufferWrite(orig)
   return function(buf, off, v)
     if rawget(getgenv(), "__MOCK_DISABLE_BUF_GUARD") then return orig(buf, off, v) end
     local len = buffer.len(buf)
@@ -4492,8 +4492,8 @@ local function __guardBufferWrite(orig)
     return orig(buf, off, v)
   end
 end
-local __realWriteU32 = buffer.writeu32
-local __realWriteI32 = buffer.writei32
+__realWriteU32 = buffer.writeu32
+__realWriteI32 = buffer.writei32
 buffer.writeu32 = __guardBufferWrite(__realWriteU32)
 buffer.writei32 = __guardBufferWrite(__realWriteI32)
 
