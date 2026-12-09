@@ -215,6 +215,142 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			return LastPayload;
 		}
 
+		// 解码器：每轮现拼的「handler 表 + 二分派发状态机」（形态照 15.2，细节每次不同）。
+		// 状态号、每 handler 的分支数（2~3）、分支先后、二分树切点、条件写法都在这里随机。
+		private static string BuildPayloadDecoder(int seedLen, Random r)
+		{
+			string S = seedLen.ToString();
+			string mk = "(" + MaskA + "*n+" + MaskB + ")%256";
+			string mc = MaskC.ToString();
+
+			bool splitB85 = r.Next(2) == 0;      // base85 是否拆成「算一块」+「吐 4 字节」两态
+
+			var seq = new List<(string name, string body, string cond, string tru, string fls)>();
+			void Add(string n, string b, string c = null, string t = null, string f = null) => seq.Add((n, b, c, t, f));
+
+			Add("split", "T[2]=Sub(T[1],1," + S + ")T[1]=Sub(T[1]," + (seedLen + 1) + ")T[3]={}");
+			Add("pool", "local k=T[3] for i=33,126 do if i~=34 and i~=39 and i~=63 and i~=91 and i~=92 and i~=93 then k[#k+1]=Char(i) end end");
+			Add("hash", "local u=0 for i=1,#T[2] do u=(u*31+Byte(T[2],i))%2147483647 end if u==0 then u=1 end T[7]=u T[8]=#T[3]");
+			Add("shuf", "local i=T[8] if i>1 then local u=T[7] local a=math.floor(u/127773) local l=u-a*127773 u=16807*l-2836*a if u<0 then u=u+2147483647 end T[7]=u local x=u%i+1 local k=T[3] local t=k[i] k[i]=k[x] k[x]=t T[8]=i-1 end", "i>1", "shuf");
+			Add("alpha", "local c=Concat(T[3],'',1,85)local V={}for i=0,84 do local x=(i+1)%85 V[Sub(c,x+1,x+1)]=i end T[4]=c T[5]=V");
+			Add("wm", "local W=" + PayloadWatermarkLua + " local p=string.find(T[1],'" + PayloadMask + "',1,true) if p then local b=T[1] b=Sub(b,1,p-1)..W..Sub(b,p+6) T[1]=Sub(b,1,p-1)..Sub(b,p+#W) end");
+			Add("b85i", "T[6]={};T[15]=1;T[16]=0");
+			string emitTail = "local n=T[16] for h=3,0,-1 do n=n+1 T[6][n]=Char(Xor8(Xor8(math.floor(v/256^h)%256," + mk + ")," + mc + "))end T[16]=n";
+
+			if (splitB85)
+				Add("b85c", "local B=T[1] local i=T[15] local go=i<=#B if go then local v=0 for h=i,i+4 do v=v*85+T[5][Sub(B,h,h)] end T[15]=i+5 T[17]=v end", "go", "b85e", "len");
+			else
+				Add("b85c", "local B=T[1] local i=T[15] local go=i<=#B local v=0 if go then for h=i,i+4 do v=v*85+T[5][Sub(B,h,h)] end T[15]=i+5 " + emitTail + " end", "go", "b85c", "len");
+			if (splitB85)
+				Add("b85e", "local v=T[17] " + emitTail);
+			Add("len", "local q=Concat(T[6])local n=Byte(q,1)*16777216+Byte(q,2)*65536+Byte(q,3)*256+Byte(q,4)T[6]=Sub(q,5,n+4)");
+			Add("dic", "local g={}for i=0,255 do g[i]=Char(i)end T[10]=g T[11]='' T[12]=256 T[13]={} T[14]=1");
+			Add("first", "local q=T[6] local i=T[14] local l=Byte(q,i)i=i+1 local m=0 for h=i,i+l-1 do m=m*256+Byte(q,h)end i=i+l T[14]=i local c=Char(m)T[11]=c T[13][1]=c");
+			Add("loop", "local q=T[6] local i=T[14] local go2=i<#q if go2 then local l=Byte(q,i)i=i+1 local m=0 for h=i,i+l-1 do m=m*256+Byte(q,h)end i=i+l T[14]=i local g=T[10] local c=T[11] local d if g[m]then d=g[m]else d=c..Sub(c,1,1)end g[T[12]]=c..Sub(d,1,1)T[13][#T[13]+1]=d T[11]=d T[12]=T[12]+1 end", "go2", "loop");
+			Add("done", "T[9]=Concat(T[13])");
+
+			// 随机的「合并相邻线性步骤」：0~2 次，合并后分支数、状态总数随之变化
+			int merges = r.Next(0, 3);
+			for (int k = 0; k < merges; k++)
+			{
+				var cand = new List<int>();
+				for (int i = 0; i < seq.Count - 1; i++)
+					if (seq[i].cond == null && seq[i + 1].cond == null
+						&& seq[i].name != "b85e" && seq[i + 1].name != "b85c")
+						cand.Add(i);
+				if (cand.Count == 0) break;
+
+				int pick = cand[r.Next(cand.Count)];
+				var a = seq[pick];
+				var b = seq[pick + 1];
+				seq[pick] = (a.name, a.body + " " + b.body, null, null, null);
+				seq.RemoveAt(pick + 1);
+			}
+
+			// 状态号：从随机起点开始、步长随机递增（不连续、也不按顺序好看）
+			List<int> id = new List<int>();
+			int cur = r.Next(3, 40);
+			foreach (var _ in seq) { id.Add(cur); cur += r.Next(1, 9); }
+
+			var idx = new Dictionary<string, int>();
+			for (int i = 0; i < seq.Count; i++) idx[seq[i].name] = i;
+
+			string IdOf(string name) => idx.ContainsKey(name) ? id[idx[name]].ToString() : "nil";
+
+			// handler 分组：每组 2~3 个步骤，所以每个 handler 一定有 2~3 个分支
+			var groups = new List<List<int>>();
+			int pos = 0;
+			while (pos < seq.Count)
+			{
+				int left = seq.Count - pos;
+				int take = left == 3 ? 3 : (r.Next(2) == 0 ? 2 : 3);
+				if (take > left) take = left;
+				if (left - take == 1) take = left == 1 ? 1 : 2;   // 不留 1 个的尾巴
+				groups.Add(Enumerable.Range(pos, take).ToList());
+				pos += take;
+			}
+
+			StringBuilder sb = new StringBuilder();
+			sb.Append("local PayFn={};local PaySt={};");
+
+			foreach (var g in groups)
+			{
+				sb.Append("PayFn[").Append(id[g[0]]).Append("]=function(j,s,T)");
+				for (int gi = 0; gi < g.Count; gi++)
+				{
+					var st = seq[g[gi]];
+					bool last = gi == g.Count - 1;
+					if (gi == 0)
+						sb.Append("if s<=").Append(id[g[gi]]).Append(" then ");
+					else if (last)
+						sb.Append(" else ");
+					else
+						sb.Append(" elseif s<=").Append(id[g[gi]]).Append(" then ");
+
+					sb.Append(st.body).Append(' ');
+
+					int self = g[gi];
+					int next = self + 1 < seq.Count ? self + 1 : -1;
+					if (st.cond != null)
+					{
+						string tru = st.tru == st.name ? id[self].ToString() : IdOf(st.tru);
+						string fal = st.fls != null ? IdOf(st.fls) : (next >= 0 ? id[next].ToString() : "nil");
+						sb.Append("if ").Append(st.cond).Append(" then return ").Append(tru)
+						  .Append(" else return ").Append(fal).Append(" end");
+					}
+					else if (st.name == "b85e")
+						sb.Append("return ").Append(IdOf("b85c"));
+					else if (next >= 0)
+						sb.Append("return ").Append(id[next]);
+					else
+						sb.Append("return nil");
+				}
+				sb.Append(" end end;");
+			}
+
+			// 二分派发树：切点、左右顺序都随机
+			string Node(int lo, int hi)
+			{
+				if (lo == hi)
+					return "s=PayFn[" + id[groups[lo][0]] + "](PayFn,s,PaySt)";
+
+				int cut = lo + r.Next(hi - lo);          // 左半边是 lo..cut
+				string l = Node(lo, cut);
+				string rr = Node(cut + 1, hi);
+				int th = id[groups[cut][groups[cut].Count - 1]];
+
+				if (r.Next(2) == 0)
+					return "if s<=" + th + " then " + l + " else " + rr + " end";
+				return "if s>" + th + " then " + rr + " else " + l + " end";
+			}
+
+			sb.Append("local function PayRun(b)PaySt[1]=b local s=").Append(id[0])
+			  .Append(" while s do ").Append(Node(0, groups.Count - 1))
+			  .Append(" end return PaySt[9],PaySt[2] end;");
+
+			return sb.ToString();
+		}
+
 		public List<OpMutated> GenerateMutations(List<VOpcode> opcodes)
 		{
 			Random r = new Random();
@@ -670,47 +806,8 @@ local GSub    = string.gsub;";
 					+ "local XorTab={}for a=0,15 do for b=0,15 do local r,m,p,q=0,1,a,b for k=0,3 do local x,y=p%2,q%2 if x~=y then r=r+m end p=(p-x)/2 q=(q-y)/2 m=m*2 end XorTab[a*16+b]=r end end;"
 					+ "local function Xor8(a,b)local ah=(a-a%16)/16 local bh=(b-b%16)/16 return XorTab[ah*16+bh]*16+XorTab[(a%16)*16+(b%16)] end;"
 
-					// ---- handler 表（数字键，跟 15.2 一样随手挑的号）----
-					+ "local PayFn={};local PaySt={};"
-
-					// 17 / 18：切魔数头 + 建可打印字符池
-					+ "PayFn[17]=function(j,s,T)if s<=17 then T[2]=Sub(T[1],1," + SeedLength + ")T[1]=Sub(T[1]," + (SeedLength + 1) + ")T[3]={}return 18 else "
-					+ "local k=T[3]for i=33,126 do if i~=34 and i~=39 and i~=63 and i~=91 and i~=92 and i~=93 then k[#k+1]=Char(i)end end "
-					+ "local u=0 for i=1,#T[2] do u=(u*31+Byte(T[2],i))%2147483647 end if u==0 then u=1 end T[7]=u return 29 end end;"
-
-					// 29 / 30：Park–Miller 洗牌 + 正反字母表
-					+ "PayFn[29]=function(j,s,T)if s<=29 then local u=T[7]local k=T[3]"
-					+ "local function nx()local a=math.floor(u/127773)local l=u-a*127773 u=16807*l-2836*a if u<0 then u=u+2147483647 end return u end "
-					+ "for i=#k,2,-1 do local x=nx()%(i)+1 local t=k[i]k[i]=k[x]k[x]=t end return 30 else "
-					+ "local c=Concat(T[3],'',1,85)local V={}for i=0,84 do local x=(i+1)%85 V[Sub(c,x+1,x+1)]=i end T[4]=c T[5]=V return 41 end end;"
-
-					// 41 / 42：水印换回 + base85 还原（就地解仿射掩码）
-					+ "PayFn[41]=function(j,s,T)if s<=41 then local W=" + PayloadWatermarkLua + " local p=string.find(T[1],'" + PayloadMask + "',1,true)"
-					+ "if p then local b=T[1]b=Sub(b,1,p-1)..W..Sub(b,p+6)T[1]=Sub(b,1,p-1)..Sub(b,p+#W)end return 42 else "
-					+ "local b=T[1]local V=T[5]local t={}local n=0 local i=1 while i<=#b do local v=0 for h=i,i+4 do v=v*85+V[Sub(b,h,h)]end i=i+5 "
-					+ "for h=3,0,-1 do n=n+1 t[n]=Char(Xor8(Xor8(math.floor(v/256^h)%256," + mk + ")," + mc + "))end end T[6]=t return 53 end end;"
-
-					// 53 / 54：取长度 + LZW 字典初始化
-					+ "PayFn[53]=function(j,s,T)if s<=53 then local q=Concat(T[6])local n=Byte(q,1)*16777216+Byte(q,2)*65536+Byte(q,3)*256+Byte(q,4)"
-					+ "T[6]=Sub(q,5,n+4)return 54 else local g={}for i=0,255 do g[i]=Char(i)end T[10]=g T[11]='' T[12]=256 T[13]={} T[14]=1 return 66 end end;"
-
-					// 66 / 67：第一个 LZW 码 + 主体循环
-					+ "PayFn[66]=function(j,s,T)if s<=66 then local q=T[6]local i=T[14]local l=Byte(q,i)i=i+1 local m=0"
-					+ "for h=i,i+l-1 do m=m*256+Byte(q,h)end i=i+l T[14]=i local c=Char(m)T[11]=c T[13][1]=c return 67 else "
-					+ "local q=T[6]local i=T[14]if i>=#q then return 78 end local l=Byte(q,i)i=i+1 local m=0"
-					+ "for h=i,i+l-1 do m=m*256+Byte(q,h)end i=i+l T[14]=i local g=T[10]local c=T[11]local d "
-					+ "if g[m]then d=g[m]else d=c..Sub(c,1,1)end g[T[12]]=c..Sub(d,1,1)"
-					+ "T[13][#T[13]+1]=d T[11]=d T[12]=T[12]+1 return 67 end end;"
-
-					// 78：收尾
-					+ "PayFn[78]=function(j,s,T)T[9]=Concat(T[13])return nil end;"
-
-					// ---- 二分派发（照 15.2 的 if s<=… 嵌套树），叶子只调一个 handler ----
-					+ "local function PayRun(b)PaySt[1]=b local s=17 while s do "
-					+ "if s<=30 then if s<=18 then s=PayFn[17](PayFn,s,PaySt)else s=PayFn[29](PayFn,s,PaySt)end "
-					+ "else if s<=54 then if s<=42 then s=PayFn[41](PayFn,s,PaySt)else s=PayFn[53](PayFn,s,PaySt)end "
-					+ "else if s<=67 then s=PayFn[66](PayFn,s,PaySt)else s=PayFn[78](PayFn,s,PaySt)end end end end "
-					+ "return PaySt[9],PaySt[2] end;";
+					// handler 表与派发树每轮重新生成（状态号、分组、切点都随机，见 BuildPayloadDecoder）
+					+ BuildPayloadDecoder(SeedLength, mr);
 
 				vm += "local ByteString,PaySeed=PayRun([==[" + CompressedToString(Compress(bs)) + "]==]);\n";
 			}

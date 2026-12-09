@@ -180,9 +180,26 @@ namespace IronBrew2.Obfuscator
 
 		// 名字池：先 15.2 顺序里的单字母，再同一个顺序加后缀 I 的两个字母（jI,oI,wI,EI,…），
 		// 实在不够才用两个字母的其它组合。**最长两个字符**，不会出现 xIII 那种三级后缀。
+		// 每轮把名字顺序洗一遍：形态不变（单字母 → 单字母+I → 两字母，最长两个字符），
+		// 但具体哪几个名字落到哪些变量上，每次构建都不一样。
+		private static string[] ShuffledOrder()
+		{
+			string[] a = (string[])Order.Clone();
+			Random r = new Random();
+
+			for (int i = a.Length - 1; i > 0; i--)
+			{
+				int j = r.Next(i + 1);
+				string t = a[i]; a[i] = a[j]; a[j] = t;
+			}
+
+			return a;
+		}
+
 		private static List<string> BuildPool(HashSet<string> banned)
 		{
 			List<string> pool = new List<string>();
+			string[] Order = ShuffledOrder();
 
 			foreach (string n in Order)
 				if (n != "j" && !banned.Contains(n)) pool.Add(n);
