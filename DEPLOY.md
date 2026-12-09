@@ -560,10 +560,18 @@ return setmetatable({[87]=function(j,...)local string,table,math,bit,print,getfe
 
 #### 我们怎么做的
 
-1. **库成员真的会被用**：VM 本体第一句把整库从表里取出来当局部变量
-   （`local string,table,math,bit,print,getfenv,setmetatable,select,unpack,tonumber=j[74],j[13],…`），
-   第二层再从这些局部变量派生 `local Byte=string.byte`；handler 里的 `j[k](...)` 轮流引用其余 76 个
-   细成员，**每个数字键至少被取用一次**，不存在“写了却没人读”的槽位。
+1. **库成员真的会被用**，而且只取一层：VM 模板里对 `string.byte` / `table.concat` /
+   `math.floor` / `xpcall` / `bit.bxor` … 的引用，在 `Obfuscator/LibBind.cs` 里被统一换成
+   「从表里取出来的短局部变量」，也就是 Luraph 开头那一句的形状：
+
+   ```lua
+   [123]=function(j,...)local a,b,c,d,e,f,g,h,i,k,l,m,n,o,p,q,r,s,t,u=j[90],j[100],j[114],j[51],j[58],j[41],j[110],j[82],j[62],j[27],j[93],j[29],j[111],j[96],j[72],j[44],j[126],j[92],j[99],j[9]
+   ```
+
+   不再有 `local string,table,math,…=j[…]` 这种中间层，也没有 `local Byte=string.byte` 这样的二次拷贝
+   （纯拷贝的别名声明会被展开合并）。剩下 `local v=g or function()return _ENV end`、
+   `local w=k or l` 这种带 `or` 的兜底，形态和 Luraph 里 `j[66]` 之类取出来直接用是一样的。
+   handler 里的 `j[k](...)` 轮流引用其余成员，**每个数字键至少被取用一次**。
 2. **散着放**：235 个成员整体洗牌后一次性拼进表构造器，库成员与函数成员混排，
    不会再出现“开头一长串 `[n]=库函数`”这种一眼假的布局。
 3. **不是一个大函数**：VM 本体一个（约 35 KB，对应 Luraph 的 `[87]` 38 KB），
@@ -580,9 +588,9 @@ return setmetatable({[87]=function(j,...)local string,table,math,bit,print,getfe
 5. **入口语义不变**：`:字母()` 是方法调用，第一个形参就是表；入口走一圈状态机后返回闭包，
    闭包里才 `j[数字](j)` 跑 VM，所以最外层 `(...)` 有东西可调，被混淆脚本自己的 `return` 原样透传。
 
-实测（`sample/demo.lua`）：产物 97,644 B（改造前旧壳 33,804 B），
+实测（`sample/demo.lua`）：产物约 9.1 万字节（改造前旧壳 33,804 B），
 `luac5.1 -p` 通过，输出与源码逐字相同；回归 `PASS=20 / PASS*=1 / KNOWN=2 / FAIL=0`；
-`bit` 用例产物约 16.4 万字节、`sha` 约 20 万字节，`sha` 墙钟约 3.5 s —— 仍在 Lua 5.1 单函数 47–53 万字节上限之内。
+`bit` 用例产物约 16.5 万字节、`sha` 约 20.4 万字节，`sha` 墙钟约 3.5 s —— 仍在 Lua 5.1 单函数 47–53 万字节上限之内。
 
 ---
 

@@ -24,7 +24,7 @@ namespace IronBrew2.Obfuscator
 			"string", "table", "math", "bit", "print", "getfenv", "setfenv", "setmetatable", "getmetatable",
 			"select", "unpack", "tonumber", "tostring", "type", "next", "pairs", "ipairs", "rawget", "rawset",
 			"rawequal", "pcall", "xpcall", "error", "assert", "require", "loadstring", "load", "dofile",
-			"collectgarbage", "os", "io", "coroutine", "debug", "_ENV", "_G", "self", "arg", "print"
+			"collectgarbage", "os", "io", "coroutine", "debug", "_ENV", "_G", "self", "arg", "j"
 		};
 
 		private enum Kind

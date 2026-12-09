@@ -26,12 +26,6 @@ namespace IronBrew2.Obfuscator
 		private const int NamedFuncs = 138;       // 字母键函数（含入口）
 		private const int KeySpace = 127;         // Luraph 的数字键最大到 127
 
-		// VM 本体需要的整库：作为形参注入，函数体里 string.xxx 之类全是局部变量访问
-		private static readonly string[] WholeLibs =
-		{
-			"string", "table", "math", "bit", "print", "getfenv", "setmetatable", "select", "unpack", "tonumber"
-		};
-
 		// 细粒度库成员池：只挑 Lua 5.1 里确实存在的，保证表里的值都是真函数
 		private static readonly string[] Pool =
 		{
@@ -59,6 +53,16 @@ namespace IronBrew2.Obfuscator
 			"and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in",
 			"local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while"
 		};
+
+		// 纯 Lua 5.1 里 bit / bit32 / buffer 是 nil，直接写 bit.bxor 会在构造表时炸；
+		// 用 (bit or {}).bxor 保住「表里有个成员」这个外形，值可能是 nil。
+		private static string Render(string expr)
+		{
+			if (expr.StartsWith("bit.")) return "(bit or {})." + expr.Substring(4);
+			if (expr.StartsWith("bit32.")) return "(bit32 or {})." + expr.Substring(6);
+			if (expr.StartsWith("buffer.")) return "(buffer or {})." + expr.Substring(7);
+			return expr;
+		}
 
 		private static List<T> Shuffled<T>(List<T> src, Random r)
 		{
@@ -272,12 +276,17 @@ namespace IronBrew2.Obfuscator
 			StringBuilder sb = new StringBuilder(vm.Length + 96000);
 			HashSet<string> used = new HashSet<string>();
 
-			// VM 模板里的局部变量（Byte / Chunk / Deserialize …）在这里改成 a..z / A..Z 的名字，
-			// 不用 darklua 的 rename_variables —— 它局部量超过 53 个就会吐出 a0 / B3 这种带数字的名字
 			if (Environment.GetEnvironmentVariable("IKRX_DUMP_VM_RAW") != null)
 				System.IO.File.WriteAllText("vm_raw.lua", vm);
 
-			vm = Rename.Locals(vm);
+			// VM 里对 string.byte / table.concat / math.floor / xpcall … 的引用，全部改成
+			// 「从表里取出来的短局部变量」，也就是 Luraph 开头那一句：
+			//   local s,X,d,L,…=j[66],j[58],j[83],…
+			List<string> exprs;
+			vm = LibBind.Bind(vm, out exprs);
+
+			if (Environment.GetEnvironmentVariable("IKRX_DUMP_BIND") != null)
+				System.IO.File.WriteAllText("vm_bind.lua", string.Join("|", exprs) + "\n" + vm);
 
 			// ---- 键位分配：1..127 打散 ----
 			List<int> keys = new List<int>();
@@ -285,11 +294,16 @@ namespace IronBrew2.Obfuscator
 			Shuffled(keys, r);
 			int ki = 0;
 
-			// ---- 库成员：10 个整库 + 76 个细成员，全部会被 j[k] 取用 ----
-			Dictionary<string, int> wholeSlot = new Dictionary<string, int>();
-			foreach (string w in WholeLibs) wholeSlot[w] = keys[ki++];
+			// ---- 库成员：VM 真正取用的那些 + 补足到 86 个（都被 handler 的 j[k](...) 引用）----
+			Dictionary<string, int> usedSlot = new Dictionary<string, int>();
+			foreach (string e in exprs) usedSlot[e] = keys[ki++];
 
-			List<string> fine = Shuffled(new List<string>(Pool), r).GetRange(0, LibCount - WholeLibs.Length);
+			HashSet<string> taken = new HashSet<string>(exprs);
+			List<string> pool = Shuffled(new List<string>(Pool), r);
+			List<string> fine = new List<string>();
+			for (int i = 0; i < pool.Count && exprs.Count + fine.Count < LibCount; i++)
+				if (!taken.Contains(pool[i])) fine.Add(pool[i]);
+
 			Dictionary<string, int> fineSlot = new Dictionary<string, int>();
 			foreach (string f in fine) fineSlot[f] = keys[ki++];
 
@@ -297,7 +311,7 @@ namespace IronBrew2.Obfuscator
 			for (int i = 0; i < NumericFuncs; i++) numericKeys.Add(keys[ki++]);
 
 			// 所有库槽位：handler 轮流引用，保证每个成员都“用上”
-			List<int> callSlots = new List<int>(wholeSlot.Values);
+			List<int> callSlots = new List<int>(usedSlot.Values);
 			callSlots.AddRange(fineSlot.Values);
 			Shuffled(callSlots, r);
 			int cursor = 0;
@@ -308,14 +322,10 @@ namespace IronBrew2.Obfuscator
 			List<string> alphaNames = new List<string>();
 			Func<string> AnyMethod = () => alphaNames[r.Next(alphaNames.Count)];
 
-			// VM 本体：第一个形参是表本身，整库从表里取出来当局部变量（darklua 会把它们改名成单字母）
-			StringBuilder giant = new StringBuilder(vm.Length + 512);
-			giant.Append('[').Append(numericKeys[0]).Append("]=function(j,...)local ");
-			giant.Append(string.Join(",", WholeLibs)).Append('=');
-			List<string> wholeRefs = new List<string>();
-			foreach (string w in WholeLibs) wholeRefs.Add("j[" + wholeSlot[w] + "]");
-			giant.Append(string.Join(",", wholeRefs)).Append(';').Append(vm).Append("\nend");
-			members.Add(giant.ToString());
+			// VM 本体：形参 j 就是整张表，开头一句把要用的库成员取成短局部变量
+			string prologue = LibBind.Prologue(exprs, usedSlot);
+			string giantBody = Rename.Locals(prologue + vm);
+			members.Add('[' + numericKeys[0].ToString() + "]=function(j,...)" + giantBody + "\nend");
 
 			for (int i = 1; i < NumericFuncs; i++)
 			{
@@ -342,10 +352,10 @@ namespace IronBrew2.Obfuscator
 			}
 
 			// ---- 库成员也参与洗牌（真实样本里它们散落在任意位置）----
-			foreach (KeyValuePair<string, int> kv in wholeSlot)
-				members.Add("[" + kv.Value + "]=" + kv.Key);
+			foreach (KeyValuePair<string, int> kv in usedSlot)
+				members.Add("[" + kv.Value + "]=" + Render(kv.Key));
 			foreach (KeyValuePair<string, int> kv in fineSlot)
-				members.Add("[" + kv.Value + "]=" + kv.Key);
+				members.Add("[" + kv.Value + "]=" + Render(kv.Key));
 
 			Shuffled(members, r);
 
