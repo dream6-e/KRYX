@@ -768,9 +768,6 @@ end;";
 			
 			ComputeInstrs(_context.HeadChunk);
 			
-			// 死叶子预算：整棵树的假分支总数上限，防止产物无节制膨胀
-			int deadBudget = 16;
-
 			// handler 一律先编译成微码（语义只剩解释器里那一条），编译不了才回落：
 			// 结构体 handler -> 闭包表；带 return 的怪东西 -> 上一轮的塑形
 			string Handler(int idx, bool shape = true)
@@ -798,138 +795,11 @@ end;";
 				return tb + "[" + tbEntries.Count + "]";
 			}
 
-			// 常量一律用十六进制写：大小写、位宽、前导零随机，不出现任何加减乘除
-			string Num(int v)
-			{
-				switch (r.Next(8))
-				{
-					case 0: return "0x" + v.ToString("X");
-					case 1: return "0x" + v.ToString("X4");
-					case 2: return "0x00" + v.ToString("X4");
-					case 3: return "0x" + v.ToString("X6");
-					case 4: return "0x" + v.ToString("x");
-					case 5: return "0x000" + v.ToString("X4");
-					case 6: return v.ToString();
-					default: return "0x" + v.ToString("X");
-				}
-			}
-
-			// 一对不同的随机常量（A > B），代替固定的 0x1 / 0x0，
-			// and/or 取值后再比，既等价又看不出套路
-			void Pair(out int hi, out int lo)
-			{
-				hi = r.Next(1, 65536);
-				do { lo = r.Next(1, 65536); } while (lo == hi);
-				if (lo > hi) { int tmp = hi; hi = lo; lo = tmp; }
-			}
-
-			// 恒假条件：和真条件同一套外形（十六进制、and/or 取值、math、not），
-			// 但互斥比较、max<min、恒假子式这些性质决定了它永远不成立；
-			// 全程不用加减乘除。
-			string Impossible()
-			{
-				int a = r.Next(0, 65536);
-				string A = TH(a);
-				Pair(out int hi, out int lo);
-				string h = Num(hi), l = Num(lo), h2 = Num(hi);
-
-				switch (r.Next(8))
-				{
-					case 0: return $"((Enum<{A}) and ({A}<Enum))";
-					case 1: return $"not ((Enum<={A}) or ({A}<=Enum))";
-					case 2: return $"((Enum>{A}) and (Enum<={A}))";
-					case 3: return $"((Enum~=Enum) and {h} or {l})>{h2}";
-					case 4: return $"(Enum~=Enum) and (Enum<={A})";
-					case 5: return $"math.max(Enum,{A})<math.min(Enum,{A})";
-					case 6: return $"((Enum<={A})==((Enum>{A}) and {h} or {l}))";
-					default: return $"((Enum=={A}) and (Enum~={A}))";
-				}
-			}
-
-			// 真条件：等价于 Enum<=T / Enum>T / Enum==T
+			// 分派树的条件就是一句朴素比较：Enum<=T / Enum>T / Enum==T，
+			// T 从阈值表里取（值来自 payload 字节，静态看不出来）。
 			string Cond(string op, int threshold)
 			{
-				string t1 = TH(threshold);
-				string t2 = t1, t3 = t1;
-				Pair(out int hi, out int lo);
-				string a = Num(hi), a2 = Num(hi), b = Num(lo), b2 = Num(lo);
-
-				if (op == "<=")
-				{
-					switch (r.Next(11))
-					{
-						case 0: return $"((Enum<={t1}) and {a} or {b})=={a2}";
-						case 1: return $"((not (Enum<={t1})) and {a} or {b})<{a2}";
-						case 2: return $"((Enum<={t1}) and Enum or {t2})==Enum";
-						case 3: return $"((Enum<={t1}) and {a} or {b})>{b2}";
-						case 4: return $"math.max(Enum,{t1})=={t2}";
-						case 5: return $"math.min(Enum,{t1})==Enum";
-						case 6: return $"((Enum<={t1}) and (Enum<=Enum)) or (Enum~=Enum)";
-						case 7: return $"not((Enum>{t1}) and ({t2}>={t3}))";
-						case 8: return $"((Enum>{t1}) and {a} or {b})<=((Enum<={t2}) and {a2} or {b2})";
-						case 9: return $"({t1}>=Enum)==((({a})~=({b2})) or (Enum~=Enum))";
-						default: return $"((Enum<={t1}) and {a} or {b})==select(0x1,{a2},{b2})";
-					}
-				}
-
-				if (op == ">")
-				{
-					switch (r.Next(8))
-					{
-						case 0: return $"((Enum>{t1}) and {a} or {b})=={a2}";
-						case 1: return $"((Enum<={t1}) and {a} or {b})=={b2}";
-						case 2: return $"(Enum~={t1})and(Enum>{t2})";
-						case 3: return $"((Enum>={t1}) and (Enum~={t2})) and (Enum>={t3})";
-						case 4: return $"(math.max(Enum,{t1})==Enum) and (Enum~={t2})";
-						case 5: return $"((Enum<={t1}) and {a} or {b})<((Enum>{t2}) and {a2} or {b2})";
-						case 6: return $"math.min(Enum,{t1})<Enum";
-						default: return $"not((Enum<={t1}) and ({t2}>={t3}))";
-					}
-				}
-
-				switch (r.Next(6))
-				{
-					case 0: return $"((Enum=={t1}) and {a} or {b})=={a2}";
-					case 1: return $"math.max(Enum,{t1})==math.min(Enum,{t2})";
-					case 2: return $"not((Enum~={t1}) and (Enum>=Enum))";
-					case 3: return $"((Enum<={t1}) and Enum or {t2})==Enum and (Enum>={t3})";
-					case 4: return $"(Enum~={t1})==(Enum~=Enum)";
-					default: return $"not ((Enum<{t1}) or ({t2}<Enum))";
-				}
-			}
-
-			// 死分支里的取指：和融合指令组成员长得一样，但永远不会执行
-			string DeadFetch() => "InstrPoint=InstrPoint+1;Inst=Instr[InstrPoint];";
-
-			// 死叶子：真 handler 的副本，挂在「值来自阈值表、折叠器算不出来」的条件下面。
-			// 形状随机、长度随机，还带取指，读起来跟融合指令一样
-			string DeadLeaf()
-			{
-				if (deadBudget <= 0 || r.Next(100) >= 55)
-					return "";
-
-				deadBudget--;
-
-				string h1 = Handler(r.Next(virtuals.Count), false);
-				string h2 = Handler(r.Next(virtuals.Count), false);
-
-				// 每段之间都要有分隔符：段可能以 end 结尾，段首可能以 local/InstrPoint 开头，
-				// 中间不加 ";" 会被词法拼成一个标识符
-				switch (r.Next(6))
-				{
-					case 0:
-						return $"if {Impossible()} then {h1};{DeadFetch()}{h2}; end;";
-					case 1:
-						return $"if {Impossible()} then {h1}; end;";
-					case 2:
-						return $"if {Impossible()} then {h1}; elseif {Impossible()} then {h2}; end;";
-					case 3:
-						return $"if {Impossible()} then if {Impossible()} then {h1}; else {h2}; end; end;";
-					case 4:
-						return $"if {Impossible()} then {h1};{DeadFetch()}{h2};{DeadFetch()}{h1}; end;";
-					default:
-						return $"if {Impossible()} then {h1};{DeadFetch()}if {Impossible()} then {h2}; end; end;";
-				}
+				return "Enum" + op + TH(threshold);
 			}
 
 			string GetStr(List<int> opcodes)
@@ -946,8 +816,8 @@ end;";
 
 					// 两种形态随机：先比相等，或者先比大小
 					return r.Next(2) == 0
-						? $"if {Cond("==", lo)} then {DeadLeaf()}{Handler(opcodes[0])} else {DeadLeaf()}{Handler(opcodes[1])} end;"
-						: $"if {Cond(">", lo)} then {DeadLeaf()}{Handler(opcodes[1])} else {DeadLeaf()}{Handler(opcodes[0])} end;";
+						? $"if {Cond("==", lo)} then {Handler(opcodes[0])} else {Handler(opcodes[1])} end;"
+						: $"if {Cond(">", lo)} then {Handler(opcodes[1])} else {Handler(opcodes[0])} end;";
 				}
 
 				// 切分点在中点附近随机，左右两半都还在 ID 序上连续，
@@ -962,8 +832,8 @@ end;";
 
 				// 左小右大 或 右大左小 两种写法随机（都是等价的正/反条件）
 				return r.Next(2) == 0
-					? $"if {Cond(">", threshold)} then {DeadLeaf()}{GetStr(right)} else {DeadLeaf()}{GetStr(left)} end;"
-					: $"if {Cond("<=", threshold)} then {DeadLeaf()}{GetStr(left)} else {DeadLeaf()}{GetStr(right)} end;";
+					? $"if {Cond(">", threshold)} then {GetStr(right)} else {GetStr(left)} end;"
+					: $"if {Cond("<=", threshold)} then {GetStr(left)} else {GetStr(right)} end;";
 			}
 
 			string tree = GetStr(Enumerable.Range(0, virtuals.Count).ToList());
