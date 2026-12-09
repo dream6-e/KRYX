@@ -98,21 +98,37 @@ namespace IronBrew2.Obfuscator
 			return fallback;
 		}
 
-		// 形参：j 恒为表本身（Luraph 同款），后面 5~11 个随机短名，偶尔重名遮蔽
+		// 形参：j 恒为表本身（Luraph 同款），后面的名字**每轮洗牌**，个数也随机，
+		// 偶尔还会重名遮蔽（真样本里也有 `function(j,o,w,o)` 这种东西）。
+		private static readonly string[] ParamPool =
+		{
+			"o", "w", "E", "Z", "h", "Y", "U", "e", "f", "O", "T", "n", "s", "X", "d", "L",
+			"M", "G", "z", "W", "v", "r", "m", "K"
+		};
+
 		private static string[] Params(Random r)
 		{
-			string[] pool = { "o", "w", "E", "Z", "h", "Y", "U", "e", "f", "O", "T", "n" };
-			int count = r.Next(5, pool.Length + 1);
+			// 池子每轮先 Fisher–Yates 一遍：同一串名字不会再按固定顺序落到形参位上
+			List<string> pool = Shuffled(new List<string>(ParamPool), r);
+
+			int count = r.Next(4, ParamPool.Length + 1);
 			string[] p = new string[count + 1];
 			p[0] = "j";
 
 			for (int i = 1; i <= count; i++)
 			{
-				string name = (r.Next(100) < 10 && i > 1) ? pool[r.Next(1, i) - 1] : pool[i - 1];
+				string name = (r.Next(100) < 8 && i > 1) ? p[r.Next(1, i)] : pool[i - 1];
 				p[i] = name;
 			}
 
 			return p;
+		}
+
+		// 包裹函数（`j:字母(...)` 的那一层）的形参：也每轮换一个，不再恒为 o
+		private static string WrapParam(Random r)
+		{
+			List<string> pool = Shuffled(new List<string>(ParamPool), r);
+			return pool[0];
 		}
 
 		private static string Num(Random r, int lo, int hi)
@@ -332,8 +348,8 @@ namespace IronBrew2.Obfuscator
 				string wn = Name(r, used);
 				wrapName[idx] = wn;
 
-				// 包裹函数的形参：跟着 15.2 的名字顺序走，紧接 j 的第一个就是 o
-				const string p0 = "o";
+				// 包裹函数的形参：每轮从短名池里随机挑一个（只要不是 j）
+				string p0 = WrapParam(r);
 				members.Add(wn + "=function(" + p0 + ",...)return " + p0 + "[" + usedSlot[exprs[idx]] + "](...)end");
 			}
 

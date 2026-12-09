@@ -642,7 +642,10 @@ return setmetatable({[87]=function(j,...)local string,table,math,bit,print,getfe
 3. **不是一个大函数**：VM 本体一个（约 35 KB，对应 Luraph 的 `[87]` 38 KB），
    另外 10 个 `[数字]=function` 是 `function(...)…return function(...)…end end` 形态的小闭包（222 B ~ 1.4 KB），
    138 个字母键函数中位 335 B、最大 2.9 KB，里面是嵌套二分分支 + 元组返回 + `j[k](...)` 调用。
-4. **形态细节**：形参 `j` 恒为表本身，后面 5~12 个随机短名（偶发重名遮蔽）；键名排除 Lua 关键字；
+4. **形态细节**：形参 `j` 恒为表本身，后面 4~12 个短名 —— **名字池每轮洗牌**，
+   所以不会再固定成 `j,o,w,E,Z,h,…` 这一串（`j,w,r,L,M` / `j,G,d,v,U` / `j,e,e,W,o` 都可能），
+   连「偶发重名遮蔽」也留着（`function(j,e,e,W,o)` 这种在真样本里有同款）；包裹函数的形参同样随机
+   （以前写死 `o`，现在是 `d/z/U/W/K/G…` 任取）；键名排除 Lua 关键字；
    成员末尾若带 `;` 会被剪掉（否则和分隔符拼成 `;,` 解析失败）；函数体末尾补空格（`end` 紧挨 `,` 会变 `endend`）。
    **变量改名自己做**（`Obfuscator/Rename.cs`）：darklua 的 `rename_variables` 字母表带 `0-9`，
    一个作用域里局部量超过 53 个就会吐出 `a0`、`B3` 这类名字，所以 minify 配置里只剩
