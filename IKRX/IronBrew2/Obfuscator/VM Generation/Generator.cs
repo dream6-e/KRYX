@@ -74,13 +74,12 @@ namespace IronBrew2.Obfuscator.VM_Generation
 		// payload 的文本编码：真·base85（4 字节 -> 5 字符）。
 		// 字母表**不落盘**：解码端运行时用 Park–Miller LCG 对「可打印 ASCII 去掉
 		// ' " \\ ? [ ] 和空白」这 88 个字符做 Fisher–Yates 洗牌，取前 85 个。
-		// 洗牌种子由固定水印 "IKRX" 派生，所以两边算出来的是同一张表。
+		// 洗牌种子就是 payload 开头那 8 个字符（每构建随机、纯字母数字），
+		// 解码端切下来自己重算，所以产物里没有任何固定的魔数文本。
 		// 取值时整体 +1 偏移（0 号位从字母表第 2 个字符开始），解码端按同一张表反查。
-		public const string AlphabetSeedText = "IKRX";
-		private const string SeedTailChars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-		private const int SeedTailLength = 4;
-		// payload 开头的水印长度：固定 "IKRX" + 随机尾巴，解码端按这个长度切
-		public static readonly int SeedLength = AlphabetSeedText.Length + SeedTailLength;
+		private const string MagicChars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+		// payload 开头的魔数头长度：解码端按这个长度切（不含版本、不含品牌字样）
+		public const int SeedLength = 8;
 		private static readonly ulong[] Pow85 = { 52200625, 614125, 7225, 85, 1 };
 
 		private static long NextRandom(long s)
@@ -96,9 +95,8 @@ namespace IronBrew2.Obfuscator.VM_Generation
 		{
 			Random r = new Random();
 			StringBuilder sb = new StringBuilder(SeedLength);
-			sb.Append(AlphabetSeedText);
-			for (int i = 0; i < SeedTailLength; i++)
-				sb.Append(SeedTailChars[r.Next(SeedTailChars.Length)]);
+			for (int i = 0; i < SeedLength; i++)
+				sb.Append(MagicChars[r.Next(MagicChars.Length)]);
 			return sb.ToString();
 		}
 
@@ -194,7 +192,7 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			int pos = payload.Length / 4 + rnd.Next(Math.Max(1, payload.Length / 2));
 			payload = payload.Substring(0, pos) + PayloadMask + payload.Substring(pos);
 
-			// 开头固定挂一个 IKRX 水印：解码端把它切下来当种子，用来重建 base85 字母表
+			// 开头挂 8 字符魔数头：解码端把它切下来当种子，用来重建 base85 字母表
 			// 记下来：Program.cs 要在 darklua 之后把这段字符串改用 [=[ ... ]=] 长括号包裹
 			LastPayload = seed + payload;
 			return LastPayload;
@@ -627,7 +625,11 @@ local Setmetatable = setmetatable;
 local Select       = select;
 
 local Unpack = unpack or table.unpack;
-local ToNumber = tonumber;";
+local ToNumber = tonumber;
+local XPCall  = xpcall;
+local Error   = error;
+local ToStr   = tostring;
+local GSub    = string.gsub;";
 
 			if (settings.BytecodeCompress)
 			{
@@ -842,7 +844,16 @@ end;";
 			// 而它引用的微码表要在树生成完之后才齐，所以这里回填
 			vm = vm.Replace("\u0007MC\u0007", micro.Source());
 			vm += tree;
-			vm += settings.PreserveLineInfo ? VMStrings.VMP3_LI : VMStrings.VMP3;
+			// 错误包装：前缀每构建随机 3 个字母（不写实现名、不写版本号）
+			string errPrefix = new string(new[]
+			{
+				"ABCDEFGHIJKLMNOPQRSTUVWXYZ"[r.Next(26)],
+				"ABCDEFGHIJKLMNOPQRSTUVWXYZ"[r.Next(26)],
+				"ABCDEFGHIJKLMNOPQRSTUVWXYZ"[r.Next(26)]
+			});
+
+			vm += (settings.PreserveLineInfo ? VMStrings.VMP3_LI : VMStrings.VMP3)
+				.Replace("\u0007PFX\u0007", errPrefix);
 
 			vm = vm.Replace("\u0007TB\u0007",
 				"local " + qn + "={" + string.Join(",", qEntries) + "};"

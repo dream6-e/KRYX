@@ -208,10 +208,15 @@ local function Wrap(Chunk, Upvalues, Env)
 		end;
     end;
 end;	
-return Wrap(Deserialize(), {}, GetFEnv())();
+local zC = function(m)
+	m = GSub(ToStr(m), '^[^:]*:%d+:%s*', '')
+	return (GSub(m, '[\r\n\t]+', ' '))
+end;
+local zR, zN = Rv(XPCall(function() return Wrap(Deserialize(), {}, GetFEnv())() end, zC))
+if not zR[1] then Error('PFX: ' .. zR[2], 0) end
+return Unpack(zR, 2, zN);
 ";
 		public static string VMP2_LI = @"
-local PCall = pcall
 local function Wrap(Chunk, Upvalues, Env)
 	local Instr = Chunk[1];
 	local Proto = Chunk[2];
@@ -260,10 +265,10 @@ local function Wrap(Chunk, Upvalues, Env)
 			end;
 		end;
 
-		A, B = Rv(PCall(Loop))
+		A, B = Rv(XPCall(Loop, zC))
 		if not A[1] then
 			local line = Chunk[7][InstrPoint] or '?'
-			error('ERROR IN IRONBREW SCRIPT [LINE ' .. line .. ']:' .. A[2])
+			Error('PFX:' .. line .. ': ' .. A[2], 0)
 		else
 			return Unpack(A, 2, B)
 		end;
