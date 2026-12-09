@@ -85,6 +85,47 @@ local function cMix(V)
 	if CAcc == 0 then CAcc = 1 end;
 end;
 
+-- 指令块另外一套流密码：初态由同一个 water-mark 派生但走另一组常数，
+-- 每读一个字节推进一次，每条指令读完还要拿 opcode 号和指令序号再搅一下。
+local IQ = @IM@;
+local IZ = 0;
+for Idx = 1, #PaySeed do IZ = (IZ * @IS@ + Byte(PaySeed, Idx) * 3 + 1) % IQ end;
+if IZ == 0 then IZ = 1 end;
+local IW = 1;
+local IV = 0;
+
+local function IxK()
+	return math.floor(IZ / @I7@) % 256, math.floor(IZ / @I8@) % 256;
+end;
+
+local function IxM(Q)
+	IV = IV + 1;
+	IZ = (IZ * @I0@ + Q * @I1@ + @I2@ + IV * @I3@) % IQ;
+	IW = (IW * @I6@ + Q) % IQ;
+	if IV % @I4@ == 0 then IZ = (IZ * @I5@ + IW + IV) % IQ end;
+	if IZ == 0 then IZ = 1 end;
+	if IW == 0 then IW = 1 end;
+end;
+
+local function Ix8()
+	local K1, K2 = IxK();
+	local C = BitXOR(Byte(ByteString, Pos), XOR_KEY);
+	Pos = Pos + 1;
+	local V = (BitXOR(C, K2) + K1) % 256;
+	IxM(V);
+	return V;
+end;
+
+local function Ix16() local A, B = Ix8(), Ix8() return A + B * 256 end;
+local function Ix32() local A, B, C, D = Ix8(), Ix8(), Ix8(), Ix8() return A + B * 256 + C * 65536 + D * 16777216 end;
+
+-- 每条指令落地后再搅一遍：opcode 号和指令序号都进状态
+local function IxT(Q, N)
+	IZ = (IZ * @I9@ + Q * @IA@ + N * @IB@) % IQ;
+	IW = (IW + Q) % IQ;
+	if IZ == 0 then IZ = 1 end;
+end;
+
 local function cByte()
 	local K1, K2 = cKey();
 	local C = BitXOR(Byte(ByteString, Pos), XOR_KEY);

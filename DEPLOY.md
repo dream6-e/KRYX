@@ -235,6 +235,26 @@ VM 生成的产物里，序列化后的字节码先被 LZW 压缩，再过一层
 - 实测：解出 base85 + LZW 之后，序列化流里搜不到 `KRYX Sample` / `alpha` 等字符串；
   改了任意一个参数（或把 `K1/K2` 的还原顺序弄反）产物立刻报 `attempt to compare number with nil` —— 说明这条流真的在起作用。
 
+### 3.5.2b 指令块独立流密码 + 逐指令 tick（密钥跟运行时走）
+
+常量池那套只管常量；**指令块（`Instructions` 段）另有一条自己的流密码**，两套状态、两套常数、两个初态盐，互不相干：
+
+| | 含义 |
+|---|---|
+| 初态 | `IZ = 0; for Idx=1,#PaySeed do IZ=(IZ*SM + Byte(PaySeed,Idx)*3 + 1) % IQ end` —— 和常量池那条**刻意错开一个 `*3+1`** |
+| 每字节 | `K1=⌊IZ/ID1⌋%256`、`K2=⌊IZ/ID2⌋%256`，`密 = (((明−K1) mod 256) ^ K2) ^ XOR_KEY` |
+| 回灌 | `IZ=(IZ·IMul + 明·IMB + ICK + n·ICP) % IQ`，`IW=(IW·IAB + 明) % IQ`，每 `INR` 字节 `IZ=(IZ·IRA + IW + n) % IQ` |
+| 逐指令 tick | 每条指令读/写完，`IZ=(IZ·ITA + opcode号·ITB + 指令序号·ITC) % IQ`，`IW=(IW+opcode号) % IQ` |
+
+- **指令条数本身也在里面**（`for Idx=1,Ix32()`）：连「这个 chunk 有多少条指令」都读不出来。
+- `opcode 号` 用的是**读端还原后**的那个值（写端先减掉位置噪声再 tick），融合组里的 decoy 成员写的是随机状态号，tick 也跟着那个随机值走 —— 所以同一条指令在不同位置、不同编号下的密文完全不同。
+- 子 chunk 不重复叠 `XOR_KEY`：内层 `IB` 只出流密码密文，外层 `Write` 统一叠一次，读端仍然解一次。
+- **参数同样每轮随机**：`IQ`（10~21 亿素数）、`ISM/IMul/IMB/ICK/ICP/INR/IRA/IAB/ID2/ITA/ITB/ITC`，
+  与常量池那组完全独立 —— 两条流各有一套数字，静态上看不出它们之间有任何共同的递推痕迹。
+- 读端写法照 15.2：`IxK / IxM / Ix8 / Ix16 / Ix32 / IxT` 一串短名小函数，`math.floor` + 纯算术，靠 `Ix8` 逐字节读、`Ix16/Ix32` 拼小端。
+- 实测：`sha` 用例 3.59 s → **4.46 s**（+24%，序列化/反序列化每字节多几次浮点运算；VM 执行本身不受影响）；
+  把 `ITB` 改一个数、或把 tick 的 `opcode 号` 换成常量，产物立刻崩 —— 说明 tick 真的参与了解密。
+
 ### 3.5.3 handler 寄存器置换变体（补完 `OpMutated.Registers`）
 
 原作者给每个 opcode 副本留了 `Registers` 字段，但没用起来（`GetObfuscated` 直接返回原 handler）。

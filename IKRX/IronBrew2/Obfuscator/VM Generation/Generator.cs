@@ -864,6 +864,21 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			_context.ConstAB = r.Next(3, 252);
 			_context.ConstD2 = 1 << r.Next(8, 21);
 
+			// 指令块流密码的参数：另一套独立常数，另加 tick 的三个系数
+			_context.IMod = RandomPrime(r, 1000000000, 2147483600);
+			_context.ISM = r.Next(17, 252) | 1;
+			_context.IMul = r.Next(1000, 900000) | 1;
+			_context.IMB = r.Next(1, 65536);
+			_context.ICK = r.Next(0, _context.IMod);
+			_context.ICP = r.Next(1, 4096);
+			_context.INR = r.Next(4, 17);
+			_context.IRA = r.Next(1000, 900000) | 1;
+			_context.IAB = r.Next(3, 252);
+			_context.ID2 = 1 << r.Next(8, 21);
+			_context.ITA = r.Next(1000, 900000) | 1;
+			_context.ITB = r.Next(3, 65536);
+			_context.ITC = r.Next(1, 4096);
+
 			string vm = "";
 
 			byte[] bs = new Serializer(_context, settings).SerializeLChunk(_context.HeadChunk);
@@ -984,6 +999,20 @@ local L       = math.floor;";
 				.Replace("@CK_AB@", _context.ConstAB.ToString())
 				.Replace("@CK_D1@", _context.ConstD1.ToString())
 				.Replace("@CK_D2@", _context.ConstD2.ToString())
+				.Replace("@IM@", _context.IMod.ToString())
+				.Replace("@IS@", _context.ISM.ToString())
+				.Replace("@I0@", _context.IMul.ToString())
+				.Replace("@I1@", _context.IMB.ToString())
+				.Replace("@I2@", _context.ICK.ToString())
+				.Replace("@I3@", _context.ICP.ToString())
+				.Replace("@I4@", _context.INR.ToString())
+				.Replace("@I5@", _context.IRA.ToString())
+				.Replace("@I6@", _context.IAB.ToString())
+				.Replace("@I7@", _context.ID1.ToString())
+				.Replace("@I8@", _context.ID2.ToString())
+				.Replace("@I9@", _context.ITA.ToString())
+				.Replace("@IA@", _context.ITB.ToString())
+				.Replace("@IB@", _context.ITC.ToString())
 				.Replace("XOR_KEY", _context.PrimaryXorKey.ToString())
 				.Replace("CONST_BOOL", _context.ConstantMapping[1].ToString())
 				.Replace("CONST_FLOAT", _context.ConstantMapping[2].ToString())
@@ -998,21 +1027,22 @@ local L       = math.floor;";
 						break;
 					case ChunkStep.Instructions:
 						vm +=
-							$@"for Idx=1,gBits32() do
-	local D=gBits8();
+							$@"for Idx=1,Ix32() do
+	local D=Ix8();
+	local TK=0;
 	if (gBit(D,1,1)==0) then
 		local Or=ORD[gBit(D,4,6)%6+1];
-		local I={{gBits16(),nil,nil,nil}};
+		local I={{Ix16(),nil,nil,nil}};
 		I[1]=(I[1]-((Idx*STATE_PM+STATE_PA)%65536))%65536;
 		local t=gBit(D,2,3);
 		local u=gBit(D,4,4);
 		local N,w,q,y,s,z;
 		if (t==0) then
-			for N=1,3 do w=gBits16() q=w%2 y=(w-q)/2 if q>0 then y=Consts[y] end I[Or[N]]=y end
+			for N=1,3 do w=Ix16() q=w%2 y=(w-q)/2 if q>0 then y=Consts[y] end I[Or[N]]=y end
 		elseif (t<3) then
 			for N=1,2 do
 				if ((u==0)==(N==1)) then s=2 else s=3 end
-				if (s==2) then z=gBits16() else z=gBits32() end
+				if (s==2) then z=Ix16() else z=Ix32() end
 				q=z%2 y=(z-q)/2
 				if q>0 then y=Consts[y] end
 				if ((t==2) and (s==3)) then y=y-65536 end
@@ -1020,15 +1050,17 @@ local L       = math.floor;";
 			end
 		else
 			for N=1,3 do s=Or[N]
-				if (s==3) then z=gBits32() else z=gBits16() end
+				if (s==3) then z=Ix32() else z=Ix16() end
 				q=z%2 y=(z-q)/2
 				if q>0 then y=Consts[y] end
 				if (s==3) then y=y-65536 end
 				I[s]=y
 			end
 		end
+		TK=I[1];
 		Instrs[Idx]=I;
 	end
+	IxT(TK,Idx);
 end;";
 						break;
 					case ChunkStep.JumpTable:

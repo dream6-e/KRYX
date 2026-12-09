@@ -69,6 +69,12 @@ namespace IronBrew2.Obfuscator
 		public int ConstMod, ConstSeedMul, ConstMul, ConstMB, ConstCK, ConstCP, ConstNR, ConstRA, ConstAB, ConstD2;
 		public int ConstD1 => ConstMod / 256;
 
+		// 指令块自己的那套流密码（和常量池那套刻意用不同的常数、不同的初态盐）。
+		// 每条指令写/读完还要再 tick 一次：状态里混进 opcode 号和指令序号，
+		// 于是同一条指令在不同位置、不同编号下的密文都不一样。
+		public int IMod, ISM, IMul, IMB, ICK, ICP, INR, IRA, IAB, ID2, ITA, ITB, ITC;
+		public int ID1 => IMod / 256;
+
 		public int PrimaryXorKey;
 			
 		public int IXorKey1;

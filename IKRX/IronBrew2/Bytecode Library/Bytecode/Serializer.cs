@@ -32,6 +32,11 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 		// 常量池流加密的状态（和 VM 侧完全同构）：状态 + 明文累加器 + 已写字节数
 		private long _constState, _constAcc, _constCount;
 
+		// 指令块那套流密码：另一组状态、另一个盐。_instr 打开时 WriteByte/Write 全部改走它。
+		private long _iState, _iAcc, _iCount;
+		private bool _instr;
+		private int _lastOp;
+
 		public Serializer(ObfuscationContext context, ObfuscationSettings settings)
 		{
 			_context = context;
@@ -43,6 +48,23 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 			if (_constState == 0)
 				_constState = 1;
 			_constAcc = 1;
+
+			// 指令块：同一个 water-mark，但乘 3 加 1，和常量池那条流刻意错开
+			foreach (char c in seed)
+				_iState = (_iState * context.ISM + c * 3 + 1) % context.IMod;
+			if (_iState == 0)
+				_iState = 1;
+			_iAcc = 1;
+		}
+
+		private long IMod => _context.IMod;
+
+		// 每条指令落地后搅一次：opcode 号 + 指令序号都进状态
+		private void ITick(int op, int idx)
+		{
+			_iState = (_iState * _context.ITA + (long)op * _context.ITB + (long)idx * _context.ITC) % IMod;
+			_iAcc = (_iAcc + op) % IMod;
+			if (_iState == 0) _iState = 1;
 		}
 
 		// 当前状态派生出的两个密钥字节：主密钥（减）+ 副密钥（异或）
@@ -79,11 +101,34 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 				jumpPairs.Add(new KeyValuePair<int, int>(tok, cp.B));
 			}
 
+			// 指令块自己的流密码：状态在 Serializer 上（跨 chunk 连续），每字节推进一次
+			void IB(byte b)
+			{
+				int k1 = (int)((_iState / _context.ID1) % 256);
+				int k2 = (int)((_iState / _context.ID2) % 256);
+				int enc = (((b - k1) % 256) + 256) % 256;
+				enc ^= k2;
+				// 子 chunk 的字节由外层 Write 统一叠 XOR_KEY，这里不能再叠一次
+				bytes.Add((byte)(factorXor ? (enc ^ (byte) _context.PrimaryXorKey) : enc));
+
+				_iCount++;
+				_iState = (_iState * _context.IMul + (long)b * _context.IMB
+					+ _context.ICK + _iCount * _context.ICP) % IMod;
+				_iAcc = (_iAcc * _context.IAB + b) % IMod;
+				if (_iCount % _context.INR == 0)
+					_iState = (_iState * _context.IRA + _iAcc + _iCount) % IMod;
+
+				if (_iState == 0) _iState = 1;
+				if (_iAcc == 0) _iAcc = 1;
+			}
+
 			void WriteByte(byte b)
 			{
+				if (_instr) { IB(b); return; }
+
 				if (factorXor)
 					b ^= (byte) (_context.PrimaryXorKey);
-				
+
 				bytes.Add(b);
 			}
 
@@ -118,6 +163,12 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 				if (!BitConverter.IsLittleEndian && checkEndian)
 					b = b.Reverse().ToArray();
 
+				if (_instr)
+				{
+					foreach (byte x in b) IB(x);
+					return;
+				}
+
 				bytes.AddRange(b.Select(i =>
 				                        {
 					                        if (factorXor)
@@ -148,6 +199,7 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 			{
 				if (inst.InstructionType == InstructionType.Data)
 				{
+					_lastOp = 0;
 					WriteByte(1);
 					return;
 				}
@@ -222,12 +274,20 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 
 				bool decoy = cData != null && cData.Decoy;
 
+				_lastOp = opCode & 0xFFFF;
+
 				WriteByte((byte)((t << 1) | (layout << 3) | (_r.Next(4) << 6)));
 				// 再叠一层位置噪声，同一条指令出现在不同位置写出的字节也不同；
 				// 融合组里的非首成员写随机状态号（它永远不会被单独派发）
-				WriteInt16((short)(decoy
+				int wrote = decoy
 					? _r.Next(0, 65536)
-					: (opCode + _context.PosKey(insIndex)) % 65536));
+					: (opCode + _context.PosKey(insIndex)) % 65536;
+				WriteInt16((short) wrote);
+
+				// tick 用的是「读端还原后」的那个值，所以这里先把位置噪声减回去
+				int back = (wrote - _context.PosKey(insIndex)) % 65536;
+				if (back < 0) back += 65536;
+				_lastOp = back;
 
 				int OperandValue(int logical) =>
 					logical == 0 ? inst.A : (logical == 1 ? b : c);
@@ -313,13 +373,16 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 						WriteByte(chunk.ParameterCount);
 						break;
 					case ChunkStep.Instructions:
+						_instr = true;
 						WriteInt32(chunk.Instructions.Count);
 						
 						for (int ii = 0; ii < chunk.Instructions.Count; ii++)
 						{
 							insIndex = ii + 1;   // 与 VM 的 InstrPoint（1 起）对齐
 							SerializeInstruction(chunk.Instructions[ii]);
+							ITick(_lastOp, insIndex);
 						}
+						_instr = false;
 						break;
 					case ChunkStep.JumpTable:
 						WriteInt32(jumpPairs.Count);
