@@ -101,6 +101,7 @@ string OS = Environment.OSVersion.Platform == PlatformID.Unix ? "/usr/bin/" : ""
 |---|---|---|---|
 | 去注释（`t0.lua`） | 编译前，先把注释里的字符串摘掉 | `darklua process <input> temp/t0.lua --config darklua-strip.json` | `remove_comments` |
 | 压缩（`t3.lua`） | 生成 VM 之后，最终产物压缩 | `darklua process temp/t2.lua temp/t3.lua --config darklua-minify.json` | `remove_comments` + `remove_spaces` + `generator{dense, column_span:1000000}`（变量改名交给 `Obfuscator/Rename.cs`） |
+| 排版（`out.lua`） | 语句一律用 `;` 隔开、只留必需空格（照 15.2 的 dense 格式） | 进程内 `Obfuscator/Minify.cs` | 小型 Lua 5.1 递归下降解析器定语句边界；解析不动就退回「换行换空格」 |
 
 > **两个必须写在配置里的参数**（踩过的坑）：
 > 1. `generator.column_span` —— 命令行 `--format dense` 会把 column_span 重置回默认的 **80**，
@@ -623,15 +624,21 @@ return setmetatable({[87]=function(j,...)local string,table,math,bit,print,getfe
    **所以产物里所有变量名最长两个字符**（`local o,w,E,Z` / `function(j,o,w,E,Z,h,Y,U)`），
    既不会出现 `z,x,c,v,b` 这种乱配，也不会冒出 `xIII`、`Qza` 这种长名。
    池子会排掉关键字、`j`（外壳的整张表）、标准库/全局名（这些名字不能被局部量遮蔽）。
+   **排版照 15.2 的 dense 格式**：语句之间一律用 `;` 隔开（`local a=function()return 1 end;local b=2;`
+   `if a()then b=b+1 end;return b;`），只保留「不写就会粘成一个 token」的空格
+   （`local `、`then `、`return 1`、`and b`、`a - -b`、`1 .. 2` 这类）。做这件事的是
+   `Obfuscator/Minify.cs` 里一个小型 Lua 5.1 递归下降解析器：它只负责找出每条语句的结尾，
+   然后在这些位置补 `;`；解析不动（遇到非 5.1 语法）就退回「只把换行换成空格」，绝不冒险改坏产物。
    顺带的好处：外壳形参名保住了 `j,o,w,E,Z,h,Y,U`
    （以前会被 darklua 改成 `a,b,c`）；库池里的 `math.atan2` 这种带数字的标准库符号也去掉了。
 5. **入口语义不变**：`:字母()` 是方法调用，第一个形参就是表；入口走一圈状态机后返回闭包，
    闭包里才 `j[数字](j)` 跑 VM，所以最外层 `(...)` 有东西可调，被混淆脚本自己的 `return` 原样透传。
 
-实测（`sample/demo.lua`）：产物约 9.1 万字节（改造前旧壳 33,804 B），
+实测（`sample/demo.lua`）：产物约 9.3 万字节（改造前旧壳 33,804 B），
 `luac5.1 -p` 通过，输出与源码逐字相同；回归 `PASS=20 / PASS*=1 / KNOWN=2 / FAIL=0`；
-`bit` 用例产物约 16.2 万字节、`sha` 约 20.8 万字节（名字统一压到 1~2 个字符后比上一版小约 10%），
-`sha` 墙钟约 3.6 s —— 仍在 Lua 5.1 单函数 47–53 万字节上限之内。
+`bit` 用例产物约 16.3 万字节、`sha` 约 20.5 万字节（语句改成一律 `;` 隔开后比上一版大约 3 KB，
+但空格从 6,378 个降到 3,887 个，整体几乎没变），`sha` 墙钟约 3.8 s
+—— 仍在 Lua 5.1 单函数 47–53 万字节上限之内。
 （把叶子的 `else return` 换成假微指令后产物涨了约 2 KB，就是这几十条假分支的体积。）
 
 > 偶发（与假分支无关）：约 1/25 的随机构建会在 `sha-assert` 这类大用例上**一启动就崩**

@@ -196,7 +196,8 @@ namespace IronBrew2
 				
 				Console.WriteLine("Watermark...");
 
-				string body = File.ReadAllText(t3, _fuckingLua).Replace("\n", " ");
+				// 最后一层排版：语句之间一律 ';'，只留必须的空格（照 15.2 的 dense 格式）
+				string body = IronBrew2.Obfuscator.Minify.Dense(File.ReadAllText(t3, _fuckingLua));
 
 				// payload 换成 [==[ ... ]==] 长括号：字母表里既没有 [ 也没有 ]，
 				// 所以这段字符串永远不会被提前闭合；darklua 会自己挑引号形式，这里按实际形态统一换掉。
