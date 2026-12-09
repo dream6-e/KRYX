@@ -18,7 +18,11 @@
 - **`getfenv()`/`getgenv()`/`getrenv()` 返回「快照」普通表**：包含全部原始全局
   （包装器值与 `_ENV` 读取结果一致、引用共享）+ Roblox 生态根对象 + mock，
   支持 `pairs`/`next` 原始迭代（stock 语义，反调试样本常用迭代环境表做校验和）；
-  `_G`/`_ENV` 自引用。
+  `_G`/`_ENV` 自引用。快照键集合是**构建时**的静态副本；脚本运行期新定义的全局
+  （mock 的 `BrickColor=`/`game=`/… 或样本自己 `X=`）不在键集里，但其**读**经由
+  元表 `__index` 回退到活体环境完整读路径（与直接读全局同一身份、同 mock/vivify、
+  同 `GET_GLOBAL` 记录）——`getfenv(0).BrickColor` 可用（2026-12-09 修复，见下）。
+  注意：`rawget(快照, key)` 仍按静态键集返回 nil；迭代（pairs/next）只看到构建时键集。
 
 ## 构建与运行
 
@@ -171,6 +175,21 @@ ENVLOG_NOWRAP=1 同 --no-wrap
 vendored stock luau **逐字节一致**、`lph-hi.lua`（Luraph）与 Voltils 样本行为不变、
 `out-1.lua` 仍在 `game:HttpGet(...)` 明文 URL 处正常截获。
 
+### `getfenv()` 快照读取脚本态全局（2026-12-09 修复）
+
+此前快照是构建时一次性打包的普通表，**脚本运行期新定义的全局**（mock 的
+`BrickColor=`/`game=`/`task=`… 或样本自己 `X=`）不在键集里，`getfenv(0).BrickColor` 读到
+nil——导致含 `getfenv(0)` 环境探测的样本（cen26.3.lua）在 `nil.palette` 处被 pcall 截获并
+改写为 `CTN:unknown:` 错误。
+
+现改为：快照缺失键（rawget 未命中）经元表 `__index` **回退到活体环境完整读路径**
+（环境代理 → 原始全局包装器 → mock / 合成 debug/os/require / vivify），读取结果与直接读该
+全局**身份一致**（同一对象、同 `GET_GLOBAL` 记录），`getfenv(0).BrickColor` 现在可用。
+迭代（pairs/next/rawget）仍只看到构建时键集（有意保留，stock live env 的键集差异为可接受
+偏差）。`ENVLOG_E_MISS=1` 仍可切回「只记录 + 返回 nil」的旧诊断行为。驱动验证：cen26.3
+样本越过 `nil.palette` 后进入无网络/无 URL/无 loadstring 的 CPU 自旋段（fuel 60/150 均在
+108,832 事件处零增长耗尽），修复未引入任何新外部行为。
+
 ## 事件类型（» 行 / JSONL kind）
 
 `GET_GLOBAL / SET_GLOBAL / CALL / PROXYCALL / NAMECALL / CALLBACK_FIRE / CALLBACK_ERROR /
@@ -191,7 +210,8 @@ ITERATE / ITERATE_ERR`）
 2. **`pairs`/`ipairs` 不可代理化**（Luau 内置硬编码 `checktype(TTABLE)`，无元方法），
    对代理调用会按 stock 语义报错——这是保真行为，不要「修」。
 3. **`getfenv()` 是快照不是 live env**：对快照写入不会回流到 `_ENV` 与 `_ENV` 的全局键的值
-   （stock 语义差异）；迭代与键集（含 Roblox 根对象与 mock）是保真的。
+   （stock 语义差异）。迭代与键集（含 Roblox 根对象与 mock）是保真的；**读**快照里缺失的键
+   会回退到活体环境（等价于直接读该全局）——唯一例外是 `rawget`（只读静态键集）。
 4. **`objx:` 成员错误的措辞是自定义的**（`X is not a valid member of Y`），真实 Roblox
    的精确措辞可能不同；样本若比对错误字符串会失效（1.lua 不比对，它只用 pcall 真假）。
 5. **Roblox 专有类型名未区分**：`typeof(game)=="Instance"` 不可用（stock 无 `typeof`），
@@ -242,7 +262,7 @@ game.GetService(game, "StarterGui").SetCore(…, "SendNotification",
 | `game.GetService` | 存在且 `type=="function"` | `fn:` 前缀返回真函数 ✓ |
 | `Enum.Material` / `Enum.Font` | 存在（truthy） | 白名单成员 ✓ |
 | `game.tLKlFfCtZKgYF` / `Enum.tLKlFfCtZKgYF`（伪造名） | **报错** `tLKlFfCtZKgYF is not a valid member of …` | `objx:` 白名单外成员报错 ✓ |
-| `getfenv()` 迭代 | 完整环境（pairs 可迭代） | 快照普通表 ✓ |
+| `getfenv()` 迭代 | 完整环境（pairs 可迭代） | 快照普通表 ✓（键集=构建时；读缺失键回退活体环境） |
 | `type(game.GetService)` | `"function"` | `fn:` 前缀 ✓（类型对齐，非破解关键） |
 
 **错误路径对照（层层剥开）**：
@@ -331,7 +351,7 @@ ENVLOG_DUMP=/tmp/dump.lua \
   （预算 48 次；`isFrameEvent` 按 owner 串匹配）——Voltils 用“帧是否推进”做环境判定；
 - `warn`（记录 WARN 事件）、`newcclosure`（返回本体）、`isexecutorclosure/islclosure` → true、
   `iscclosure` → false、`is_synapse_function` → false、`getthreadidentity` → 2、`crypt.base64encode/decode`；
-- `ENVLOG_E_MISS=1`：诊断开关，只记录 `getfenv()` 快照缺失键（`E_MISS` 事件）并返回 nil，**不改变语义**（定位外部依赖缺口用）。
+- `ENVLOG_E_MISS=1`：诊断开关，只记录 `getfenv()` 快照缺失键（`E_MISS` 事件）并返回 nil（定位外部依赖缺口用）。**默认（不设此开关）**快照缺失键回退到活体环境完整读路径（与直接读全局一致），不返回 nil。
 
 **Voltils 样本实录（2026-12-05，用户确认源码 `print(67)`）**：stock 早退（GetService）；
 `--roblox` 依次死在 `game.HttpGet`（需 function 型）→ `RenderStepped` 未泵帧 → `MouseLocation is not Vector2`

@@ -1013,6 +1013,7 @@ static int g_debugWrapRef = LUA_NOREF, g_osWrapRef = LUA_NOREF;
 static int recRequire(lua_State* L);
 static int recLoadString(lua_State* L);
 static int recLoad(lua_State* L);
+static int recIndex(lua_State* L);
 // 快照注入专用：返回与 pushMock 相同形态的值（对象走驻留 makeObjectHandle / 标量同形态）
 static int makeObjectOrScalarForSnapshot(lua_State* L, const MockSpec& spec) {
     switch (spec.kind) {
@@ -1093,6 +1094,22 @@ static int recSnapshotMiss(lua_State* L) {
     if (getenv("ENVLOG_E_MISS")) logEvent("E_MISS", key ? std::string(key) : std::string("<non-string>"));
     lua_pushnil(L);
     return 1;
+}
+
+// getfenv 快照缺失键回退（默认）：与 stock 语义一致——getfenv(0) 返回完整活体环境。
+// 快照只是普通表副本（供 pairs/next/rawget 迭代，库键完整），缺失键（脚本自己设的全局、
+// mock 后定义的全局如 BrickColor/game/task 等）经由环境代理 LUA_GLOBALSINDEX 的完整
+// 读路径解析（代理自身裸键 → 原始全局(包装器优先) → 合成 debug/os/require/mocks → vivify/nil）。
+// 读取命中脚本全局时身份与直接读全局完全一致；未定义键与直接读全局一样记录 GET_GLOBAL 后返回 nil。
+static int recSnapshotFallback(lua_State* L) {
+    const char* key = lua_type(L, 2) == LUA_TSTRING ? lua_tostring(L, 2) : nullptr;
+    if (getenv("ENVLOG_E_MISS")) logEvent("E_MISS", key ? std::string(key) : std::string("<non-string>"));
+    // スタック絶対インデックスを（proxy, key）に組み直してから recIndex に委譲する
+    lua_getref(L, g_envRef);            // [.., E, key, proxy]
+    lua_pushvalue(L, 2);                // [.., E, key, proxy, key]
+    lua_remove(L, 1);                   // [.., key, proxy, key]（E を除去）
+    lua_remove(L, 1);                   // [.., proxy, key]（元の key を除去）
+    return recIndex(L);                 // 直接复用：同身份、同 mock/vivify、同 GET_GLOBAL 记录
 }
 
 // Roblox 全局 warn(...)：记录并吞掉
@@ -2287,6 +2304,16 @@ static void setupEnvironment(lua_State* L) {
         lua_newtable(L);              // [.., E, mt]
         lua_pushcfunction(L, &recSnapshotMiss, "snapshot-miss");
         lua_setfield(L, -2, "__index");
+        lua_setmetatable(L, -2);      // setmetatable(E, mt)（弹 mt）
+        lua_pop(L, 1);                // 弹掉 E 副本
+    } else {
+        // 默认：缺失键回退到活体环境（recIndex 完整逻辑）——getfenv(0) 与 stock 一致返回完整环境
+        lua_pushvalue(L, E);          // [.., E]
+        lua_newtable(L);              // [.., E, mt]
+        lua_pushcfunction(L, &recSnapshotFallback, "snapshot-fallback");
+        lua_setfield(L, -2, "__index");
+        lua_pushboolean(L, 0);        // getmetatable 返回 false（与环境代理一致的防护）
+        lua_setfield(L, -2, "__metatable");
         lua_setmetatable(L, -2);      // setmetatable(E, mt)（弹 mt）
         lua_pop(L, 1);                // 弹掉 E 副本
     }
