@@ -758,12 +758,53 @@ namespace IronBrew2.Obfuscator
 			{ "Z", ZSlot + "[im]();" }
 		};
 
+		static string Trim(string s)
+		{
+			return s.Trim().TrimEnd(';').Trim();
+		}
+
+		// 叶子对不上时不再干巴巴地写 `else return`：这里塞一段「像真的、但细节错位」的微指令，
+		// 让反编译的人没法靠 `else return end` 认出哪些是有效分支。这些分支永远不会执行
+		// （opcode 只可能是 1..N 的合法值），所以错位不会影响语义。
+		static readonly string[] Decoys =
+		{
+			"n=n+1;w[n]=Stk[Inst[im+1]];",
+			"n=n+1;w[n]=Inst[im]+0;",
+			"Stk[Inst[im+1]]=w[n];n=n-1;",
+			"v=w[n];w[n]=w[n]+v;",
+			"v=w[n];n=n-1;w[n]=w[n]-v-1;",
+			"v=w[n];w[n]=w[n]*v;",
+			"v=w[n];n=n-1;w[n]=w[n]/v;",
+			"v=w[n];n=n-1;w[n]=w[n]^v;",
+			"v=w[n];n=n-1;w[n]=(w[n]<v) and 1 or 0;",
+			"v=w[n];n=n-1;if v then InstrPoint=Jt[Inst[im]] else InstrPoint=InstrPoint+2 end;",
+			"v=w[n];n=n-1;if not v then InstrPoint=Jt[Inst[im+1]] end;",
+			"InstrPoint=Jt[Inst[im]]+1;",
+			"k=w[n];n=n-1;w[n]=w[n][k+1];",
+			"v=w[n];k=w[n-1];t=w[n-2];n=n-2;t[k]=v;",
+			"n=n+1;w[n]=Upvalues[Inst[im+1]];",
+			"Upvalues[Inst[im]]=w[n+1];n=n-1;",
+			"w[n]=not w[n] and 1 or 0;",
+			"w[n]=#Stk[Inst[im]];",
+			"w[n]=-w[n]-1;",
+			"Top=w[n];n=n-2;",
+			"Inst=Instr[InstrPoint+2];",
+			"return Unpack(Stk,Inst[2],Inst[2]+Inst[3]+1);",
+			"return Stk[Inst[2]+1];",
+			"Jt[Inst[im]]=InstrPoint;",
+			"Env[Inst[im+1]]=w[n];n=n-1;",
+		};
+
 		private void Tree(StringBuilder sb, List<KeyValuePair<int, string>> e, int lo, int hi, string ind)
 		{
 			if (hi - lo == 1)
 			{
 				sb.Append(ind).Append("if op==").Append(e[lo].Key).Append(" then ").Append(e[lo].Value).Append('\n');
-				sb.Append(ind).Append("else return end\n");
+				// 假分支不能和这一叶的真分支逐字相同（否则 `if op==k then X else X end` 反而露馅）
+				string dec = Decoys[_r.Next(Decoys.Length)];
+				for (int t = 0; t < 6 && Trim(dec) == Trim(e[lo].Value); t++)
+					dec = Decoys[_r.Next(Decoys.Length)];
+				sb.Append(ind).Append("else ").Append(dec).Append(" end\n");
 				return;
 			}
 
