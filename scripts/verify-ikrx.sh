@@ -32,12 +32,12 @@ for src in "$SRC"/Tests/*.lua; do
     cp "$src" "$d/run/$name.lua"
 
     ( cd "$d/run"
-      # 60s 对 sha 这类重计算用例不够：VM 解释执行 + 微解释器后每条指令都要过一次查表派发
-      # （sha-time 约 77s 墙钟；删掉平坦化之前是 176s）
-      timeout 300 "$LUA" "$name.lua" >base.out 2>base.err; echo $? >base.code
-      timeout 300 "$DOTNET" "$DLL" "$name.lua" >obf.log 2>&1; echo $? >obf.code
+      # 60s 对 sha 这类重计算用例不够：VM 解释执行 + 微解释器后每条指令都要过一次查表派发，
+      # 再加 3.5.11 的取指自修改（每条指令现场解密 + 重新加密），sha-time 约 5 分 40 秒。
+      timeout 600 "$LUA" "$name.lua" >base.out 2>base.err; echo $? >base.code
+      timeout 600 "$DOTNET" "$DLL" "$name.lua" >obf.log 2>&1; echo $? >obf.code
       if [ -f out.lua ]; then
-          timeout 300 "$LUA" out.lua >new.out 2>new.err; echo $? >new.code
+          timeout 600 "$LUA" out.lua >new.out 2>new.err; echo $? >new.code
       else
           echo 127 >new.code
       fi ) </dev/null

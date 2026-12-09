@@ -685,6 +685,77 @@ return Unpack(zR, 2, zN);
 **外壳的明文指纹也已经清掉**：旧的诱饵串 `select(2,"IKRX",(function(…))` 不再出现，外壳换成 Luraph 15.2
 同形状的 `return setmetatable({…}, {}):字母()(...)`（见 3.6），里面只剩随机字母键和数字键。
 
+### 3.5.11 取指自修改：指令字节在运行中被反复改写
+
+到 3.5.9a 为止，指令区已经满足「产物里没有明文」，但反序列化那一步会把每条指令解出来放进
+`Instrs[Idx]`，之后整个解释过程读的都是这张常驻表。内存里 dump `Instrs` 就能一次拿走全部指令。
+
+3.5.11 把这张表删了：**指令在内存里也没有整表形态，且每次执行后都变**。
+
+```lua
+local XB = {}                                    -- 0..255 的异或组合表（65536 项，构建一次）
+for a = 0, 255 do for b = 0, 255 do XB[a * 256 + b] = BitXOR(a, b) end end
+
+local BB = {}                                    -- 存「已剥掉外层 XOR_KEY」的指令密文
+for Idx = 1, #ByteString do BB[Idx] = BitXOR(Byte(ByteString, Idx), XOR_KEY) end
+local PWB = {};                                  -- 解密过程中读过的明文字节
+local PF = 0;
+local IST = {0, 1, 0};                           -- 链式状态（原 IZ/IW/IV）
+
+Instrs = setmetatable({}, {__index = function(t, N) return IxF(N, ID) end});
+```
+
+`ID[Idx]` 不再是「解析好的指令」，只是**一条指令的起点快照**：
+
+```lua
+ID[Idx] = {起始Pos, 长度, IST[1], IST[2], IST[3], Consts};
+```
+
+`IxF(N, D)` 每次被取指时做四件事：
+
+1. 把 `Pos / IST[1..3]` 恢复成这条指令**第一次被解出来之前**的状态；
+2. 逐字节解密（`Ix8`），同时把读过的明文字节记进 `PWB`；
+3. 返回明文 `I`，供解释器执行；
+4. **用新种子把同一段明文重新加密写回**：
+
+   ```lua
+   BB[i] = XB[(((V - K1) % 256) * 256 + K2)];
+   D[N] = {o, Pos - o, a0, b0, 0, m[6]};   -- 快照改存「加密前」的状态
+   ```
+
+于是：
+
+| 时刻 | 指令区在内存/文件里的形态 |
+|---|---|
+| 产物文件里 | 密文，且不是任何时刻明文的可逆固定像（密钥流依赖执行次数） |
+| 反序列化后 | 仍然是密文 —— 没有 `Instrs[Idx]` 可以 dump |
+| 执行第 k 次时 | 只有 `PWB` 里「刚刚被执行过的那几条」是明文 |
+| 执行第 k+1 次时 | 同一段字节已被换过密钥重新加密，上一次 dump 的密文也对不上了 |
+
+**静态攻击的收益因此变成**：无论怎么读文件、怎么在启动后立刻把全局翻一遍，拿到的都是一张
+「接下来会用、但现在还是密文」的字节表；要拿到明文只能跟着解释器跑，而每跑一步，
+上一步拿到的又作废了。强度目标是**把成本从「读」换成「跑」**，不是不可读。
+
+**实现上的三个坑**（都已修，写在这里避免回归）：
+
+- **纯 Lua 的逐位异或顶不住**：`BitXOR` 是 8 次循环，每条指令 6 个字节、两次异或 = 每字节 16 次迭代，
+  sha-time 从 77 s 直接涨到 10 分钟以上。改成 256×256 的 `XB` 查表（构建一次约 0.2 s），
+  并且让 `BB` 只存「剥掉外层 XOR」的密文，读路径就只剩一次表索引。
+- **`IZ/IW/IV` 三个标量会被改名器撞名**：`Rename` 把不同 local 映射成同一个短名是常事
+  （现象是 `attempt to index upvalue 'cO'` 这类 nil）。跨函数共享的可变状态一律塞进**一个表**
+  （`IST`），表引用不会被拆名。
+- **同一条指令一个 tick 里会被取两次**（主循环一次、融合体内部一次）。加 `LC/LD/LI` 缓存
+  （键是 `N` 与所在 `D`）省掉一半重复解密，sha-time 从 6:23 降到 5:43。
+
+**性能代价**：sha-time 墙钟 1:17 → 5:43（约 4.5×），`scripts/verify-ikrx.sh` 的单用例
+`timeout` 因此从 300 s 提到 600 s。其余用例都在几秒内，回归仍是
+`PASS=20 / PASS*=1 / KNOWN=2 / FAIL=0`。
+
+**顺带修的稳定性问题**：VM 里手写局部量变多之后，`ShellTable` 的「表形参候选名」只从 52 个
+单字母里挑，会全部被占用而抛 `shell table: no free letter for the table parameter`
+（约 10% 的构建概率失败）。候选池改为「单字母优先、被占满则用两字母组合」，
+连跑 20 次 `opcodes` 全部成功。
+
 ### 3.6 外层壳：`return setmetatable({ … }, {}):字母()(...)`（对齐 Luraph 15.2）
 
 旧壳是 `return select(2,"IKRX",(function(标准库…)\n …VM… \nend)(标准库…))`：字符串诱饵 + 一个
@@ -692,7 +763,7 @@ return Unpack(zR, 2, zN);
 改由 `Obfuscator/ShellTable.cs` 的 `ShellTable.Build(vm, r)` 生成整段外壳：
 
 ```lua
--- 下面这个 X 就是「整张表」的形参：每轮是随机的单个字母（j / L / P / Q / J / H …），不再是固定的 j
+-- 下面这个 X 就是「整张表」的形参：每轮随机（优先单字母 j / L / P / Q / J / H …，单字母被占满时退到两字母），不再是固定的 j
 return setmetatable({[87]=function(X,...)local string,table,math,bit,print,getfenv,setmetatable,
                                     select,unpack,tonumber=j[74],j[13],…;  …整段 VM…  end,
                      uV=function(X,w,r,L,M) … end,
@@ -756,7 +827,7 @@ return setmetatable({[87]=function(X,...)local string,table,math,bit,print,getfe
 3. **不是一个大函数**：VM 本体一个（约 35 KB，对应 Luraph 的 `[87]` 38 KB），
    另外 10 个 `[数字]=function` 是 `function(...)…return function(...)…end end` 形态的小闭包（222 B ~ 1.4 KB），
    138 个字母键函数中位 335 B、最大 2.9 KB，里面是嵌套二分分支 + 元组返回 + `j[k](...)` 调用。
-4. **形态细节**：**表本身那个形参也是每轮随机的单个字母**（`a..z` / `A..Z` 里挑，实测出现过 `j / L / P / Q / J / H / G`），
+4. **形态细节**：**表本身那个形参也是每轮随机的**（`a..z` / `A..Z` 里挑，实测出现过 `j / L / P / Q / J / H / G`；52 个单字母被占满时退到两字母组合，见 3.5.11 末尾），
    后面的 4~12 个短名 —— **名字池每轮洗牌**，
    所以不会再固定成 `j,o,w,E,Z,h,…` 这一串（`j,w,r,L,M` / `j,G,d,v,U` / `j,e,e,W,o` 都可能），
    连「偶发重名遮蔽」也留着（`function(j,e,e,W,o)` 这种在真样本里有同款）；包裹函数的形参同样随机

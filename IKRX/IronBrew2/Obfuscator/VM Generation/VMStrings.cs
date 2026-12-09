@@ -87,32 +87,39 @@ end;
 
 -- 指令块另外一套流密码：初态由同一个 water-mark 派生但走另一组常数，
 -- 每读一个字节推进一次，每条指令读完还要拿 opcode 号和指令序号再搅一下。
+-- 指令区的字节拷成可写表：取指时解出来的那一小段用完立刻改写成新密文，
+-- 所以任何时刻内存里都只有「正在执行的那一条」是明文
+-- 每字节要过两次异或，纯 Lua 的逐位循环顶不住：先把 0..255 的组合拼成一张表
+local XB = {};
+for a = 0, 255 do for b = 0, 255 do XB[a * 256 + b] = BitXOR(a, b) end end
+-- BB 里存的是「已经剥掉外层 XOR_KEY 的密文」：读的时候不用再异或一次
+local BB = {};
+for Idx = 1, #ByteString do BB[Idx] = BitXOR(Byte(ByteString, Idx), XOR_KEY) end
+local PWB = {};
+local PF = 0;
+-- 同一条指令一个 tick 里会被取两次（主循环一次、融合体内部一次），第二次直接给上一次的结果
+local LC, LD, LI = 0, nil, nil;
+
 local IQ = @IM@;
-local IZ = 0;
-for Idx = 1, #PaySeed do IZ = (IZ * @IS@ + Byte(PaySeed, Idx) * 3 + 1) % IQ end;
-if IZ == 0 then IZ = 1 end;
-local IW = 1;
-local IV = 0;
+-- 指令块状态塞进表里：三个数字挤在一个 local 上，别让重命名把它们拆成同名变量
+local IST = {0, 1, 0};
+for Idx = 1, #PaySeed do IST[1] = (IST[1] * @IS@ + Byte(PaySeed, Idx) * 3 + 1) % IQ end;
+if IST[1] == 0 then IST[1] = 1 end;
 
-local function IxK()
-	return math.floor(IZ / @I7@) % 256, math.floor(IZ / @I8@) % 256;
-end;
-
-local function IxM(Q)
-	IV = IV + 1;
-	IZ = (IZ * @I0@ + Q * @I1@ + @I2@ + IV * @I3@) % IQ;
-	IW = (IW * @I6@ + Q) % IQ;
-	if IV % @I4@ == 0 then IZ = (IZ * @I5@ + IW + IV) % IQ end;
-	if IZ == 0 then IZ = 1 end;
-	if IW == 0 then IW = 1 end;
-end;
-
+-- 取一个字节：解密钥、查 XOR 表、推进链式状态。三件事挤在一个函数里 —— 这条路径每条
+-- 指令都会走一遍，多一次函数调用就是几百万次
 local function Ix8()
-	local K1, K2 = IxK();
-	local C = BitXOR(Byte(ByteString, Pos), XOR_KEY);
+	local S = IST[1];
+	local V = (XB[BB[Pos] * 256 + (S - S % @I8@) / @I8@ % 256] + (S - S % @I7@) / @I7@ % 256) % 256;
+	if PF == 1 then PWB[Pos] = V end
 	Pos = Pos + 1;
-	local V = (BitXOR(C, K2) + K1) % 256;
-	IxM(V);
+	local c = IST[3] + 1;
+	IST[3] = c;
+	IST[1] = (S * @I0@ + V * @I1@ + @I2@ + c * @I3@) % IQ;
+	IST[2] = (IST[2] * @I6@ + V) % IQ;
+	if c % @I4@ == 0 then IST[1] = (IST[1] * @I5@ + IST[2] + c) % IQ end
+	if IST[1] == 0 then IST[1] = 1 end
+	if IST[2] == 0 then IST[2] = 1 end
 	return V;
 end;
 
@@ -121,9 +128,78 @@ local function Ix32() local A, B, C, D = Ix8(), Ix8(), Ix8(), Ix8() return A + B
 
 -- 每条指令落地后再搅一遍：opcode 号和指令序号都进状态
 local function IxT(Q, N)
-	IZ = (IZ * @I9@ + Q * @IA@ + N * @IB@) % IQ;
-	IW = (IW + Q) % IQ;
-	if IZ == 0 then IZ = 1 end;
+	IST[1] = (IST[1] * @I9@ + Q * @IA@ + N * @IB@) % IQ;
+	IST[2] = (IST[2] + Q) % IQ;
+	if IST[1] == 0 then IST[1] = 1 end;
+end;
+
+-- 解一条指令。返回 nil = 这条是死的，永远不会被执行到
+local function IP(N, K)
+	local D = Ix8();
+	if (gBit(D, 1, 1) == 1) then return nil end
+	local Or = ORD[gBit(D, 4, 6) % 6 + 1];
+	local I = {Ix16(), nil, nil, nil};
+	I[1] = (I[1] - ((N * STATE_PM + STATE_PA) % 65536)) % 65536;
+	local t = gBit(D, 2, 3);
+	local u = gBit(D, 4, 4);
+	local a, w, q, y, s, z;
+	if (t == 0) then
+		for a = 1, 3 do w = Ix16() q = w % 2 y = (w - q) / 2 if q > 0 then y = K[y] end I[Or[a]] = y end
+	elseif (t < 3) then
+		for a = 1, 2 do
+			if ((u == 0) == (a == 1)) then s = 2 else s = 3 end
+			if (s == 2) then z = Ix16() else z = Ix32() end
+			q = z % 2 y = (z - q) / 2
+			if q > 0 then y = K[y] end
+			if ((t == 2) and (s == 3)) then y = y - 65536 end
+			I[s] = y
+		end
+	else
+		for a = 1, 3 do s = Or[a]
+			if (s == 3) then z = Ix32() else z = Ix16() end
+			q = z % 2 y = (z - q) / 2
+			if q > 0 then y = K[y] end
+			if (s == 3) then y = y - 65536 end
+			I[s] = y
+		end
+	end
+	return I;
+end;
+
+-- 取指：解密 -> 用新种子把同一段明文重新加密写回 -> 快照换新。
+-- 所以同一条指令每执行一次，流里那截密文就不一样；任何时刻只有这一条是明文。
+local function IxF(N, D)
+	if N == LC and D == LD then return LI end
+	local m = D[N];
+	if not m then return nil end
+	local o = m[1];
+	Pos = o; IST[1] = m[3]; IST[2] = m[4]; IST[3] = m[5];
+	PF = 1;
+	local I = IP(N, m[6]);
+	PF = 0;
+	local q = I and I[1] or 0;
+	local a = (IST[1] * @I9@ + q * @IA@ + IST[3]) % IQ;
+	local b = (IST[2] + q) % IQ;
+	local c = 0;
+	if a == 0 then a = 1 end
+	if b == 0 then b = 1 end
+	-- 加密用的起始状态要留下来：下次解密是从这个状态起算，不是从推进后的
+	local a0, b0 = a, b
+	for i = o, Pos - 1 do
+		local V = PWB[i];
+		local K1 = math.floor(a / @I7@) % 256;
+		local K2 = math.floor(a / @I8@) % 256;
+		BB[i] = XB[(((V - K1) % 256) * 256 + K2)];
+		c = c + 1;
+		a = (a * @I0@ + V * @I1@ + @I2@ + c * @I3@) % IQ;
+		b = (b * @I6@ + V) % IQ;
+		if c % @I4@ == 0 then a = (a * @I5@ + b + c) % IQ end
+		if a == 0 then a = 1 end
+		if b == 0 then b = 1 end
+	end
+	D[N] = {o, Pos - o, a0, b0, 0, m[6]};
+	LC = N; LD = D; LI = I;
+	return I;
 end;
 
 local function cByte()
@@ -183,12 +259,15 @@ end;
 
 local MT = {};
 local DP = 0;
+
 local gInt = gBits32;
 local function Rv(...) return {...}, Select('#', ...) end
 
 local function Deserialize()
 	DP = DP + 1
-    local Instrs = {};
+	-- 指令表本身是空的：所有条目都挂在 metatable 上，每次下标访问才现场解出来
+	local ID = {};
+	local Instrs = setmetatable({}, {__index = function(t, k) return IxF(k, ID) end});
     local Functions = {};
 	local Lines = {};
 	local JG = {};
@@ -313,7 +392,7 @@ local function Wrap(Chunk, Upvalues, Env)
 MC
 			while true do
 				Inst		= Instr[InstrPoint];
-				Enum		= Inst[OP_ENUM];";
+					Enum		= Inst[OP_ENUM];";
 		
 		public static string VMP3_LI = @"
 				InstrPoint	= InstrPoint + 1;

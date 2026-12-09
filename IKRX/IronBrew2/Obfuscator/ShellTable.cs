@@ -118,7 +118,15 @@ namespace IronBrew2.Obfuscator
 		};
 
 		// 表形参：单字母，大小写随机（26+26 里挑）
-		private static string RandomLetter(Random r) => Letters[r.Next(Letters.Length)];
+		// 表形参的候选名：单字母优先（更像手写），被占满了就退到两字母组合。
+		// 单字母只有 52 个，VM 里手写的局部量一多就会撞光 —— 不能只靠重试。
+		private static string RandomLetter(Random r)
+		{
+			if (r.Next(100) < 55)
+				return Letters[r.Next(Letters.Length)];
+
+			return Letters[r.Next(Letters.Length)].ToString() + Letters[r.Next(Letters.Length)];
+		}
 
 		private static string[] Params(Random r)
 		{

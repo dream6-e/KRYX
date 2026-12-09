@@ -1099,41 +1099,13 @@ local L       = math.floor;";
 						vm += "Chunk[3] = gBits8();";
 						break;
 					case ChunkStep.Instructions:
-						vm +=
-							$@"for Idx=1,Ix32() do
-	local D=Ix8();
-	local TK=0;
-	if (gBit(D,1,1)==0) then
-		local Or=ORD[gBit(D,4,6)%6+1];
-		local I={{Ix16(),nil,nil,nil}};
-		I[1]=(I[1]-((Idx*STATE_PM+STATE_PA)%65536))%65536;
-		local t=gBit(D,2,3);
-		local u=gBit(D,4,4);
-		local N,w,q,y,s,z;
-		if (t==0) then
-			for N=1,3 do w=Ix16() q=w%2 y=(w-q)/2 if q>0 then y=Consts[y] end I[Or[N]]=y end
-		elseif (t<3) then
-			for N=1,2 do
-				if ((u==0)==(N==1)) then s=2 else s=3 end
-				if (s==2) then z=Ix16() else z=Ix32() end
-				q=z%2 y=(z-q)/2
-				if q>0 then y=Consts[y] end
-				if ((t==2) and (s==3)) then y=y-65536 end
-				I[s]=y
-			end
-		else
-			for N=1,3 do s=Or[N]
-				if (s==3) then z=Ix32() else z=Ix16() end
-				q=z%2 y=(z-q)/2
-				if q>0 then y=Consts[y] end
-				if (s==3) then y=y-65536 end
-				I[s]=y
-			end
-		end
-		TK=I[1];
-		Instrs[Idx]=I;
-	end
-	IxT(TK,Idx);
+						// 只记元数据：这一条的密文区间 + 解密前的状态快照；明文用完即丢
+						vm += $@"for Idx=1,Ix32() do
+	local O0=Pos;
+	local S1,S2,S3=IST[1],IST[2],IST[3];
+	local I=IP(Idx,Consts);
+	ID[Idx]={{O0,Pos-O0,S1,S2,S3,Consts}};
+	IxT(I and I[1] or 0,Idx);
 end;";
 						break;
 					case ChunkStep.JumpTable:
