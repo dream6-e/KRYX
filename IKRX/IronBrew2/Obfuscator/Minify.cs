@@ -28,10 +28,13 @@ namespace IronBrew2.Obfuscator
 			if (t.Count == 0) return "";
 
 			bool[] semi = new bool[t.Count];
+			bool[] drop;
 
 			try
 			{
-				new Parser(t, semi).Chunk();
+				Parser p = new Parser(t, semi);
+				p.Chunk();
+				drop = p.Drops();
 			}
 			catch (Exception ex)
 			{
@@ -45,6 +48,8 @@ namespace IronBrew2.Obfuscator
 
 			for (int i = 0; i < t.Count; i++)
 			{
+				if (drop[i]) continue;                     // 被拆掉的 do / end
+
 				string cur = t[i];
 
 				if (cur == ";" && prev == ";") continue;   // 5.1 不认空语句
@@ -109,9 +114,18 @@ namespace IronBrew2.Obfuscator
 
 		private sealed class Parser
 		{
+			private sealed class DoInfo
+			{
+				public int DoTok, EndTok, Depth, Stmts;
+				public bool HasLocal, HasReturn, HasBreak;
+			}
+
 			private readonly List<string> _t;
 			private readonly bool[] _semi;
+			private readonly List<DoInfo> _dos = new List<DoInfo>();
+			private readonly Stack<DoInfo> _open = new Stack<DoInfo>();
 			private int _p;
+			private int _depth;
 
 			public Parser(List<string> toks, bool[] semi)
 			{
@@ -166,12 +180,34 @@ namespace IronBrew2.Obfuscator
 
 			private void Block()
 			{
+				_depth++;
+
 				while (_p < _t.Count)
 				{
 					string w = Peek();
-					if (w == "end" || w == "else" || w == "elseif" || w == "until") return;
+					if (w == "end" || w == "else" || w == "elseif" || w == "until") break;
+
+					bool local = w == "local";
+					bool ret = w == "return";
+					bool brk = w == "break";
+
 					Statement();
+
+					// 只统计「这一层块」里的顶层语句，嵌套 if/for 里的不算
+					if (_open.Count > 0)
+					{
+						DoInfo d = _open.Peek();
+						if (d.Depth == _depth)
+						{
+							d.Stmts++;
+							if (local) d.HasLocal = true;
+							if (ret) d.HasReturn = true;
+							if (brk) d.HasBreak = true;
+						}
+					}
 				}
+
+				_depth--;
 			}
 
 			private void Statement()
@@ -185,11 +221,18 @@ namespace IronBrew2.Obfuscator
 						return;
 
 					case "do":
+					{
+						DoInfo d = new DoInfo { DoTok = _p, Depth = _depth + 1 };
+						_open.Push(d);
 						_p++;
 						Block();
 						Expect("end");
+						d.EndTok = _p - 1;
+						_open.Pop();
+						_dos.Add(d);
 						MarkEnd();
 						return;
+					}
 
 					case "while":
 						_p++;
@@ -327,6 +370,47 @@ namespace IronBrew2.Obfuscator
 				}
 
 				MarkEnd();
+			}
+
+			// 只包一条语句的 do ... end 直接拆掉（语句本身就是合法语句）；
+			// 里面带 local 的不拆（拆了变量会漏到外层作用域），
+			// return / break 只有在它已经是所在块的最后一句时才拆（5.1 要求它们是块尾）。
+			public bool[] Drops()
+			{
+				bool[] drop = new bool[_t.Count];
+
+				foreach (DoInfo d in _dos)
+				{
+					if (d.HasLocal || d.EndTok <= d.DoTok) continue;
+
+					if (d.Stmts == 0)
+					{
+						drop[d.DoTok] = drop[d.EndTok] = true;
+						continue;
+					}
+
+					if (d.Stmts != 1) continue;
+
+					if ((d.HasReturn || d.HasBreak) && !AtBlockEnd(d.EndTok)) continue;
+
+					drop[d.DoTok] = drop[d.EndTok] = true;
+					_semi[d.EndTok] = false;   // 语句尾的 ';' 已经标在内层语句上了
+				}
+
+				return drop;
+			}
+
+			// 'end' 之后除了 ';' 就只剩块的结束符 → 说明这是所在块的最后一条语句
+			private bool AtBlockEnd(int endTok)
+			{
+				for (int k = endTok + 1; k < _t.Count; k++)
+				{
+					string w = _t[k];
+					if (w == ";") continue;
+					return w == "end" || w == "else" || w == "elseif" || w == "until";
+				}
+
+				return true;
 			}
 
 			private void FuncBody()

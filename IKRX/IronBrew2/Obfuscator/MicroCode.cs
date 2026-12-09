@@ -109,7 +109,7 @@ namespace IronBrew2.Obfuscator
 				Path = "RET";
 				List<int> rc = new List<int>();
 				Build(rc, ret, 0);
-				// 必须包一层 do ... end：return 之后不能再跟语句，
+				// 返回族必须留一层块：return 之后不能再跟语句，
 				// 而死叶子和融合体会在它后面继续拼东西
 				return "do return " + Call(Program(rc)) + " end";
 			}
@@ -121,7 +121,9 @@ namespace IronBrew2.Obfuscator
 				bool ends = code[code.Count - 2] == Ix("RET0") || code[code.Count - 2] == Ix("RET1")
 					|| code[code.Count - 2] == Ix("RET2") || code[code.Count - 2] == Ix("RETN")
 					|| code[code.Count - 2] == Ix("RETT") || code[code.Count - 2] == Ix("TCALL");
-				return ends ? ("do return " + Call(Program(code)) + " end") : ("do " + Call(Program(code)) + " end");
+				// 不带 return 的体直接就是「一次函数调用」，它本身就是合法语句，
+				// 不需要再包 do ... end（少了两个 token、也少一层块）
+				return ends ? ("do return " + Call(Program(code)) + " end") : Call(Program(code));
 			}
 
 			if (t.Contains("return"))
@@ -136,7 +138,8 @@ namespace IronBrew2.Obfuscator
 			List<int> zc = new List<int>();
 			zc.Add(Index["Z"] + 1);
 			zc.Add(ZBody(Mutated(t)));
-			return "do " + Call(Program(zc)) + " end";
+			// 同样是「调用闭包表里的结构体」一句话，不需要 do ... end
+			return Call(Program(zc));
 		}
 
 		private string Dbg(List<int> code)
