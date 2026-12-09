@@ -659,27 +659,60 @@ local GSub    = string.gsub;";
 				int lcgC = mr.Next(1000, 268435000);
 				int lcgS = mr.Next(1, 268435000);
 
+				// 解码器照 15.2 的形态摊开：一张按数字键存的 handler 表 + 一个二分派发的状态机，
+				// 每个 handler 自己带 2 个分支（靠传入的状态号 `s` 选），返回下一状态。
+				// 状态 id、比较阈值都不连续，也不按顺序，纯粹照着 15.2 的观感来。
+				string mk = "(" + MaskA + "*n+" + MaskB + ")%256";
+				string mc = MaskC.ToString();
+
 				vm += PayloadWatermarkDefs
-					+ "local LcgCell={" + lcgS + "};local LcgStep=function(t)t[1]=(" + lcgA
-					+ "*t[1]+" + lcgC + ")%268435456;return t[1] end;"
+					+ "local LcgCell={" + lcgS + "};local LcgStep=function(t)t[1]=(" + lcgA + "*t[1]+" + lcgC + ")%268435456;return t[1] end;"
 					+ "local XorTab={}for a=0,15 do for b=0,15 do local r,m,p,q=0,1,a,b for k=0,3 do local x,y=p%2,q%2 if x~=y then r=r+m end p=(p-x)/2 q=(q-y)/2 m=m*2 end XorTab[a*16+b]=r end end;"
 					+ "local function Xor8(a,b)local ah=(a-a%16)/16 local bh=(b-b%16)/16 return XorTab[ah*16+bh]*16+XorTab[(a%16)*16+(b%16)] end;"
-					+ "local function decompress(b)local S=Sub(b,1," + SeedLength + ")b=Sub(b," + (SeedLength + 1) + ");"
-					+ "local P={}for c=33,126 do if c~=34 and c~=39 and c~=63 and c~=91 and c~=92 and c~=93 then P[#P+1]=Char(c)end end;"
-					+ "local s=0 for k=1,#S do s=(s*31+Byte(S,k))%2147483647 end if s==0 then s=1 end;"
-					+ "local function nx()local hh=math.floor(s/127773)local ll=s-hh*127773 s=16807*ll-2836*hh if s<0 then s=s+2147483647 end return s end;"
-					+ "for i=#P,2,-1 do local j=nx()%(i)+1 local t=P[i] P[i]=P[j] P[j]=t end;"
-					+ "local A=Concat(P,'',1,85)local V={}for h=0,84 do local x=(h+1)%85 V[Sub(A,x+1,x+1)]=h end;"
-					+ "local W=" + PayloadWatermarkLua + " local p=string.find(b,'" + PayloadMask + "',1,true)"
-					+ "if p then b=Sub(b,1,p-1)..W..Sub(b,p+6)b=Sub(b,1,p-1)..Sub(b,p+#W)end;"
-					+ "local t={}local i=1;local n=0;while i<=#b do local v=0;for h=i,i+4 do v=v*85+V[Sub(b,h,h)]end;i=i+5;"
-					+ "for h=3,0,-1 do n=n+1;t[n]=Char(Xor8(Xor8(math.floor(v/256^h)%256,(" + MaskA + "*n+" + MaskB + ")%256)," + MaskC + "))end end;"
-					+ "local q=Concat(t);local L=Byte(q,1)*16777216+Byte(q,2)*65536+Byte(q,3)*256+Byte(q,4);q=Sub(q,5,L+4);"
-					+ "local c,d,e='','',{}local f=256;local g={}for h=0,f-1 do g[h]=Char(h)end;i=1;"
-					+ "local function k()local l=Byte(q,i)i=i+1;local m=0;for h=i,i+l-1 do m=m*256+Byte(q,h)end i=i+l;return m end;"
-					+ "c=Char(k())e[1]=c;while i<#q do local n=k()if g[n]then d=g[n]else d=c..Sub(c, 1,1)end;g[f]=c..Sub(d, 1,1)"
-					+ "e[#e+1],c,f=d,d,f+1 end;return Concat(e),S end;";
-				vm += "local ByteString,PaySeed=decompress('" + CompressedToString(Compress(bs)) + "');\n";
+
+					// ---- handler 表（数字键，跟 15.2 一样随手挑的号）----
+					+ "local PayFn={};local PaySt={};"
+
+					// 17 / 18：切魔数头 + 建可打印字符池
+					+ "PayFn[17]=function(j,s,T)if s<=17 then T[2]=Sub(T[1],1," + SeedLength + ")T[1]=Sub(T[1]," + (SeedLength + 1) + ")T[3]={}return 18 else "
+					+ "local k=T[3]for i=33,126 do if i~=34 and i~=39 and i~=63 and i~=91 and i~=92 and i~=93 then k[#k+1]=Char(i)end end "
+					+ "local u=0 for i=1,#T[2] do u=(u*31+Byte(T[2],i))%2147483647 end if u==0 then u=1 end T[7]=u return 29 end end;"
+
+					// 29 / 30：Park–Miller 洗牌 + 正反字母表
+					+ "PayFn[29]=function(j,s,T)if s<=29 then local u=T[7]local k=T[3]"
+					+ "local function nx()local a=math.floor(u/127773)local l=u-a*127773 u=16807*l-2836*a if u<0 then u=u+2147483647 end return u end "
+					+ "for i=#k,2,-1 do local x=nx()%(i)+1 local t=k[i]k[i]=k[x]k[x]=t end return 30 else "
+					+ "local c=Concat(T[3],'',1,85)local V={}for i=0,84 do local x=(i+1)%85 V[Sub(c,x+1,x+1)]=i end T[4]=c T[5]=V return 41 end end;"
+
+					// 41 / 42：水印换回 + base85 还原（就地解仿射掩码）
+					+ "PayFn[41]=function(j,s,T)if s<=41 then local W=" + PayloadWatermarkLua + " local p=string.find(T[1],'" + PayloadMask + "',1,true)"
+					+ "if p then local b=T[1]b=Sub(b,1,p-1)..W..Sub(b,p+6)T[1]=Sub(b,1,p-1)..Sub(b,p+#W)end return 42 else "
+					+ "local b=T[1]local V=T[5]local t={}local n=0 local i=1 while i<=#b do local v=0 for h=i,i+4 do v=v*85+V[Sub(b,h,h)]end i=i+5 "
+					+ "for h=3,0,-1 do n=n+1 t[n]=Char(Xor8(Xor8(math.floor(v/256^h)%256," + mk + ")," + mc + "))end end T[6]=t return 53 end end;"
+
+					// 53 / 54：取长度 + LZW 字典初始化
+					+ "PayFn[53]=function(j,s,T)if s<=53 then local q=Concat(T[6])local n=Byte(q,1)*16777216+Byte(q,2)*65536+Byte(q,3)*256+Byte(q,4)"
+					+ "T[6]=Sub(q,5,n+4)return 54 else local g={}for i=0,255 do g[i]=Char(i)end T[10]=g T[11]='' T[12]=256 T[13]={} T[14]=1 return 66 end end;"
+
+					// 66 / 67：第一个 LZW 码 + 主体循环
+					+ "PayFn[66]=function(j,s,T)if s<=66 then local q=T[6]local i=T[14]local l=Byte(q,i)i=i+1 local m=0"
+					+ "for h=i,i+l-1 do m=m*256+Byte(q,h)end i=i+l T[14]=i local c=Char(m)T[11]=c T[13][1]=c return 67 else "
+					+ "local q=T[6]local i=T[14]if i>=#q then return 78 end local l=Byte(q,i)i=i+1 local m=0"
+					+ "for h=i,i+l-1 do m=m*256+Byte(q,h)end i=i+l T[14]=i local g=T[10]local c=T[11]local d "
+					+ "if g[m]then d=g[m]else d=c..Sub(c,1,1)end g[T[12]]=c..Sub(d,1,1)"
+					+ "T[13][#T[13]+1]=d T[11]=d T[12]=T[12]+1 return 67 end end;"
+
+					// 78：收尾
+					+ "PayFn[78]=function(j,s,T)T[9]=Concat(T[13])return nil end;"
+
+					// ---- 二分派发（照 15.2 的 if s<=… 嵌套树），叶子只调一个 handler ----
+					+ "local function PayRun(b)PaySt[1]=b local s=17 while s do "
+					+ "if s<=30 then if s<=18 then s=PayFn[17](PayFn,s,PaySt)else s=PayFn[29](PayFn,s,PaySt)end "
+					+ "else if s<=54 then if s<=42 then s=PayFn[41](PayFn,s,PaySt)else s=PayFn[53](PayFn,s,PaySt)end "
+					+ "else if s<=67 then s=PayFn[66](PayFn,s,PaySt)else s=PayFn[78](PayFn,s,PaySt)end end end end "
+					+ "return PaySt[9],PaySt[2] end;";
+
+				vm += "local ByteString,PaySeed=PayRun([==[" + CompressedToString(Compress(bs)) + "]==]);\n";
 			}
 			else
 			{
