@@ -95,11 +95,6 @@ for a = 0, 255 do for b = 0, 255 do XB[a * 256 + b] = BitXOR(a, b) end end
 -- BB 里存的是「已经剥掉外层 XOR_KEY 的密文」：读的时候不用再异或一次
 local BB = {};
 for Idx = 1, #ByteString do BB[Idx] = BitXOR(Byte(ByteString, Idx), XOR_KEY) end
-local PWB = {};
-local PF = 0;
--- 同一条指令一个 tick 里会被取两次（主循环一次、融合体内部一次），第二次直接给上一次的结果
-local LC, LD, LI = 0, nil, nil;
-
 local IQ = @IM@;
 -- 指令块状态塞进表里：三个数字挤在一个 local 上，别让重命名把它们拆成同名变量
 local IST = {0, 1, 0};
@@ -111,7 +106,6 @@ if IST[1] == 0 then IST[1] = 1 end;
 local function Ix8()
 	local S = IST[1];
 	local V = (XB[BB[Pos] * 256 + (S - S % @I8@) / @I8@ % 256] + (S - S % @I7@) / @I7@ % 256) % 256;
-	if PF == 1 then PWB[Pos] = V end
 	Pos = Pos + 1;
 	local c = IST[3] + 1;
 	IST[3] = c;
@@ -166,39 +160,16 @@ local function IP(N, K)
 	return I;
 end;
 
--- 取指：解密 -> 用新种子把同一段明文重新加密写回 -> 快照换新。
--- 所以同一条指令每执行一次，流里那截密文就不一样；任何时刻只有这一条是明文。
+-- 取指：第一次碰到才解，解完就把自己的元数据改写成「已解，明文在这」。
+-- 之后任何一次再取指都直接拿到明文，不再解密 —— 就是 15.2 的 SMC 形态：
+-- 解密动作只活一次，指令表在执行过程中被自己改写掉。
 local function IxF(N, D)
-	if N == LC and D == LD then return LI end
 	local m = D[N];
 	if not m then return nil end
-	local o = m[1];
-	Pos = o; IST[1] = m[3]; IST[2] = m[4]; IST[3] = m[5];
-	PF = 1;
+	if m[2] == 0 then return m[6] end
+	Pos = m[1]; IST[1] = m[3]; IST[2] = m[4]; IST[3] = m[5];
 	local I = IP(N, m[6]);
-	PF = 0;
-	local q = I and I[1] or 0;
-	local a = (IST[1] * @I9@ + q * @IA@ + IST[3]) % IQ;
-	local b = (IST[2] + q) % IQ;
-	local c = 0;
-	if a == 0 then a = 1 end
-	if b == 0 then b = 1 end
-	-- 加密用的起始状态要留下来：下次解密是从这个状态起算，不是从推进后的
-	local a0, b0 = a, b
-	for i = o, Pos - 1 do
-		local V = PWB[i];
-		local K1 = math.floor(a / @I7@) % 256;
-		local K2 = math.floor(a / @I8@) % 256;
-		BB[i] = XB[(((V - K1) % 256) * 256 + K2)];
-		c = c + 1;
-		a = (a * @I0@ + V * @I1@ + @I2@ + c * @I3@) % IQ;
-		b = (b * @I6@ + V) % IQ;
-		if c % @I4@ == 0 then a = (a * @I5@ + b + c) % IQ end
-		if a == 0 then a = 1 end
-		if b == 0 then b = 1 end
-	end
-	D[N] = {o, Pos - o, a0, b0, 0, m[6]};
-	LC = N; LD = D; LI = I;
+	D[N] = {0, 0, 0, 0, 0, I};
 	return I;
 end;
 
@@ -267,7 +238,8 @@ local function Deserialize()
 	DP = DP + 1
 	-- 指令表本身是空的：所有条目都挂在 metatable 上，每次下标访问才现场解出来
 	local ID = {};
-	local Instrs = setmetatable({}, {__index = function(t, k) return IxF(k, ID) end});
+	-- 第一次取指后把结果写回表里：之后 rawget 命中，连元方法都不走
+	local Instrs = setmetatable({}, {__index = function(t, k) local I = IxF(k, ID) if I then rawset(t, k, I) end return I end});
     local Functions = {};
 	local Lines = {};
 	local JG = {};
