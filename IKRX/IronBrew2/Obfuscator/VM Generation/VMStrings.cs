@@ -160,19 +160,6 @@ local function IP(N, K)
 	return I;
 end;
 
--- 取指：第一次碰到才解，解完就把自己的元数据改写成「已解，明文在这」。
--- 之后任何一次再取指都直接拿到明文，不再解密 —— 就是 15.2 的 SMC 形态：
--- 解密动作只活一次，指令表在执行过程中被自己改写掉。
-local function IxF(N, D)
-	local m = D[N];
-	if not m then return nil end
-	if m[2] == 0 then return m[6] end
-	Pos = m[1]; IST[1] = m[3]; IST[2] = m[4]; IST[3] = m[5];
-	local I = IP(N, m[6]);
-	D[N] = {0, 0, 0, 0, 0, I};
-	return I;
-end;
-
 local function cByte()
 	local K1, K2 = cKey();
 	local C = BitXOR(Byte(ByteString, Pos), XOR_KEY);
@@ -236,10 +223,8 @@ local function Rv(...) return {...}, Select('#', ...) end
 
 local function Deserialize()
 	DP = DP + 1
-	-- 指令表本身是空的：所有条目都挂在 metatable 上，每次下标访问才现场解出来
-	local ID = {};
-	-- 第一次取指后把结果写回表里：之后 rawget 命中，连元方法都不走
-	local Instrs = setmetatable({}, {__index = function(t, k) local I = IxF(k, ID) if I then rawset(t, k, I) end return I end});
+	-- 普通数组：反序列化时把指令解出来直接写回这一格，运行时直读（15.2 的 wI[J]=EI 形状）
+	local Instrs = {};
     local Functions = {};
 	local Lines = {};
 	local JG = {};
@@ -373,7 +358,7 @@ local function Wrap(Chunk, Upvalues, Env)
 
 		A, B = Rv(XPCall(Loop, zC))
 		if not A[1] then
-			local line = Chunk[7][InstrPoint] or '?'
+			local line = Chunk[4][InstrPoint] or '?'
 			Error('PFX:' .. line .. ': ' .. A[2], 0)
 		else
 			return Unpack(A, 2, B)

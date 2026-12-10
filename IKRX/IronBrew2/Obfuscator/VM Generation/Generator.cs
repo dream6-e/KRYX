@@ -1125,7 +1125,7 @@ local L       = math.floor;";
 	local O0=Pos;
 	local S1,S2,S3=IST[1],IST[2],IST[3];
 	local I=IP(Idx,Consts);
-	ID[Idx]={{O0,Pos-O0,S1,S2,S3,Consts}};
+	if I then Instrs[Idx]=I end;
 	IxT(I and I[1] or 0,Idx);
 end;";
 						break;
