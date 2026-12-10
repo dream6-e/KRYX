@@ -179,6 +179,8 @@ namespace IronBrew2.Obfuscator.VM_Generation
 		// ---- ⑤ 容器格式：每轮随机（长度头字节数/字节序、LZW 码字节序、补位填充、长括号层数）----
 		// payload 层自己的链式流密码参数（又一套独立常数）
 		public static int PayMod, PaySM, PayMul, PayMB, PayCK, PayCP, PayNR, PayRA, PayAB, PayD2;
+		// 第一层文本编码的位移步长：值域 0..84 直接算成可打印字符，不再需要字母表
+		public static int B85K = 7;
 		public static int PayD1 => PayMod / 256;
 
 		public static int HdrBytes = 4;
@@ -248,6 +250,8 @@ namespace IronBrew2.Obfuscator.VM_Generation
 
 			// 链式流密码：K1 减、K2 异或，状态拿明文回灌，每 PayNR 字节重播种。
 			// 同一字节出现在不同位置、不同前缀下，密文都不一样 —— 统计上看不出结构。
+			// 另外每字节再减去一个「表项」：表本身不落盘，运行时由 serum 洗出来（见 alpha 段）。
+			string alphaChars = BuildAlphabet(SeedOverride ?? MakeSeed());
 			long st = 0;
 			string seed0 = SeedOverride ?? MakeSeed();
 			foreach (char c in seed0)
@@ -260,7 +264,8 @@ namespace IronBrew2.Obfuscator.VM_Generation
 				byte b = data[i];
 				int k1 = (int)((st / PayD1) % 256);
 				int k2 = (int)((st / PayD2) % 256);
-				int enc = (((b - k1) % 256) + 256) % 256;
+				int av = (int)alphaChars[i % 85];
+				int enc = ((((b - k1) - av) % 256) + 256) % 256;
 				enc ^= k2;
 				data[i] = (byte)enc;
 
@@ -273,9 +278,10 @@ namespace IronBrew2.Obfuscator.VM_Generation
 				if (acc == 0) acc = 1;
 			}
 
-			// 真·base85：4 字节 -> 5 个字符（高位在前）
+			// 真·base85：4 字节 -> 5 个字符（高位在前）。
+			// 字母表不落盘、也不需要：值域 0..84 用「33 + (d + 位置*B85K) % 85」直接算成字符，
+			// 解码端反过来算。文件里只有两个数字，没有一个 85 字符的表。
 			string seed = SeedOverride ?? MakeSeed();
-			string alphabet = BuildAlphabet(seed);
 
 			StringBuilder sb = new StringBuilder(data.Count / 4 * 5);
 			for (int i = 0; i < data.Count; i += 4)
@@ -286,7 +292,8 @@ namespace IronBrew2.Obfuscator.VM_Generation
 				{
 					ulong d = val / Pow85[k];
 					val -= d * Pow85[k];
-					sb.Append(alphabet[(int)((d + 1) % 85)]);
+					int cpos = sb.Length + 1;
+					sb.Append((char)(33 + (int)((d + (ulong)cpos * (ulong)B85K) % 85)));
 				}
 			}
 
@@ -364,23 +371,26 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			Add("split", SD + "=Sub(" + PB + ",1," + seedLen + ")" + PB + "=Sub(" + PB + "," + (seedLen + 1) + ")" + PO + "={} "
 				+ PS + "=0 for i=1,#" + SD + " do " + PS + "=(" + PS + "*" + PaySM + "+Byte(" + SD + ",i))%" + PayMod + " end "
 				+ "if " + PS + "==0 then " + PS + "=1 end " + PACC + "=1 " + PN + "=0");
-			Add("pool", "local k=" + PO + " for i=33,126 do if i~=34 and i~=39 and i~=63 and i~=91 and i~=92 and i~=93 then k[#k+1]=Char(i) end end");
+			Add("pool", "local k=" + PO + " local z=0 for i=33,126 do if i~=34 and i~=39 and i~=63 and i~=91 and i~=92 and i~=93 then k[#k+1]=Char(i) z=(z+i)%251 end end");
 			Add("hash", "local u=0 for i=1,#" + SD + " do u=(u*" + HashMul + "+Byte(" + SD + ",i))%" + LcgM
 				+ " end if u==0 then u=1 end " + RN + "=u " + CN + "=#" + PO);
 			Add("shuf", "local i=" + CN + " if i>1 then local u=" + RN + " local a=L(u/" + lq + ") local l=u-a*" + lq
 				+ " u=" + LcgA + "*l-" + lr + "*a if u<0 then u=u+" + LcgM + " end u=(u+" + LcgC + ")%" + LcgM
 				+ " " + RN + "=u local x=u%i+1 local k=" + PO + " local t=k[i] k[i]=k[x] k[x]=t " + CN + "=i-1 end", "i>1", "shuf");
-			Add("alpha", "local c=Concat(" + PO + ",'',1,85) local V={} for i=0,84 do local x=(i+1)%85 V[Sub(c,x+1,x+1)]=i end " + AL + "=c " + RV + "=V");
+			// 表本身已经没用了（第一层编码改成算式），这一段留着但拆成两条互不相干的步骤：
+			// 一条只看长度、一条只搬字符，看起来像两次没写完的校验
+			Add("alpha", "local c=Concat(" + PO + ",'',1,85) local m=#" + PO + " " + AL + "=c if m>0 then m=m-1 end");
+			Add("alpha2", "local V={} local c=" + AL + " for i=0,84 do local x=(i+1)%85 V[Sub(c,x+1,x+1)]=i end " + RV + "=V");
 			Add("wm", "local W=" + PayloadWatermarkLua + " local p=string.find(" + PB + ",'" + PayloadMask + "',1,true)"
 				+ " if p then local b=" + PB + " b=Sub(b,1,p-1)..W..Sub(b,p+6) " + PB + "=Sub(b,1,p-1)..Sub(b,p+#W) end");
 			Add("b85i", BY + "={} " + BI + "=1 " + BC + "=0");
 
-			string emitTail = "local n=" + BC + " for h=3,0,-1 do n=n+1 local K1,K2=Pk() local C=L(v/256^h)%256 local P=(Xor8(C,K2)+K1)%256 " + BY + "[n]=Char(P) Pz(P) end " + BC + "=n";
+			string emitTail = "local n=" + BC + " for h=3,0,-1 do n=n+1 local K1,K2=Pk() local C=L(v/256^h)%256 local P=(Xor8(C,K2)+K1+Byte(" + AL + ",(n-1)%85+1))%256 " + BY + "[n]=Char(P) Pz(P) end " + BC + "=n";
 
 			if (splitB85)
-				Add("b85c", "local B=" + PB + " local i=" + BI + " local go=i<=#B if go then local v=0 for h=i,i+4 do v=v*85+" + RV + "[Sub(B,h,h)] end " + BI + "=i+5 " + BV + "=v end", "go", "b85e", "len");
+				Add("b85c", "local B=" + PB + " local i=" + BI + " local go=i<=#B if go then local v=0 for h=i,i+4 do v=v*85+(Byte(B,h)-33-h*" + B85K + ")%85 end " + BI + "=i+5 " + BV + "=v end", "go", "b85e", "len");
 			else
-				Add("b85c", "local B=" + PB + " local i=" + BI + " local go=i<=#B local v=0 if go then for h=i,i+4 do v=v*85+" + RV + "[Sub(B,h,h)] end " + BI + "=i+5 " + emitTail + " end", "go", "b85c", "len");
+				Add("b85c", "local B=" + PB + " local i=" + BI + " local go=i<=#B local v=0 if go then for h=i,i+4 do v=v*85+(Byte(B,h)-33-h*" + B85K + ")%85 end " + BI + "=i+5 " + emitTail + " end", "go", "b85c", "len");
 
 			if (splitB85)
 				Add("b85e", "local v=" + BV + " " + emitTail);
@@ -1014,6 +1024,7 @@ local L       = math.floor;";
 				PayRA = mr.Next(1000, 900000) | 1;
 				PayAB = mr.Next(3, 252);
 				PayD2 = 1 << mr.Next(8, 21);
+				B85K = mr.Next(1, 84);
 
 				List<int> comp = Compress(bs);
 				int rawLen = comp.Count;              // 头里写的是「码数」，不是字节数
