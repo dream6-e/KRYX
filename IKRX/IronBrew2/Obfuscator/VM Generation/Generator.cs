@@ -115,6 +115,19 @@ namespace IronBrew2.Obfuscator.VM_Generation
 
 		private static string MakeSeed() => MagicText;
 
+		// p(k) = (a*k + b) mod 85，a 必须与 85 互质才是置换。85 = 5*17，
+		// 所以把 5 和 17 的倍数各挪一格就够（挪完仍然 <= 85）
+		internal static int AffineA(long s)
+		{
+			int a = 1 + (int)(s % 85);
+			if (a % 5 == 0) a++;
+			if (a % 17 == 0) a++;
+			if (a > 85) a -= 85;
+			return a;
+		}
+
+		internal static int AffineB(long s) => (int)(((s - s % 85) / 85) % 85);
+
 		private static string BuildAlphabet(string seedText)
 		{
 			List<char> pool = new List<char>(88);
@@ -128,14 +141,14 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			foreach (char c in seedText) s = (s * HashMul + c) % LcgM;
 			if (s == 0) s = 1;
 
-			for (int i = pool.Count - 1; i > 0; i--)
-			{
-				s = NextRandom(s);
-				int j = (int)(s % (i + 1));
-				char tmp = pool[i]; pool[i] = pool[j]; pool[j] = tmp;
-			}
-
-			return new string(pool.Take(85).ToArray());
+			// 不再做 Fisher-Yates：表就是「池子的仿射置换」p(k) = (a*k + b) mod 85。
+			// 任意位置的字符都能直接算出来，所以运行时不需要把 85 个字符摆成一张表 ——
+			// 内存里从头到尾没有这张表，只有池子和两个数字。
+			int a = AffineA(s);
+			int b = AffineB(s);
+			StringBuilder al = new StringBuilder(85);
+			for (int k = 0; k < 85; k++) al.Append(pool[(a * k + b) % 85]);
+			return al.ToString();
 		}
 
 		// 水印字符：ɯ（U+026F，UTF-8 = C9 AF，2 字节）。编码时插进 payload 的一个随机位置，
@@ -319,7 +332,7 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			string[] names =
 			{
 				"payload", "seed", "pool", "alpha", "rev", "bytes", "rng", "cnt", "result",
-				"dict", "cur", "dsize", "out", "cidx", "bidx", "bcnt", "bval"
+				"dict", "cur", "dsize", "out", "cidx", "bidx", "bcnt", "bval", "step", "off"
 			};
 			List<int> avail = new List<int>();
 			for (int i = 1; i <= 26; i++) avail.Add(i);
@@ -361,7 +374,7 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			var seq = new List<(string name, string body, string cond, string tru, string fls)>();
 			void Add(string n, string b, string c = null, string t = null, string f = null) => seq.Add((n, b, c, t, f));
 
-			string PB = SL("payload"), SD = SL("seed"), PO = SL("pool"), AL = SL("alpha"), RV = SL("rev");
+			string PB = SL("payload"), SD = SL("seed"), PO = SL("pool"), AL = SL("alpha"), RV = SL("rev"), AB = SL("step"), BB = SL("off");
 			string BY = SL("bytes"), RN = SL("rng"), CN = SL("cnt"), RS = SL("result");
 			string DI = SL("dict"), CU = SL("cur"), DS = SL("dsize"), OU = SL("out");
 			string CI = SL("cidx"), BI = SL("bidx"), BC = SL("bcnt"), BV = SL("bval");
@@ -374,18 +387,15 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			Add("pool", "local k=" + PO + " local z=0 for i=33,126 do if i~=34 and i~=39 and i~=63 and i~=91 and i~=92 and i~=93 then k[#k+1]=Char(i) z=(z+i)%251 end end");
 			Add("hash", "local u=0 for i=1,#" + SD + " do u=(u*" + HashMul + "+Byte(" + SD + ",i))%" + LcgM
 				+ " end if u==0 then u=1 end " + RN + "=u " + CN + "=#" + PO);
-			Add("shuf", "local i=" + CN + " if i>1 then local u=" + RN + " local a=L(u/" + lq + ") local l=u-a*" + lq
-				+ " u=" + LcgA + "*l-" + lr + "*a if u<0 then u=u+" + LcgM + " end u=(u+" + LcgC + ")%" + LcgM
-				+ " " + RN + "=u local x=u%i+1 local k=" + PO + " local t=k[i] k[i]=k[x] k[x]=t " + CN + "=i-1 end", "i>1", "shuf");
-			// 表本身已经没用了（第一层编码改成算式），这一段留着但拆成两条互不相干的步骤：
-			// 一条只看长度、一条只搬字符，看起来像两次没写完的校验
-			Add("alpha", "local c=Concat(" + PO + ",'',1,85) local m=#" + PO + " " + AL + "=c if m>0 then m=m-1 end");
-			Add("alpha2", "local V={} local c=" + AL + " for i=0,84 do local x=(i+1)%85 V[Sub(c,x+1,x+1)]=i end " + RV + "=V");
+			// 表不再被摆出来：只算两个数（步长、偏移），字符在用到的地方现取。
+			// 两步看着像在对某个计数做归一化，其实是在定 p(k) = (a*k+b) mod 85。
+			Add("ab", "local a=1+" + RN + "%85 if a%5==0 then a=a+1 end if a%17==0 then a=a+1 end if a>85 then a=a-85 end " + AB + "=a");
+			Add("ab2", "local b=(" + RN + "-" + RN + "%85)/85 " + BB + "=b%85");
 			Add("wm", "local W=" + PayloadWatermarkLua + " local p=string.find(" + PB + ",'" + PayloadMask + "',1,true)"
 				+ " if p then local b=" + PB + " b=Sub(b,1,p-1)..W..Sub(b,p+6) " + PB + "=Sub(b,1,p-1)..Sub(b,p+#W) end");
 			Add("b85i", BY + "={} " + BI + "=1 " + BC + "=0");
 
-			string emitTail = "local n=" + BC + " for h=3,0,-1 do n=n+1 local K1,K2=Pk() local C=L(v/256^h)%256 local P=(Xor8(C,K2)+K1+Byte(" + AL + ",(n-1)%85+1))%256 " + BY + "[n]=Char(P) Pz(P) end " + BC + "=n";
+			string emitTail = "local n=" + BC + " for h=3,0,-1 do n=n+1 local K1,K2=Pk() local C=L(v/256^h)%256 local P=(Xor8(C,K2)+K1+Byte(" + PO + "[(" + AB + "*((n-1)%85)+" + BB + ")%85+1],1))%256 " + BY + "[n]=Char(P) Pz(P) end " + BC + "=n";
 
 			if (splitB85)
 				Add("b85c", "local B=" + PB + " local i=" + BI + " local go=i<=#B if go then local v=0 for h=i,i+4 do v=v*85+(Byte(B,h)-33-h*" + B85K + ")%85 end " + BI + "=i+5 " + BV + "=v end", "go", "b85e", "len");
