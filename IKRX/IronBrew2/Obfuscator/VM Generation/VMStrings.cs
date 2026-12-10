@@ -67,6 +67,12 @@ local CMod = @CK_MOD@;
 local CSt = 0;
 for Idx = 1, #PaySeed do CSt = (CSt * @CK_SM@ + Byte(PaySeed, Idx)) % CMod end;
 if CSt == 0 then CSt = 1 end;
+-- 块种子的根。每个常量块都从「根 * B1 + salt * B2 + 块号 * B3」重新起一条链，
+-- 块与块之间不串联 —— 于是读端能直接跳到任意一块，只解被用到的那几块。
+-- （整段一条长链的话，第 n 个字节的密钥依赖前 n-1 个字节，惰性解码根本无从谈起）
+local CSe0 = CSt;
+-- 常量单独一个游标：常量字节在载荷里是一段可跳过的区域，不再和指令流共用一个位置
+local CPos = 1;
 local CAcc = 1;
 local CCnt = 0;
 
@@ -127,8 +133,9 @@ local function IxT(Q, N)
 	if IST[1] == 0 then IST[1] = 1 end;
 end;
 
--- 解一条指令。返回 nil = 这条是死的，永远不会被执行到
-local function IP(N, K)
+-- 解一条指令。返回 nil = 这条是死的，永远不会被执行到。
+-- 常量不在这里查表：带常量标志的字段留着下标，等这个函数第一次跑起来再一起换成真值
+local function IP(N)
 	local D = Ix8();
 	if (gBit(D, 1, 1) == 1) then return nil end
 	local Or = ORD[gBit(D, 4, 6) % 6 + 1];
@@ -136,25 +143,23 @@ local function IP(N, K)
 	I[1] = (I[1] - ((N * STATE_PM + STATE_PA) % 65536)) % 65536;
 	local t = gBit(D, 2, 3);
 	local u = gBit(D, 4, 4);
-	local a, w, q, y, s, z;
+	local a, s, z;
 	if (t == 0) then
-		for a = 1, 3 do w = Ix16() q = w % 2 y = (w - q) / 2 if q > 0 then y = K[y] end I[Or[a]] = y end
+		-- 三个字段都是 16 位，原样放着（值是「真值 * 2 + 常量标志」）
+		for a = 1, 3 do I[Or[a]] = Ix16() end
 	elseif (t < 3) then
 		for a = 1, 2 do
 			if ((u == 0) == (a == 1)) then s = 2 else s = 3 end
 			if (s == 2) then z = Ix16() else z = Ix32() end
-			q = z % 2 y = (z - q) / 2
-			if q > 0 then y = K[y] end
-			if ((t == 2) and (s == 3)) then y = y - 65536 end
-			I[s] = y
+			-- AsBx 的有符号偏置写在「乘 2 之后」，所以补的是 2 * 65536
+			if ((t == 2) and (s == 3)) then z = z - 131072 end
+			I[s] = z
 		end
 	else
 		for a = 1, 3 do s = Or[a]
 			if (s == 3) then z = Ix32() else z = Ix16() end
-			q = z % 2 y = (z - q) / 2
-			if q > 0 then y = K[y] end
-			if (s == 3) then y = y - 65536 end
-			I[s] = y
+			if (s == 3) then z = z - 131072 end
+			I[s] = z
 		end
 	end
 	return I;
@@ -162,8 +167,8 @@ end;
 
 local function cByte()
 	local K1, K2 = cKey();
-	local C = BitXOR(Byte(ByteString, Pos), XOR_KEY);
-	Pos = Pos + 1;
+	local C = BitXOR(Byte(ByteString, CPos), XOR_KEY);
+	CPos = CPos + 1;
 	local V = (BitXOR(C, K2) + K1) % 256;
 	cMix(V);
 	return V;
@@ -215,6 +220,57 @@ local function gString(Len)
     return Concat(FStr);
 end;
 
+-- 常量池惰性解码：CD = {常量数, 块大小, 块偏移表, 块体基准位置, 缓存表, salt, 指令数}
+-- 要第 Idx 个常量时，先看缓存；没解过就把它所在的那一块整块解出来。
+-- 块种子只由 (根, salt, 块号) 决定，所以可以不碰任何别的块直接跳过去。
+local function KV(CD, Idx)
+	local Cache = CD[5]
+	local V = Cache[Idx]
+	if V ~= nil then return V end
+	local BS = CD[2]
+	local b = math.floor((Idx - 1) / BS)
+	local Last = b * BS + BS
+	if Last > CD[1] then Last = CD[1] end
+	CSt = (CSe0 * @CK_B1@ + CD[6] * @CK_B2@ + b * @CK_B3@) % CMod
+	if CSt == 0 then CSt = 1 end
+	CAcc = 1
+	CCnt = 0
+	CPos = CD[4] + CD[3][b + 1]
+	for Ix = b * BS + 1, Last do
+		local Type = cByte()
+		local Cons
+		if Type == CONST_BOOL then Cons = (cByte() ~= 0)
+		elseif Type == CONST_FLOAT then Cons = gFloat()
+		elseif Type == CONST_STRING then Cons = gString() end
+		Cache[Ix] = Cons
+	end
+	return Cache[Idx]
+end;
+
+-- 指令字段里存的是「常量下标 * 2 + 1」：最低位是标志，偶数表示这儿就是个普通操作数。
+-- 一个函数第一次被调用时，把它的整张指令表过一遍，带标志的字段查出真值、写回数组原位，
+-- 之后这条指令再执行就只是普通读取 —— 热路径上没有任何常量相关的分支。
+local function Warm(Chunk)
+	local CD = Chunk[9]
+	-- 同一个 proto 可以被 Wrap 出好几个闭包（每执行一次 CLOSURE 就一个），
+	-- 而指令表是 proto 共用的：解析只做一次，标记挂在这张表上而不是闭包上
+	if CD[8] then return end
+	CD[8] = 1
+	local N = CD[7] or 0
+	local A1, A2, A3 = Chunk[6], Chunk[7], Chunk[8]
+	for Idx = 1, N do
+		local a = A1[Idx]
+		if a then local r = a % 2
+			if r == 1 then A1[Idx] = KV(CD, (a - 1) / 2) else A1[Idx] = a / 2 end end
+		a = A2[Idx]
+		if a then local r = a % 2
+			if r == 1 then A2[Idx] = KV(CD, (a - 1) / 2) else A2[Idx] = a / 2 end end
+		a = A3[Idx]
+		if a then local r = a % 2
+			if r == 1 then A3[Idx] = KV(CD, (a - 1) / 2) else A3[Idx] = a / 2 end end
+	end
+end;
+
 local MT = {};
 local DP = 0;
 
@@ -241,20 +297,19 @@ local function Deserialize()
 		A2,
 		A3
 	};
+	-- 常量区：这里只读头部，一个常量都不解。块体留在载荷里当密文躺着，
+	-- 等哪个函数第一次真的被调用、用到哪一块再解哪一块（见 KV）。
+	-- 整段字节数写死在头部，所以不认识内容的读者也能一步跨过去。
 	local ConstCount = gBits32()
-    local Consts = {}
-
-	for Idx=1, ConstCount do 
-		local Type = cByte();
-		local Cons;
-	
-		if(Type==CONST_BOOL) then Cons = (cByte() ~= 0);
-		elseif(Type==CONST_FLOAT) then Cons = gFloat();
-		elseif(Type==CONST_STRING) then Cons = gString();
-		end;
-		
-		Consts[Idx] = Cons;
-	end;
+	local CSalt = gBits32()
+	local CBS = gBits8()
+	local CBlk = gBits32()
+	local CBl = gBits32()
+	local COff = {}
+	for Idx = 1, CBlk do COff[Idx] = gBits32() end
+	local CBase = Pos
+	Pos = Pos + CBl
+	Chunk[9] = {ConstCount, CBS, COff, CBase, {}, CSalt, 0};
 ";
 		
 		public static string VMP2 = @"
@@ -268,7 +323,13 @@ local function Wrap(Chunk, Upvalues, Env)
 	local A3     = Chunk[8];
 	local Fld    = {Instr, A1, A2, A3};
 
+	-- 这个函数第一次被调用时，才把它自己那张指令表里的常量下标换成真值。
+	-- 没被调用过的函数，常量池里对应的字节一次都不会被解。
+	local CD = Chunk[9];
+	local Wm = CD[8];
+
 	return function(...)
+		if not Wm then Wm = true; Warm(Chunk) end
 		local Instr  = Instr; 
 		local Proto  = Proto; 
 		local Params = Params;
@@ -332,7 +393,11 @@ local function Wrap(Chunk, Upvalues, Env)
 	local A3 = Chunk[8];
 	local Fld = {Instr, A1, A2, A3};
 
+	local CD = Chunk[9];
+	local Wm = CD[8];
+
 	return function(...)
+		if not Wm then Wm = true; Warm(Chunk) end
 		local InstrPoint = 1;
 		local Jt = Jt;
 		local A1 = A1;

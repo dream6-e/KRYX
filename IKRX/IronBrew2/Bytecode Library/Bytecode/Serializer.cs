@@ -32,6 +32,9 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 		// 常量池流加密的状态（和 VM 侧完全同构）：状态 + 明文累加器 + 已写字节数
 		private long _constState, _constAcc, _constCount;
 
+		// 块种子的根：等于构造时 PaySeed 那条链的结果。每块都从它重新派生，块间不串联
+		private long _constSeed0;
+
 		// 指令块那套流密码：另一组状态、另一个盐。_instr 打开时 WriteByte/Write 全部改走它。
 		private long _iState, _iAcc, _iCount;
 		private bool _instr;
@@ -47,6 +50,7 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 				_constState = (_constState * context.ConstSeedMul + c) % context.ConstMod;
 			if (_constState == 0)
 				_constState = 1;
+			_constSeed0 = _constState;
 			_constAcc = 1;
 
 			// 指令块：同一个 water-mark，但乘 3 加 1，和常量池那条流刻意错开
@@ -99,6 +103,18 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 			if (_iState == 0) _iState = 1;
 		}
 
+		// 常量块开头：用 (根, salt, 块号) 重新派生状态，前面的块写了什么都不影响它。
+		// 读端 KV 用同一式子，所以任何一块都能单独解，不必先把前一块解出来
+		private void BeginConstBlock(int salt, int blk)
+		{
+			_constState = (_constSeed0 * _context.ConstB1 + (long) salt * _context.ConstB2
+				+ (long) blk * _context.ConstB3) % _context.ConstMod;
+			if (_constState == 0)
+				_constState = 1;
+			_constAcc = 1;
+			_constCount = 0;
+		}
+
 		// 当前状态派生出的两个密钥字节：主密钥（减）+ 副密钥（异或）
 		private int ConstKey1() => (int)((_constState / _context.ConstD1) % 256);
 		private int ConstKey2() => (int)((_constState / _context.ConstD2) % 256);
@@ -109,6 +125,25 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 		{
 			List<byte> bytes = new List<byte>();
 			int insIndex = 0;
+
+			// 常量区：整段切成 constBS 个一块、每块一条独立密钥链，块体之间不串联。
+			// 头部先占位写出去，块体写完再回填每块的相对偏移（相对块体区起点，
+			// 这样嵌在父 chunk 里时绝对位置变了也不影响）
+			int constSalt = _r.Next(1, 0x7FFFFFFF);
+			int constBS = _r.Next(4, 11);
+			int constCount = chunk.Constants.Count;
+			int constBlk = (constCount + constBS - 1) / constBS;
+
+			// 直接改已经写出去的那几个字节（外层 XOR 在这里补上）
+			void Patch32(int at, int v)
+			{
+				byte[] raw = BitConverter.GetBytes(v);
+				if (!BitConverter.IsLittleEndian)
+					raw = raw.Reverse().ToArray();
+				byte xk = factorXor ? (byte) _context.PrimaryXorKey : (byte) 0;
+				for (int i = 0; i < 4; i++)
+					bytes[at + i] = (byte) (raw[i] ^ xk);
+			}
 
 			// 这一层的跳转目标 → 随机 token。token 表本身也写进流里，
 			// 所以操作数里的 B 不再是可读的指令下标
@@ -373,29 +408,51 @@ namespace IronBrew2.Bytecode_Library.Bytecode
 			
 			chunk.UpdateMappings();
 			
-			WriteInt32(chunk.Constants.Count);
-			foreach (Constant c in chunk.Constants)
+			WriteInt32(constCount);
+			WriteInt32(constSalt);
+			WriteByte((byte) constBS);
+			WriteInt32(constBlk);
+			int constLenAt = bytes.Count;
+			WriteInt32(0);                       // 占位：块体总字节数
+			int constOffAt = bytes.Count;
+			for (int b = 0; b < constBlk; b++)
+				WriteInt32(0);                   // 占位：每块的相对偏移
+			int constBase = bytes.Count;
+
+			int[] constRel = new int[constBlk];
+			for (int b = 0; b < constBlk; b++)
 			{
-				// 类型字节也走链式密文，流里看不出哪个常量是字符串
-				WriteConstBytes(new[] { (byte)_context.ConstantMapping[(int)c.Type] });
-				switch (c.Type)
+				BeginConstBlock(constSalt, b);
+				constRel[b] = bytes.Count - constBase;
+				int to = Math.Min(constCount, (b + 1) * constBS);
+				for (int i = b * constBS; i < to; i++)
 				{
-					case ConstantType.Boolean:
-						WriteConstBytes(new[] { (byte)((bool)c.Data ? 1 : 0) });
-						break;
-					case ConstantType.Number:
-						// double 位模式整段走流加密
-						WriteConstBytes(BitConverter.GetBytes((double)c.Data));
-						break;
-					case ConstantType.String:
+					Constant c = chunk.Constants[i];
+					// 类型字节也走链式密文，流里看不出哪个常量是字符串
+					WriteConstBytes(new[] { (byte)_context.ConstantMapping[(int)c.Type] });
+					switch (c.Type)
 					{
-						byte[] sb = _fuckingLua.GetBytes((string)c.Data);
-						WriteConstBytes(BitConverter.GetBytes(sb.Length));
-						WriteConstBytes(sb);
-						break;
+						case ConstantType.Boolean:
+							WriteConstBytes(new[] { (byte)((bool)c.Data ? 1 : 0) });
+							break;
+						case ConstantType.Number:
+							// double 位模式整段走流加密
+							WriteConstBytes(BitConverter.GetBytes((double)c.Data));
+							break;
+						case ConstantType.String:
+						{
+							byte[] sb = _fuckingLua.GetBytes((string)c.Data);
+							WriteConstBytes(BitConverter.GetBytes(sb.Length));
+							WriteConstBytes(sb);
+							break;
+						}
 					}
 				}
 			}
+
+			Patch32(constLenAt, bytes.Count - constBase);
+			for (int b = 0; b < constBlk; b++)
+				Patch32(constOffAt + b * 4, constRel[b]);
 			
 			for (int i = 0; i < (int) ChunkStep.StepCount; i++)
 			{

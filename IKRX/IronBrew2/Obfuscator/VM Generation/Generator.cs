@@ -944,6 +944,9 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			_context.ConstRA = r.Next(1000, 900000) | 1;
 			_context.ConstAB = r.Next(3, 252);
 			_context.ConstD2 = 1 << r.Next(8, 21);
+			_context.ConstB1 = RandomPrime(r, 1000, 900000);
+			_context.ConstB2 = RandomPrime(r, 1000, 900000);
+			_context.ConstB3 = r.Next(977, 99991) | 1;
 
 			// 指令块流密码的参数：另一套独立常数，另加 tick 的三个系数
 			_context.IMod = RandomPrime(r, 1000000000, 2147483600);
@@ -1094,6 +1097,9 @@ local L       = math.floor;";
 				.Replace("@CK_AB@", _context.ConstAB.ToString())
 				.Replace("@CK_D1@", _context.ConstD1.ToString())
 				.Replace("@CK_D2@", _context.ConstD2.ToString())
+				.Replace("@CK_B1@", _context.ConstB1.ToString())
+				.Replace("@CK_B2@", _context.ConstB2.ToString())
+				.Replace("@CK_B3@", _context.ConstB3.ToString())
 				.Replace("@IM@", _context.IMod.ToString())
 				.Replace("@IS@", _context.ISM.ToString())
 				.Replace("@I0@", _context.IMul.ToString())
@@ -1122,10 +1128,12 @@ local L       = math.floor;";
 						break;
 					case ChunkStep.Instructions:
 						// 只记元数据：这一条的密文区间 + 解密前的状态快照；明文用完即丢
-						vm += $@"for Idx=1,Ix32() do
+						// 指令条数记进 Chunk[9][7]：常量解析那一遍要按它走完整个数组
+						vm += $@"local CN=Ix32();Chunk[9][7]=CN;
+for Idx=1,CN do
 	local O0=Pos;
 	local S1,S2,S3=IST[1],IST[2],IST[3];
-	local I=IP(Idx,Consts);
+	local I=IP(Idx);
 	if I then Instrs[Idx]=I[1];A1[Idx]=I[2];A2[Idx]=I[3];A3[Idx]=I[4] end;
 	IxT(I and I[1] or 0,Idx);
 end;";

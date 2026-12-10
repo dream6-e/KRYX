@@ -69,6 +69,10 @@ namespace IronBrew2.Obfuscator
 		public int ConstMod, ConstSeedMul, ConstMul, ConstMB, ConstCK, ConstCP, ConstNR, ConstRA, ConstAB, ConstD2;
 		public int ConstD1 => ConstMod / 256;
 
+		// 常量块种子的三个乘数：块状态 = (根*B1 + salt*B2 + 块号*B3) % ConstMod。
+		// 读端 KV 和写端 BeginConstBlock 必须用同一组（由生成器统一下发）
+		public int ConstB1, ConstB2, ConstB3;
+
 		// 指令块自己的那套流密码（和常量池那套刻意用不同的常数、不同的初态盐）。
 		// 每条指令写/读完还要再 tick 一次：状态里混进 opcode 号和指令序号，
 		// 于是同一条指令在不同位置、不同编号下的密文都不一样。
