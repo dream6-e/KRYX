@@ -909,6 +909,53 @@ CPos = CD[4] + CD[3][b + 1]
 - 15.2 的块是「4 字节一批」的等长批处理；我们按块大小 `BS`（每 chunk 随机 4..10 个常量一块）切，
   每块一条独立密钥链。
 
+### 3.5.14 两个「随机撞车」bug：密文被占位符改掉、形参名撞上关键字
+
+3.5.13 之后连跑偶发失败（`comparisons` 一次、`md5` 一次 / 120~180 次），坏产物挂在解码器 `z[32]`
+（base85 逐字节还原）里 `attempt to perform arithmetic on a nil value`。两个独立原因，都属于
+「随机字符串撞车」，跟 VM 结构无关。
+
+**① 密文里的 `@I5@` 被当成占位符替换掉了**
+
+payload 原先在 `Generator.GenerateVM` 的中段就 `vm.Replace("\u0007PAY\u0007", payStr)` 塞进模板，
+后面还跟着一整串作用在**整段文本**上的替换与正则：
+
+```csharp
+vm = vm.Replace("OP_ENUM", "1").Replace("OP_A", "2") … .Replace("STATE_PM", _context.PosMul.ToString());
+vm = vm.Replace("\u0007TB\u0007", …);
+vm = Regex.Replace(vm, @"\bInst\[([^\[\]]+)\]", …);
+```
+
+payload 是 base85（字符 33..117）密文，48 KB 里随机出现 `@I5@`、`OP_A`、`STATE_PM` 这种片段
+完全正常 —— 一旦出现就被替换成数字，密文长度随之变化（4 字符换 1~10 位数字 = -3…+6）。
+
+证据：
+
+- 临时插桩跑 100 次 `md5` 构建，其中 **1 次** payload 里命中 `@I5@`（约 1%，与观测到的偶发率同量级）。
+- 坏产物 `/tmp/t/fail_md5_6.lua` 的 payload 字面量 **48362 字节 ≡ 2 (mod 5)**；而写端是
+  `seed(4) + base85(5k) + mask(6)`，恒 **≡ 0 (mod 5)**（连测 3 次构建 + 200 次构建的磁盘/写端比对全部一致）。
+  解码器 `z[32]` 每个字节吃 5 个字符，尾巴剩 2 个字符时 `L(tI,nI)` 返回 nil —— 正好是「少了 3 个字符」的形态。
+
+修法两处：
+
+- `payStr` 先存局部变量，等上面所有替换和 `Inst[...]` 正则都跑完，在 `ShellTable.Build` 之前才落进去。
+- 长括号层数按 payload 实算（`1 + payload 里 ']' 后面最长的 '=' 串`）。原来的模板写死 `[==[ … ]==]`，
+  注释里「字母表里既没有 `[` 也没有 `]`」是错的：`33 + (…) % 85` 的取值范围是 33..117，`]`(93) 和 `=`(61)
+  都在里面，密文里真的可能出现 `]==]`。
+
+**② 表形参名撞上 Lua 关键字**
+
+`ShellTable.RandomLetter`（表本身那个形参的名字）在退到两字母组合时没有查关键字表：45% 的构建会走两字母分支，
+候选里出现 `in` / `or` / `do` / `if` 就是 **语法错误**，产物直接写着 `function(in,L,n,r,…)`，
+darklua 拒解析 `t2.lua`（`unexpected token 'or'`，line 1 char 33），构建失败。同文件 `Name()` 有 `Reserved`
+检查，`RandomLetter` 漏了。修法：加 64 次重试 + 关键字过滤（同时保住 55/45 的单/双字母比例）。
+
+**③ 顺带加固**：base85 解码循环只吃完整的 5 字符组（`i+4<=#B`），尾巴不足 5 位时停下而不是拿 nil 做算术 ——
+这一层不再会把「长度异常」放大成整份产物崩溃。
+
+**验证**：26 轮 × 15 个用例 = **390 次构建 0 失败**（含此前必现的 `md5` / `test`）；
+`verify-ikrx.sh` `PASS=20 PASS*=1 KNOWN=2 FAIL=0`；`sample/demo.obf.lua` 输出与明文逐字节一致。
+
 ### 3.6 外层壳：`return setmetatable({ … }, {}):字母()(...)`（对齐 Luraph 15.2）
 
 旧壳是 `return select(2,"IKRX",(function(标准库…)\n …VM… \nend)(标准库…))`：字符串诱饵 + 一个

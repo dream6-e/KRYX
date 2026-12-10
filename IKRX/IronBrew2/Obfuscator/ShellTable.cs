@@ -122,10 +122,18 @@ namespace IronBrew2.Obfuscator
 		// 单字母只有 52 个，VM 里手写的局部量一多就会撞光 —— 不能只靠重试。
 		private static string RandomLetter(Random r)
 		{
-			if (r.Next(100) < 55)
-				return Letters[r.Next(Letters.Length)];
+			// 两字母组合会撞上 in / or / do / if —— 那是关键字，写进形参表就是语法错误，
+			// darklua 直接拒绝解析（Build 的 60 次重试也救不回来，因为 BuildOnce 只是没返回 null）
+			for (int t = 0; t < 64; t++)
+			{
+				string n = r.Next(100) < 55
+					? Letters[r.Next(Letters.Length)].ToString()
+					: Letters[r.Next(Letters.Length)].ToString() + Letters[r.Next(Letters.Length)];
 
-			return Letters[r.Next(Letters.Length)].ToString() + Letters[r.Next(Letters.Length)];
+				if (!Reserved.Contains(n)) return n;
+			}
+
+			return "Zq";
 		}
 
 		private static string[] Params(Random r)

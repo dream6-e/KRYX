@@ -399,9 +399,9 @@ namespace IronBrew2.Obfuscator.VM_Generation
 			string emitTail = "local n=" + BC + " for h=3,0,-1 do n=n+1 local K1,K2=Pk() local C=L(v/256^h)%256 local P=(Xor8(C,K2)+K1+Byte(" + PO + "[(" + AB + "*((n-1)%85)+" + BB + ")%85+1],1))%256 " + BY + "[n]=Char(P) Pz(P) end " + BC + "=n";
 
 			if (splitB85)
-				Add("b85c", "local B=" + PB + " local i=" + BI + " local go=i<=#B if go then local v=0 for h=i,i+4 do v=v*85+(Byte(B,h)-33-h*" + B85K + ")%85 end " + BI + "=i+5 " + BV + "=v end", "go", "b85e", "len");
+				Add("b85c", "local B=" + PB + " local i=" + BI + " local go=i+4<=#B if go then local v=0 for h=i,i+4 do v=v*85+(Byte(B,h)-33-h*" + B85K + ")%85 end " + BI + "=i+5 " + BV + "=v end", "go", "b85e", "len");
 			else
-				Add("b85c", "local B=" + PB + " local i=" + BI + " local go=i<=#B local v=0 if go then for h=i,i+4 do v=v*85+(Byte(B,h)-33-h*" + B85K + ")%85 end " + BI + "=i+5 " + emitTail + " end", "go", "b85c", "len");
+				Add("b85c", "local B=" + PB + " local i=" + BI + " local go=i+4<=#B local v=0 if go then for h=i,i+4 do v=v*85+(Byte(B,h)-33-h*" + B85K + ")%85 end " + BI + "=i+5 " + emitTail + " end", "go", "b85c", "len");
 
 			if (splitB85)
 				Add("b85e", "local v=" + BV + " " + emitTail);
@@ -1255,6 +1255,7 @@ end;";
 			}
 
 			string tree = GetStr(Enumerable.Range(0, virtuals.Count).ToList());
+			string payStr = null;
 
 			// 微程序表到这才定稿（handler 全编完）：接在 chunk 后面写进同一条流，
 			// 再重新压一遍 payload 回填占位符
@@ -1267,8 +1268,7 @@ end;";
 				List<int> comp2 = Compress(all);
 				while (HdrBytes < 4 && comp2.Count >= (1 << (8 * HdrBytes))) HdrBytes++;
 
-				string payStr = CompressedToString(comp2);
-				vm = vm.Replace("\u0007PAY\u0007", payStr);
+				payStr = CompressedToString(comp2);
 			}
 
 			vm = vm.Replace("\u0007MC\u0007", micro.Source());
@@ -1309,6 +1309,25 @@ end;";
 			});
 
 			
+			// payload 最后才落进去：上面那一长串 Replace（@I0@/OP_A/STATE_PM/XOR_KEY…）
+			// 和 Inst[...] 的正则改写是在整段文本上做的，payload 里随机出现的同名片段
+			// 一样会被改掉 —— 那不是「替换失败」，是把密文改成了别的东西。
+			// 另外长括号层数按 payload 实算：base85 的字符集是 33..117，里面确实有 ']' 和 '='
+			if (payStr != null)
+			{
+				int lvl = 1;
+				string closeTag;
+				while (true)
+				{
+					closeTag = "]" + new string('=', lvl) + "]";
+					if (payStr.IndexOf(closeTag, StringComparison.Ordinal) < 0)
+						break;
+					lvl++;
+				}
+				vm = vm.Replace("[==[\u0007PAY\u0007]==]",
+					"[" + new string('=', lvl) + "[" + payStr + closeTag);
+			}
+
 			// 外形对齐 Luraph：return setmetatable({...}, {}):入口()(...)
 			//   [1..127] = 标准库成员，[128] = 整段 VM，[129..138] = 闭包工厂，
 			//   字母键 = 入口 + 一堆同签名的小函数
