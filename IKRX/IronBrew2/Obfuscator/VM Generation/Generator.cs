@@ -5,6 +5,7 @@ using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Text;
+using System.Text.RegularExpressions;
 using IronBrew2.Bytecode_Library.Bytecode;
 using IronBrew2.Bytecode_Library.IR;
 using IronBrew2.Extensions;
@@ -1125,7 +1126,7 @@ local L       = math.floor;";
 	local O0=Pos;
 	local S1,S2,S3=IST[1],IST[2],IST[3];
 	local I=IP(Idx,Consts);
-	if I then Instrs[Idx]=I end;
+	if I then Instrs[Idx]=I[1];A1[Idx]=I[2];A2[Idx]=I[3];A3[Idx]=I[4] end;
 	IxT(I and I[1] or 0,Idx);
 end;";
 						break;
@@ -1283,6 +1284,21 @@ end;";
 				.Replace("OP__C", "4")
 				.Replace("STATE_PM", _context.PosMul.ToString())
 				.Replace("STATE_PA", _context.PosAdd.ToString());
+
+			// 指令在产物里是 4 个平行数组（opcode + 三个操作数），不是「一条一个表」。
+			// 所有 handler / 微码 / 超指令里的 Inst[k] 在这里统一改成「先选数组、再按当前指令下标取」。
+			vm = Regex.Replace(vm, @"\bInst\[([^\[\]]+)\]", m =>
+			{
+				string k = m.Groups[1].Value.Trim();
+				switch (k)
+				{
+					case "1": return "Instr[IPos]";
+					case "2": return "A1[IPos]";
+					case "3": return "A2[IPos]";
+					case "4": return "A3[IPos]";
+					default: return "Fld[" + k + "][IPos]";
+				}
+			});
 
 			
 			// 外形对齐 Luraph：return setmetatable({...}, {}):入口()(...)

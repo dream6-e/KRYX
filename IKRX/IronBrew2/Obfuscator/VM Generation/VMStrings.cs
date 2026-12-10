@@ -223,8 +223,10 @@ local function Rv(...) return {...}, Select('#', ...) end
 
 local function Deserialize()
 	DP = DP + 1
-	-- 普通数组：反序列化时把指令解出来直接写回这一格，运行时直读（15.2 的 wI[J]=EI 形状）
+	-- 指令按字段拆成 4 个平行数组（15.2 的 n[U]/e[U]/o[U]/E[U] 形状）：
+	-- Instrs=opcode，A1/A2/A3=三个操作数字段，同一下标指向同一条指令
 	local Instrs = {};
+	local A1, A2, A3 = {}, {}, {};
     local Functions = {};
 	local Lines = {};
 	local JG = {};
@@ -234,7 +236,10 @@ local function Deserialize()
 		Functions,
 		nil,
 		Lines,
-		JG
+		JG,
+		A1,
+		A2,
+		A3
 	};
 	local ConstCount = gBits32()
     local Consts = {}
@@ -258,12 +263,21 @@ local function Wrap(Chunk, Upvalues, Env)
 	local Proto  = Chunk[2];
 	local Params = Chunk[3];
 	local Jt     = Chunk[5];
+	local A1     = Chunk[6];
+	local A2     = Chunk[7];
+	local A3     = Chunk[8];
+	local Fld    = {Instr, A1, A2, A3};
 
 	return function(...)
 		local Instr  = Instr; 
 		local Proto  = Proto; 
 		local Params = Params;
 		local Jt     = Jt;
+		local A1     = A1;
+		local A2     = A2;
+		local A3     = A3;
+		local Fld    = Fld;
+		local IPos   = 1;
 
 		local Rv = Rv
 		local InstrPoint = 1;
@@ -291,8 +305,8 @@ local function Wrap(Chunk, Upvalues, Env)
 		local Enum;	
 MC
 		while true do
-			Inst		= Instr[InstrPoint];
-			Enum		= Inst[OP_ENUM];";
+			IPos		= InstrPoint;
+			Enum		= Instr[IPos];";
 
 		public static string VMP3 = @"
 			InstrPoint	= InstrPoint + 1;
@@ -313,10 +327,19 @@ local function Wrap(Chunk, Upvalues, Env)
 	local Proto = Chunk[2];
 	local Params = Chunk[3];
 	local Jt = Chunk[5];
+	local A1 = Chunk[6];
+	local A2 = Chunk[7];
+	local A3 = Chunk[8];
+	local Fld = {Instr, A1, A2, A3};
 
 	return function(...)
 		local InstrPoint = 1;
 		local Jt = Jt;
+		local A1 = A1;
+		local A2 = A2;
+		local A3 = A3;
+		local Fld = Fld;
+		local IPos = 1;
 		local Top = -1;
 
 		local Args = {...};
@@ -348,8 +371,8 @@ local function Wrap(Chunk, Upvalues, Env)
 			local Enum;	
 MC
 			while true do
-				Inst		= Instr[InstrPoint];
-					Enum		= Inst[OP_ENUM];";
+				IPos		= InstrPoint;
+					Enum		= Instr[IPos];";
 		
 		public static string VMP3_LI = @"
 				InstrPoint	= InstrPoint + 1;
