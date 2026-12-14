@@ -58,26 +58,43 @@ tools/minify-tests.sh  tests/corpus          # 原程序 vs 压缩后程序的�
 生成的文件整体是一个表字面量，最后通过一次方法调用启动：
 
 ```lua
-return({[1]=string.byte,[2]=string.char,…,[12]=tonumber,
-  d=function(s) … end,   -- 字节读取器（blob 在它内部）
-  e=function(s) … end,   -- 反序列化器
-  w=function(s) … end,   -- 解释器骨架 + 二分派发树
-  z=function(s)          -- 入口：按顺序启动各节
-      s:d() s:e() s:w()
-      local C = s.Deserialize()
-      return s.Wrap(C, {}, s[8]())()
+return({[4]=string.byte,[17]=string.char,[25]=string.sub,[10]=table.concat,…,
+  pU=function(s)   -- ① blob 读取器：解码 + 位读取器，内部再分 4 个 function
+      s.gBit=function(Bit,Start,End) … end
+      s.gb=function(j) … end          -- 5 位一组按需解码单个字节
+      s.gBits8=function() … end  s.gBits16=function() … end  s.gBits32=function() … end
+      s.gFloat=function() … end  s.gString=function(Len) … end
   end,
-}):z();
+  CNQ=function(s)  -- ② 反序列化器：常量池 + 递归驱动，2 个 function
+      local function pool() … end
+      local function Deserialize() … end
+  end,
+  bS=function(s)   -- ③ 解释器：参数编组 + 闭包 + 二分派发树
+      local function spread(Args,PCount,Params) … end
+      local function Wrap(Chunk,Upvalues,Env) return function(...) … end end
+  end,
+  QMg=function(s)  -- ④ 入口：按顺序启动各节
+      s:pU() s:CNQ() s:bS()
+      local C = s.Deserialize()
+      return s.Wrap(C, {}, s[28]())()
+  end,
+}):QMg();
 ```
 
 几个要点：
 
-- **库函数全部数字化**：`string.byte` 是 `s[1]`、`table.concat` 是 `s[4]`……产物里不再有 `local Byte=string.byte` 这种成对的别名声明。
-- **每节都是 `字母=function(s)`**：`s` 是表自身，节之间靠 `s.xxx` 共享状态（`s.Deserialize`、`s.Wrap`、`s.Const`、`s.gb`）。原来靠词法作用域共享的 `Const` 现在显式存在表上——分节之后没有共同外层作用域了。
-- **模块内互相调用走 `s:`**：`s:d() s:e() s:w()`。
-- **入口 `z` 只有一个，末尾的 `:z()` 只调一次**。
+- **库函数全部数字化，且键是随机的**：`string.byte` 这一轮是 `s[4]`、下一轮可能是 `s[19]`。12 个库函数从 `[1, 3×12)` 的池里洗牌取 12 个不重复的键，所以开头**不再是一段 `[1]..[12]` 连号**，读者没法靠位置猜出哪个是 `string.sub`。
+- **节名、共享字段名每轮随机**：`pU/CNQ/bS/QMg` 是这一轮的字母，`s.gBit`、`s.Wrap`、`s.Deserialize` 同理。占位符（`[KEY<n>]`、`[F_<name>]`、`[S<n>]`）在 `emit_vm` 末尾一次性替换，模板里保持可读，产物里一个都不剩。
+- **每节都拆成几个小 function**：一个节不再是"从上到下读完就懂"的胖函数，而是 2–4 个具名局部函数（`pool`/`spread`/`gBits32`…），调用关系散布在各节里。
+- **节之间靠 `s.xxx` 显式传态**：分节之后没有共同的外层词法作用域，`Const`/`Wrap`/`Deserialize`/`gb` 都挂到表上。`Wrap` 需要的常量池走 `Chunk[5]`——挂在 `s` 上会被**最后一个**反序列化的嵌套函数覆盖，外层函数的常量就全读错了。
+- **模块内互相调用走 `s:`**：`s:pU() s:CNQ() s:bS()`。
+- **入口只有一个**，末尾的 `:QMg()` 只调一次。
 
-代价：每个节都多了一层函数调用和 `s[...]` 索引，体积 13,301 B → **13,841 B**（+540 B）。
+代价：每个节都多了一层函数调用和 `s[...]` 索引。拆函数几乎不增体积（具名局部函数比内联的 `do … end` 只多几个字节），当前 `examples/demo.lua`（747 B）→ **13,842 B**、`demo_cflow.lua`（961 B）→ **13,156 B**，与拆分前的 13,841 / 13,162 B 持平。
+
+### 随机命名必须去重
+
+节名和 16 个共享字段名都从 2–3 字符的小字母表里抽，**撞名概率并不低**。两个字段落到同一个字符串时，`s.Pos` 和 `s.Const` 就是同一格，读取器会在运行到一半时悄悄改掉自己的位置指针——表现为死循环或空输出，而不是报错（产物里没有 `error()` 可以指认它）。所以 `Names::random` 用一个 `HashSet` 保证所有生成名全局唯一，`ident()` 另外排除 21 个 Lua 保留字（`do` 曾真的被抽中，产出的 `s.do()` 直接语法错）。
 
 ## 流水线
 
@@ -87,6 +104,7 @@ source.lua ──luac5.1──▶ Lua 5.1 chunk ──▶ Proto ──▶ 控制
         ──▶ 操作数改写 (Mutate) ──▶ IronBrew 字节流
         ──▶ base86 变长编码（字母表藏在位数字里，每轮随机）
         ──▶ 生成 Lua：VMP1 + 反序列化器 + 二分派发树 + VMP2/VMP3
+        ──▶ 名字解析（随机库键 / 随机字段名 / 随机节名）
         ──▶ minify（最后一步：死代码/1-2 字母改名/单行）
 ```
 

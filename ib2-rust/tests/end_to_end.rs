@@ -540,9 +540,9 @@ fn bytecode_payload_is_printable_and_escape_free() {
 
 #[test]
 fn the_result_is_one_table_with_numbered_libraries() {
-    // The program is a single table literal whose first twelve keys are the
-    // library functions it uses, followed by one `[letter]=function(s)` per
-    // section, entered through one method call at the end.
+    // The program is a single table literal: twelve library functions under
+    // *random* number keys (deliberately not 1..12 in order), then one
+    // `[letter]=function(s)` per section, entered through one call at the end.
     let src = "print('hi')\n";
     let proto = match compile(src) {
         Some(p) => p,
@@ -552,21 +552,38 @@ fn the_result_is_one_table_with_numbered_libraries() {
         .run_chunk(&proto)
         .unwrap();
     assert!(
-        res.lua.starts_with("return({[1]=string.byte"),
+        res.lua.starts_with("return({["),
         "not a table: {}",
         &res.lua[..60.min(res.lua.len())]
     );
-    assert!(res.lua.ends_with("()end;}):") || res.lua.contains("end;}):"));
+    assert!(res.lua.contains("end;}):"));
     // the old flat form is gone: no top-level alias declarations
     for gone in ["local Byte", "local Char", "local Concat", "local Floor"] {
         assert!(!res.lua.contains(gone), "{gone} survived");
     }
-    // every library is reachable as a numbered key
-    for key in 1..=12 {
-        assert!(
-            res.lua.contains(&format!("[{key}]=")),
-            "library {key} missing"
-        );
+    // every library is present under a number key, and those keys are not
+    // the contiguous 1..12 block the previous shape used
+    // only the literal: stop at the first section, whose body starts with
+    // `=function(` and would otherwise contribute its own indexed reads
+    let head = &res.lua[..res.lua.find("=function(").unwrap_or(res.lua.len())];
+    let mut keys: Vec<u32> = Vec::new();
+    for pair in head.split("[").skip(1) {
+        if let Some(eq) = pair.find("]=") {
+            if let Ok(n) = pair[..eq].parse() {
+                keys.push(n);
+            }
+        }
+    }
+    assert_eq!(keys.len(), 12, "expected 12 library keys, got {keys:?}");
+    let contiguous: Vec<u32> = (1..=12).collect();
+    assert_ne!(keys, contiguous, "library keys are still 1..12 in order");
+    // and each one resolves to a real library path
+    for lib in ["string.", "table.", "math.", "select", "getfenv", "setmetatable"] {
+        assert!(head.contains(lib), "no {lib} in the library table: {head}");
+    }
+    // no leftover template placeholders
+    for bad in ["[KEY", "[F_", "[S0]", "[S1]", "[S2]", "[S3]"] {
+        assert!(!res.lua.contains(bad), "placeholder {bad} survived");
     }
 }
 

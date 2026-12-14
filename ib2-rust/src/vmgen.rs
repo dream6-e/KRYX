@@ -276,7 +276,9 @@ pub fn emit_vm(
 ) -> String {
     // Everything is one table: the library table first, then one
     // `[letter]=function(s) ... end` per section.
-    let libs = library_table();
+    let keys = LibKeys::random(rng);
+    let nm = Names::random(rng);
+    let libs = library_table(&keys);
     let mut vm = String::from("return(");
     // open the table literal: `{` from library_table(), minus its closing `}`
     vm.push_str(&libs[..libs.len() - 1]);
@@ -290,13 +292,12 @@ pub fn emit_vm(
         vm.push('\n');
     }
     vm.push_str(&subst_constants(vmstrings::BITXOR, ctx));
-    vm.push_str("s.d=d\nend;\n");
+    vm.push_str("end;\n");
 
     // `e`: the deserializer, closed by DESER_END once the chunk steps are in.
     vm.push_str(&subst_constants(vmstrings::DESER, ctx));
-    vm.push_str(&deserialize_steps(ctx, settings));
-    vm.push_str("\n\treturn Chunk;end;\n");
-    vm.push_str(vmstrings::DESER_END);
+    vm.push_str(&deserialize_driver(ctx, settings));
+    vm.push_str(vmstrings::DESER_STEP_END);
 
     // `w`: the interpreter wrapper and its dispatch tree.
     vm.push_str(vmstrings::VMP2);
@@ -305,8 +306,9 @@ pub fn emit_vm(
 
     // `z`: the entry point, and the call that starts it.
     vm.push_str(vmstrings::ENTRY);
-    vm.push_str("}):z();");
+    vm.push_str("}):[S3]();");
 
+    let vm = resolve_names(&vm, &keys, &nm);
     vm.replace("OP_ENUM", "1")
         .replace("OP_A", "2")
         .replace("OP_B", "3")
@@ -334,21 +336,195 @@ pub const LIBS: &[(&str, &str)] = &[
     ("12", "tonumber"),
 ];
 
-/// `{[1]=string.byte,[2]=string.char,…}`
-pub fn library_table() -> String {
+/// The library keys for one run.
+///
+/// They are not `1..12` in order: twelve consecutive numbers at the front of a
+/// table literal is a signature ("this is a library table"). Instead a sparse
+/// set of keys is drawn from a random range and shuffled, so neither the
+/// values nor their positions repeat between runs. The mapping is what every
+/// section indexes with, so it is generated once and threaded through.
+pub struct LibKeys {
+    pub keys: Vec<u64>,
+}
+
+impl LibKeys {
+    /// Draw `LIBS.len()` distinct keys from `[1, 3*n)`, in a random order.
+    pub fn random(rng: &mut DotNetRandom) -> LibKeys {
+        let n = LIBS.len();
+        let span = (n * 3) as u64;
+        let mut pool: Vec<u64> = (1..span).collect();
+        crate::rng::shuffle(rng, &mut pool);
+        pool.truncate(n);
+        LibKeys { keys: pool }
+    }
+
+    /// The key that holds library `i` (0-based, in [`LIBS`] order).
+    pub fn get(&self, i: usize) -> u64 {
+        self.keys[i]
+    }
+
+    /// `s[<key>]` for library `i`.
+    pub fn idx(&self, i: usize) -> String {
+        format!("s[{}]", self.keys[i])
+    }
+}
+
+/// Every name a section refers to, randomised once per run.
+///
+/// The templates in `vmstrings.rs` stay readable (`s.Deserialize`, `s.gb`,
+/// `[KEY0]`), and this struct turns them into the emitted text. Nothing in the
+/// output is called `Deserialize` or `gb` any more, and two runs share no
+/// field names at all.
+pub struct Names {
+    /// Section keys in the table: `d`, `e`, `w`, `z` in the template.
+    pub sec: [String; 5],
+    /// Fields the sections share through `s`.
+    pub field: Vec<String>,
+}
+
+impl Names {
+    pub fn random(rng: &mut DotNetRandom) -> Names {
+        // Every name is drawn from the same small alphabet, so collisions are
+        // likely: two fields landing on the same string makes `s.Pos` and
+        // `s.Const` the same slot, and the reader silently corrupts itself.
+        // Uniqueness is not cosmetic here.
+        let mut used = std::collections::HashSet::new();
+        let mut draw = |rng: &mut DotNetRandom| loop {
+            let name = ident(rng);
+            if used.insert(name.clone()) {
+                return name;
+            }
+        };
+        let sec = [
+            draw(rng),
+            draw(rng),
+            draw(rng),
+            draw(rng),
+            draw(rng),
+        ];
+        let mut field = Vec::new();
+        for _ in 0..FIELD_NAMES.len() {
+            field.push(draw(rng));
+        }
+        Names { sec, field }
+    }
+}
+
+/// Field names the sections store on `s`, in `FIELD_NAMES` order.
+pub const FIELD_NAMES: &[&str] = &[
+    "gb", "gBit", "gBits8", "gBits16", "gBits32", "gFloat", "gString", "gSizet",
+    "gInt", "_R", "BitXOR", "Pos", "Deserialize", "Wrap",
+];
+
+/// Turn the template's placeholders into this run's names.
+///
+/// `[KEY<i>]` becomes the i-th library key, `[F_<name>]` becomes that field's
+/// random name, and the bare section keys `d`/`e`/`w`/`z` become the section
+/// names. Doing it as one pass keeps `vmstrings.rs` readable.
+pub fn resolve_names(text: &str, k: &LibKeys, nm: &Names) -> String {
+    // Library keys: `[KEY<n>]` -> `[<key>]`, brackets kept.
+    let mut s = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("[KEY") {
+        let after = &rest[i + 4..];
+        match after.find(']') {
+            Some(end) => {
+                let n: usize = match after[..end].parse() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        s.push_str(&rest[..i + 4]);
+                        rest = after;
+                        continue;
+                    }
+                };
+                s.push_str(&rest[..i]);
+                s.push_str("s[");
+                s.push_str(&k.get(n).to_string());
+                s.push(']');
+                rest = &after[end + 1..];
+            }
+            None => {
+                s.push_str(rest);
+                rest = "";
+                break;
+            }
+        }
+    }
+    s.push_str(rest);
+
+    // Shared fields: `[F_<name>]` -> the bare random name.
+    let mut out = String::with_capacity(s.len());
+    let mut rest = &s[..];
+    while let Some(i) = rest.find("[F_") {
+        let after = &rest[i + 3..];
+        let end = match after.find(']') {
+            Some(e) => e,
+            None => break,
+        };
+        let name = &after[..end];
+        let pos = match FIELD_NAMES.iter().position(|f| *f == name) {
+            Some(p) => p,
+            None => {
+                out.push_str(&rest[..i + 3]);
+                rest = after;
+                continue;
+            }
+        };
+        out.push_str(&rest[..i]);
+        out.push_str("s.");
+        out.push_str(&nm.field[pos]);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+
+    // Section names: `[S0]`..`[S3]`.
+    for (i, sec) in nm.sec.iter().enumerate().take(4) {
+        out = out.replace(&format!("[S{i}]"), sec);
+    }
+    out
+}
+
+/// Lua 5.1 reserved words. A generated field named `do` or `end` produces a
+/// file that will not parse, which is how this list earned its place.
+const RESERVED: &[&str] = &[
+    "and", "break", "do", "else", "elseif", "end", "false", "for", "function",
+    "if", "in", "local", "nil", "not", "or", "repeat", "return", "then",
+    "true", "until", "while",
+];
+
+fn ident(rng: &mut DotNetRandom) -> String {
+    const FIRST: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const REST: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    loop {
+        // start with two letters, so one-letter words (the only way to hit a
+        // keyword by luck at that length) never come up
+        let mut s = String::new();
+        s.push(FIRST[rng.next(FIRST.len() as i32) as usize] as char);
+        s.push(REST[rng.next(FIRST.len() as i32) as usize] as char);
+        for _ in 0..rng.next(2) {
+            s.push(REST[rng.next(REST.len() as i32) as usize] as char);
+        }
+        if !RESERVED.contains(&s.as_str()) {
+            return s;
+        }
+    }
+}
+
+/// `{[k]=string.byte,[k]=string.char,…}` with the keys in [`LibKeys`] order.
+pub fn library_table(k: &LibKeys) -> String {
     let mut s = String::from("{");
-    for (i, (key, path)) in LIBS.iter().enumerate() {
+    for (i, (_, path)) in LIBS.iter().enumerate() {
         if i > 0 {
             s.push(',');
         }
         // `unpack` is a global on 5.1 and absent on 5.4, where it moved into
-        // `table`; the fallback is the only entry that is not a plain path.
+        // `table`; `getfenv` likewise. Those two need a fallback expression.
         if *path == "unpack" {
-            s.push_str(&format!("[{key}]=unpack or table.unpack"));
+            s.push_str(&format!("[{}]=unpack or table.unpack", k.get(i)));
         } else if *path == "getfenv" {
-            s.push_str(&format!("[{key}]=getfenv or function()return _ENV end"));
+            s.push_str(&format!("[{}]=getfenv or function()return _ENV end", k.get(i)));
         } else {
-            s.push_str(&format!("[{key}]={path}"));
+            s.push_str(&format!("[{}]={path}", k.get(i)));
         }
     }
     s.push('}');
@@ -369,20 +545,26 @@ fn subst_constants(template: &str, ctx: &ObfuscationContext) -> String {
 /// the tail of `VMP1` itself, so nothing here opens a function — this mirrors
 /// the C# `switch` which only ever emits statements, followed by the
 /// `return Chunk;end;` that closes `Deserialize`.
-fn deserialize_steps(ctx: &ObfuscationContext, settings: &ObfuscationSettings) -> String {
+/// The driver loop, in the shuffled step order. `Instructions` is the only step
+/// that lives in `instr`; everything else happens here.
+fn deserialize_driver(ctx: &ObfuscationContext, settings: &ObfuscationSettings) -> String {
     let mut out = String::new();
     for step in &ctx.chunk_steps {
         use crate::context::ChunkStep::*;
         match step {
-            ParameterCount => out.push_str("Chunk[3] = gBits8();"),
-            // no-op on the wire; the head is emitted unconditionally by
-            // `deserialize_body` (upstream forgot it when this step was last)
+            ParameterCount => out.push_str("\tChunk[3] = [F_gBits8]();\n"),
             StringTable => {}
-            Instructions => out.push_str(INSTRUCTIONS_STEP),
-            Functions => out.push_str("for Idx=1,gBits32() do Functions[Idx-1]=Deserialize();end;"),
+            Instructions => {
+                out.push_str("\tfor Idx=1,[F_gBits32]() do ");
+                out.push_str(INSTRUCTIONS_BODY.trim());
+                out.push_str("\n\tend;\n")
+            }
+            Functions => out.push_str(
+                "\tfor Idx=1,[F_gBits32]() do Functions[Idx-1]=Deserialize();end;\n",
+            ),
             LineInfo => {
                 if settings.preserve_line_info {
-                    out.push_str("for Idx=1,gBits32() do Lines[Idx]=gBits32();end;");
+                    out.push_str("\tfor Idx=1,[F_gBits32]() do Lines[Idx]=[F_gBits32]();end;\n");
                 }
             }
             StepCount => {}
@@ -391,39 +573,29 @@ fn deserialize_steps(ctx: &ObfuscationContext, settings: &ObfuscationSettings) -
     out
 }
 
-const INSTRUCTIONS_STEP: &str = "for Idx=1,gBits32() do 
-									local Descriptor = gBits8();
-									if (gBit(Descriptor, 1, 1) == 0) then
-										local Type = gBit(Descriptor, 2, 3);
-										local Mask = gBit(Descriptor, 4, 6);
-										
-										local Inst=
-										{
-											gBits16(),
-											gBits16(),
-											nil,
-											nil
-										};
-	
-										if (Type == 0) then 
-											Inst[OP_B] = gBits16(); 
-											Inst[OP_C] = gBits16();
-										elseif(Type==1) then 
-											Inst[OP_B] = gBits32();
-										elseif(Type==2) then 
-											Inst[OP_B] = gBits32() - (2 ^ 16)
-										elseif(Type==3) then 
-											Inst[OP_B] = gBits32() - (2 ^ 16)
-											Inst[OP_C] = gBits16();
-										end;
-	
-										if (gBit(Mask, 1, 1) == 1) then Inst[OP_A] = Consts[Inst[OP_A]] end
-										if (gBit(Mask, 2, 2) == 1) then Inst[OP_B] = Consts[Inst[OP_B]] end
-										if (gBit(Mask, 3, 3) == 1) then Inst[OP_C] = Consts[Inst[OP_C]] end
-										
-										Instrs[Idx] = Inst;
-									end
-								end;";
+const INSTRUCTIONS_BODY: &str = "
+	local Descriptor = [F_gBits8]();
+	if ([F_gBit](Descriptor, 1, 1) == 0) then
+		local Type = [F_gBit](Descriptor, 2, 3);
+		local Mask = [F_gBit](Descriptor, 4, 6);
+		local Inst = { [F_gBits16](), [F_gBits16](), nil, nil };
+		if (Type == 0) then
+			Inst[OP_B] = [F_gBits16]();
+			Inst[OP_C] = [F_gBits16]();
+		elseif(Type==1) then
+			Inst[OP_B] = [F_gBits32]();
+		elseif(Type==2) then
+			Inst[OP_B] = [F_gBits32]() - (2 ^ 16)
+		elseif(Type==3) then
+			Inst[OP_B] = [F_gBits32]() - (2 ^ 16)
+			Inst[OP_C] = [F_gBits16]();
+		end;
+		if ([F_gBit](Mask, 1, 1) == 1) then Inst[OP_A] = Consts[Inst[OP_A]] end
+		if ([F_gBit](Mask, 2, 2) == 1) then Inst[OP_B] = Consts[Inst[OP_B]] end
+		if ([F_gBit](Mask, 3, 3) == 1) then Inst[OP_C] = Consts[Inst[OP_C]] end
+		Instrs[Idx] = Inst;
+	end
+";
 
 /// `GetStr`: the recursive binary-search dispatch tree.
 pub fn dispatch_tree(virtuals: &[VOp], rng: &mut DotNetRandom) -> String {
