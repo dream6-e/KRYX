@@ -514,6 +514,25 @@ fn bytecode_payload_is_printable_and_escape_free() {
             86,
             "seed {seed}: alphabet has a repeated symbol"
         );
+        // No window of the emitted file may be a set of 86 distinct symbols:
+        // that used to be the signature of "concatenate the alphabet in front
+        // of the payload", and it is the one feature a stranger can spot
+        // without knowing anything about the format.
+        let bytes = res.lua.as_bytes();
+        let widest = (0..bytes.len().saturating_sub(85))
+            .map(|i| {
+                bytes[i..i + 86]
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<u8>>()
+                    .len()
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(
+            widest < 86,
+            "seed {seed}: an 86-symbol window is a giveaway alphabet header"
+        );
         // (3*i + 5) % 7 over i = 1..10 sums to 26
         assert_eq!(run(&res.lua).expect("run obfuscated"), "26\n");
     }

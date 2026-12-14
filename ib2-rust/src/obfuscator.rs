@@ -148,21 +148,17 @@ impl Obfuscator {
                             stats.base86_bytes = blob.text.len();
                             stats.base86_alphabet = String::from_utf8_lossy(&blob.alphabet.symbols)
                                 .into_owned();
-                            // Both the payload and the 126-symbol table travel as
-                            // one opaque string; the decoder is emitted once, by
-                            // the shell, instead of sitting next to the data.
-                            let inner = {
-                                let al = &blob.alphabet;
-                                let wh = compress::Whitening::from_alphabet(&al.symbols);
-                                let mut t: String =
-                                    al.symbols.iter().map(|b| *b as char).collect();
-                                t.push_str(&al.encode(&wh.apply(&c.alphabet.symbols)));
-                                t
-                            };
-                            // Decoded inside the VM chunk, because `inflate`
-                            // and `T` close over the chunk's own `Byte`/`Char`
-                            // aliases; the shell would need copies of all of
-                            // them, and those copies would be visible.
+                            // Both the payload and the 126-symbol table travel
+                            // as the same kind of opaque blob: each carries its
+                            // own alphabet inside its digit stream, so neither
+                            // has a readable prefix.
+                            // A fresh alphabet for the inner blob: if both
+                            // literals shared one, their identical 108-digit
+                            // heads would announce "this is a header".
+                            let inner = compress::encode_blob(
+                                &compress::Base86::random(&mut rng),
+                                &c.alphabet.symbols,
+                            );
                             format!(
                                 "local ByteString=inflate(T('{}'),{},T('{}'));",
                                 blob.text, c.code_len, inner

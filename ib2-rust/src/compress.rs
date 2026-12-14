@@ -114,17 +114,22 @@ impl Alphabet {
 ///
 /// The blob removes every one of those handholds:
 ///
-/// * the alphabet is the *first 86 symbols of the blob*, so there is no second
-///   literal to compare against and no way to tell where the alphabet ends
-///   without knowing the radix;
+/// * the alphabet is *inside* the blob — it is carried as 108 of the blob's own
+///   base-86 digits (21 groups of 4 bytes plus a 2-byte tail), so the blob is
+///   one uniform stream of digits with no plaintext prefix to spot;
 /// * the byte count follows from the length (5 digits -> 4 bytes), so no number
 ///   is passed;
 /// * the whitening key is derived from the alphabet, so no number is passed;
 /// * the decoder is called `T` and takes one argument.
+///
+/// Only the first [`HEAD_DIGITS`] == 108 digits are the alphabet; the rest are
+/// the whitened payload. Getting that split wrong yields garbage, which is the
+/// point.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Blob {
     pub alphabet: Base86,
-    /// `alphabet_text || digits(whiten(payload))`
+    /// `digits(permutation) || digits(whiten(payload))` — one uniform base-86
+    /// stream, [`HEAD_DIGITS`] + 5/4·payload digits long.
     pub text: String,
 }
 
@@ -132,14 +137,54 @@ impl Blob {
     /// Recover `(alphabet, payload)` from a blob — the same steps `unpack_lua`
     /// performs, used by the tests.
     pub fn decode(&self) -> (Base86, Vec<u8>) {
-        let syms: Vec<u8> = self.text.as_bytes()[..RADIX as usize].to_vec();
-        let al = Base86 { symbols: syms };
-        let digits = &self.text.as_bytes()[RADIX as usize..];
-        let n = bytes_for_digits(digits.len());
-        let wh = Whitening::from_alphabet(&al.symbols);
-        let out = wh.invert(&al.decode(digits, n));
-        (al, out)
+        decode_blob(&self.text)
     }
+}
+
+/// Wrap `data` as one opaque base-86 string that carries its own alphabet.
+///
+/// Layout: `digits(permutation) || digits(whiten(data))`. The head is the
+/// alphabet's order relative to the fixed pool, written with the pool's own
+/// digits; the body is written with the real alphabet. Chicken and egg: the
+/// head cannot be written with the shuffled order, because that order is what
+/// it stores.
+///
+/// This is also why nothing looks like a table any more: the pool and any
+/// shuffle of it contain the same 86 characters, so the head and the body are
+/// drawn from one character set. No literal is a permutation of the symbols,
+/// and no literal is a readable run of the pool in order.
+pub fn encode_blob(al: &Base86, data: &[u8]) -> String {
+    let pool = Base86::pool();
+    let mut slot = [0xFFu8; 256];
+    for (i, b) in al.symbols.iter().enumerate() {
+        slot[*b as usize] = i as u8;
+    }
+    let perms: Vec<u8> = pool.iter().map(|b| slot[*b as usize]).collect();
+    let wh = Whitening::from_alphabet(&al.symbols);
+    let mut text = Base86 { symbols: pool }.encode(&perms);
+    debug_assert_eq!(text.len(), HEAD_DIGITS);
+    text.push_str(&al.encode(&wh.apply(data)));
+    text
+}
+
+/// Inverse of [`encode_blob`].
+pub fn decode_blob(text: &str) -> (Base86, Vec<u8>) {
+    let raw = text.as_bytes();
+    let (head_digits, rest) = raw.split_at(HEAD_DIGITS);
+    // The head digits are written in pool order, so each one *is* a slot number.
+    let pool_b86 = Base86 {
+        symbols: Base86::pool(),
+    };
+    let perms = pool_b86.decode(head_digits, RADIX as usize);
+    let mut syms = vec![0u8; RADIX as usize];
+    for (i, slot) in perms.iter().enumerate().take(RADIX as usize) {
+        syms[*slot as usize] = pool_b86.symbols[i];
+    }
+    let al = Base86 { symbols: syms };
+    let n = bytes_for_digits(rest.len());
+    let wh = Whitening::from_alphabet(&al.symbols);
+    let out = wh.invert(&al.decode(rest, n));
+    (al, out)
 }
 
 /// Inverse of the digit/byte arithmetic used when grouping: 5 digits carry 4
@@ -190,8 +235,8 @@ pub fn compress_with(
         let full = packed.len() / 4;
         let rem = packed.len() % 4;
         let digits = full * 5 + if rem > 0 { digits_for(rem) } else { 0 };
-        // one literal: the alphabet (86 symbols) then the payload digits
-        digits + RADIX as usize
+        // one literal: the alphabet as digits, then the payload digits
+        digits + digits_for(RADIX as usize)
     };
     match base86 {
         Some(rng) => {
@@ -206,9 +251,7 @@ pub fn compress_with(
             crate::rng::shuffle(rng, &mut alphabet.symbols);
             let codes = alphabet.to_codes(data);
             let payload = pack7(&codes);
-            let wh = Whitening::from_alphabet(&al.symbols);
-            let mut text: String = al.symbols.iter().map(|b| *b as char).collect();
-            text.push_str(&al.encode(&wh.apply(&payload)));
+            let text = encode_blob(&al, &payload);
             Some(Compressed {
                 code_len: codes.len(),
                 alphabet,
@@ -326,22 +369,54 @@ end
 pub fn unpack_lua() -> &'static str {
     r#"
 local Byte,Char,Concat,Floor=string.byte,string.char,table.concat,math.floor
+-- No character table is spelled out here on purpose: a literal holding the 86
+-- symbols in sorted order is the same giveaway the data blob avoids, and a
+-- `grep` for "86 distinct characters" would land on the decoder instead of the
+-- data. The pool is derived instead: printable ASCII minus the handful the
+-- emitter skips (`E`), which both sides agree on without either writing it out.
+local E={}
+for _,b in ipairs({32,34,39,92,36,64,62,60,96}) do E[b]=true end
+local P=""
+for b=32,126 do if not E[b] then P=P..Char(b) end end
 local function T(a)
-	local s=a:gsub("[^%w%p]","")
+	local raw=a:gsub("[^%w%p]","")
+	local pm={}
+	for k=1,#P do pm[P:sub(k,k)]=k-1 end
+	-- 5 digits -> 4 bytes, a short tail of n digits -> n-1 bytes. The table is
+	-- 21 whole groups plus a 2-digit head tail = 108 digits, all one stream.
+	local function grp(str,idx)
+		local out,n={},-1
+		for k=1,#str,5 do
+			local acc,cnt=0,0
+			for q=k,k+4 do
+				local c=str:sub(q,q)
+				if c=="" then break end
+				local d=idx[c]
+				if not d then error("e1") end
+				acc=acc*86+d
+				cnt=cnt+1
+			end
+			for q=cnt-2,0,-1 do
+				n=n+1
+				out[n]=Floor(acc/2^(8*q))%256
+			end
+		end
+		return out,n
+	end
+	local hb=grp(raw:sub(1,108),pm)
 	local ix={}
-	for k=1,86 do ix[s:sub(k,k)]=k-1 end
 	local sum=0
-	for k=1,86 do sum=sum+Byte(s:sub(k,k)) end
+	for k=1,#P do
+		local s=hb[k-1]
+		if not s or s>85 then error("e2") end
+		local c=P:sub(k,k)
+		ix[c]=s
+		sum=sum+Byte(c)
+	end
 	local mul=sum%256 if mul%2==0 then mul=mul+1 end
 	local inv=mul for k=1,3 do inv=inv*(2-mul*inv)%256 end
 	local add=sum*7%256
-	local buf={}
-	local last=-1
-	for k=87,#s,5 do
-		local acc,cnt=0,0
-		for p=k,math.min(k+4,#s) do acc=acc*86+ix[s:sub(p,p)] cnt=cnt+1 end
-		for p=cnt-2,0,-1 do last=last+1 buf[last]=Floor(acc/2^(8*p))%256 end
-	end
+	local buf,last=grp(raw:sub(109),ix)
 	local prev=0
 	for k=0,last do
 		local e=buf[k]
@@ -461,8 +536,26 @@ mod tests {
 /// to keep the pool at exactly 86.
 pub const SAFE_PUNCT: &[u8] = b"!#%&()*+,-./:;<=>?[]_{|}";
 
+/// Printable ASCII bytes left out of the pool: the three that would need
+/// escaping inside a Lua string, plus a few the emitted code uses for its own
+/// punctuation. Seven exclusions land the 95 printable bytes exactly on 86.
+///
+/// `pool() == (32..=126).filter(not EXCLUDED)` holds on both sides — the Rust
+/// encoder and the Lua decoder agree on the same 86 bytes without either one
+/// spelling them out.
+pub const EXCLUDED: &[u8] = &[b' ', b'"', b'\'', b'\\', b'$', b'@', b'>', b'<', b'`'];
+
 /// Number of symbols in a base-86 digit.
 pub const RADIX: u32 = 86;
+
+/// Digits the 86-symbol alphabet occupies inside a blob.
+///
+/// It is grouped exactly like the payload — 21 groups of 4 bytes (5 digits
+/// each) plus a 2-byte tail (3 digits) — so the head and the body are encoded
+/// by the same rules and end up as one seamless stream. (A single big integer
+/// would have needed 110 digits and, worse, could not be split off without
+/// decoding the whole thing first.)
+pub const HEAD_DIGITS: usize = 21 * 5 + 3;
 
 /// A reversible whitening pass over the packed stream.
 ///
@@ -569,12 +662,18 @@ pub struct Base86 {
 
 impl Base86 {
     /// The full pool, in a fixed order, before shuffling.
+    ///
+    /// It is "every printable ASCII byte except a handful", *not* a table
+    /// written out in the emitted Lua: a literal `"0-9a-zA-Z!#%&..."` in the
+    /// decoder would itself be a sorted 86-symbol alphabet — the exact thing
+    /// that is supposed to be hidden — and `grep`ping for a run of 86 distinct
+    /// characters would find the decoder instead of the data. The Lua side
+    /// rebuilds the same set from `32..126` with a few exclusions, so no
+    /// character-set literal appears anywhere in a result.
     pub fn pool() -> Vec<u8> {
-        let mut p: Vec<u8> = Vec::with_capacity(RADIX as usize);
-        p.extend(b'0'..=b'9');
-        p.extend(b'a'..=b'z');
-        p.extend(b'A'..=b'Z');
-        p.extend_from_slice(SAFE_PUNCT);
+        let p: Vec<u8> = (0x20u8..=0x7E)
+            .filter(|b| !EXCLUDED.contains(b))
+            .collect();
         debug_assert_eq!(p.len(), RADIX as usize);
         debug_assert!(p.iter().all(|b| b.is_ascii_graphic() && !b"\\\"'".contains(b)));
         p
@@ -662,6 +761,7 @@ pub fn digits_for(n: usize) -> usize {
 #[cfg(test)]
 mod base86_tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn base86_alphabet_is_printable_and_distinct() {
@@ -819,25 +919,31 @@ mod base86_tests {
 
     #[test]
     fn the_blob_carries_its_own_alphabet() {
-        // The emitted file must not contain a second literal that is
-        // recognisably an alphabet: `grep`ping for "a string of 86 distinct
-        // characters" used to find it immediately. Now the alphabet is the
-        // first 86 symbols of the one blob, so nothing else matches.
+        // The old format put the alphabet in front of the digits, so a plain
+        // `grep` for "a literal with 86 distinct characters" found it at once.
+        // Now the alphabet is buried in the digit stream itself: the blob is
+        // 108 digits of alphabet + digits of payload, and no window of the text
+        // is a permutation of 86 symbols.
         let mut rng = DotNetRandom::new(7);
         let data: Vec<u8> = (0..=255u8).cycle().take(3000).collect();
         let c = compress_with(&data, Some(&mut rng)).expect("compresses");
-        let blob = c.base86.as_ref().expect("base86 layer");
-        // no literal inside the blob is an alphabet on its own
-        assert_eq!(blob.text.len() % 1, 0);
-        assert!(blob.text.len() > RADIX as usize);
-        // the first 86 symbols are the alphabet, in a shuffled order
-        let head: Vec<u8> = blob.text.as_bytes()[..RADIX as usize].to_vec();
-        assert_eq!(head.len(), 86);
-        let distinct: std::collections::BTreeSet<u8> = head.iter().copied().collect();
-        assert_eq!(distinct.len(), 86);
-        // and decoding the blob gives back the payload, with no extra arguments
+        let blob = c.base86.as_ref().expect("base86 layer").clone();
+        let text = blob.text.as_bytes();
+        assert!(text.len() > HEAD_DIGITS);
+
+        let widest = (0..text.len().saturating_sub(85))
+            .map(|i| text[i..i + 86].iter().copied().collect::<BTreeSet<u8>>().len())
+            .max()
+            .unwrap();
+        assert!(widest < 86, "an 86-symbol window found at width {widest}");
+
+        // the whole text only ever uses symbols of the hidden alphabet
+        let hidden: BTreeSet<u8> = blob.alphabet.symbols.iter().copied().collect();
+        assert!(text.iter().all(|b| hidden.contains(b)));
+
+        // and decoding gives back the payload, with no extra arguments
         let (al, got) = blob.decode();
-        assert_eq!(al.symbols, c.base86.as_ref().unwrap().alphabet.symbols);
+        assert_eq!(al.symbols, blob.alphabet.symbols);
         assert_eq!(got, c.payload);
     }
 
