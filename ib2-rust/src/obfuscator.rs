@@ -129,10 +129,11 @@ impl Obfuscator {
             ..Default::default()
         };
 
+        // The decoder carries the blob: `local Blob="..."` lives inside the
+        // decoder block, and the VM reads the stream one byte at a time through
+        // `gb`. There is no `d("<blob>")` call to spot and no function that
+        // returns the whole payload.
         let bytecode_lua = if self.settings.bytecode_compress {
-            // The byte stream leaves the process as one printable base-86 blob
-            // written with a fresh random alphabet: no escape sequences, no
-            // dictionary to ship alongside it, and no two runs look alike.
             match compress::compress_with(&raw, Some(&mut rng)) {
                 Some(c) => {
                     stats.compressed = true;
@@ -142,32 +143,36 @@ impl Obfuscator {
                             stats.base86_bytes = blob.text.len();
                             stats.base86_alphabet =
                                 String::from_utf8_lossy(&blob.alphabet.symbols).into_owned();
-                            format!("local ByteString=T('{}');", blob.text)
+                            compress::unpack_lua_with(&blob.text)
                         }
-                        None => format!("local ByteString='{}';", crate::lua::escape(&raw)),
+                        None => format!(
+                            "local Blob='{}'\n{}",
+                            crate::lua::escape(&raw),
+                            compress::unpack_lua_with("")
+                        ),
                     }
                 }
-                None => format!("local ByteString='{}';", crate::lua::escape(&raw)),
+                None => format!(
+                    "local Blob='{}'\n{}",
+                    crate::lua::escape(&raw),
+                    compress::unpack_lua_with("")
+                ),
             }
         } else {
-            // upstream: every byte escaped as `\ddd`
+            // upstream: every byte escaped as `\\ddd`, read back with Byte()
             let mut s = String::with_capacity(raw.len() * 4 + 24);
-            s.push_str("ByteString='");
+            s.push_str("local Blob='");
             for b in &raw {
                 s.push('\\');
                 s.push_str(&b.to_string());
             }
             s.push_str("';\n");
-            s
+            format!("{}\n{}", s, compress::unpack_lua_with(""))
         };
 
         // The decoder lives inside the chunk, ahead of the data it reads, so it
         // resolves the chunk's own aliases instead of needing global copies.
-        let bytecode_lua = format!(
-            "{}\n{}",
-            compress::unpack_lua().trim(),
-            bytecode_lua.trim_end()
-        );
+        let bytecode_lua = bytecode_lua.trim_end().to_string();
         let mut lua = vmgen::emit_vm(
             &module,
             &self.settings,

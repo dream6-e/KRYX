@@ -171,67 +171,119 @@ fn escape_len(b: u8) -> usize {
 }
 
 pub fn unpack_lua() -> &'static str {
-    r#"
-local Byte,Char,Concat,Floor=string.byte,string.char,table.concat,math.floor
--- No character table is spelled out here on purpose: a literal holding the 86
--- symbols in sorted order is the same giveaway the data blob avoids, and a
--- `grep` for "86 distinct characters" would land on the decoder instead of the
--- data. The pool is derived instead: printable ASCII minus the handful the
--- emitter skips (`E`), which both sides agree on without either writing it out.
+    unpack_lua_with("").leak()
+}
+
+/// The same decoder, with the blob baked in. Splitting it this way keeps the
+/// template static while letting the data live inside the decoder block.
+pub fn unpack_lua_with(blob: &str) -> String {
+    let body = r#"
+-- Printable ASCII minus the handful the emitter skips, rebuilt from a range:
+-- spelling the 86 symbols out would put a sorted alphabet table back in the
+-- file, which is exactly what the data blob is hiding.
 local E={}
 for _,b in ipairs({32,34,39,92,36,64,62,60,96}) do E[b]=true end
-local P=""
-for b=32,126 do if not E[b] then P=P..Char(b) end end
-local function T(a)
-	local raw=a:gsub("[^%w%p]","")
+local P=string.char
+local Pl=""
+for b=32,126 do if not E[b] then Pl=Pl..P(b) end end
+local Sub,Byte,Floor=string.sub,string.byte,math.floor
+local Blob=Blobin
+local Raw,Ix,Mul,Inv,Add
+local Ready=false
+local Done={}
+local At=0
+local function setup()
+	Raw=Blob:gsub("[^%w%p]","")
 	local pm={}
-	for k=1,#P do pm[P:sub(k,k)]=k-1 end
-	-- 5 digits -> 4 bytes, a short tail of n digits -> n-1 bytes. The table is
-	-- 21 whole groups plus a 2-digit head tail = 108 digits, all one stream.
-	local function grp(str,idx)
-		local out,n={},-1
-		for k=1,#str,5 do
-			local acc,cnt=0,0
-			for q=k,k+4 do
-				local c=str:sub(q,q)
-				if c=="" then break end
-				local d=idx[c]
-				if not d then error("e1") end
-				acc=acc*86+d
-				cnt=cnt+1
-			end
-			for q=cnt-2,0,-1 do
-				n=n+1
-				out[n]=Floor(acc/2^(8*q))%256
-			end
+	for k=1,#Pl do pm[Sub(Pl,k,k)]=k-1 end
+	local hb={}
+	local n=-1
+	local function group(str)
+		local acc,cnt=0,0
+		for q=1,#str do
+			local c=str:sub(q,q)
+			local d=pm[c]
+			if Ix then d=Ix[c] end
+			if not d then error("e") end
+			acc=acc*86+d
+			cnt=cnt+1
 		end
-		return out,n
+		for q=cnt-2,0,-1 do
+			n=n+1
+			hb[n]=Floor(acc/2^(8*q))%256
+		end
 	end
-	local hb=grp(raw:sub(1,108),pm)
-	local ix={}
+	for k=1,101,5 do group(Sub(Raw,k,k+4)) end
+	group(Sub(Raw,106,108))
+	Ix={}
 	local sum=0
-	for k=1,#P do
-		local s=hb[k-1]
-		if not s or s>85 then error("e2") end
-		local c=P:sub(k,k)
-		ix[c]=s
+	for k=0,85 do
+		local slot=hb[k]
+		if not slot or slot>85 then error("e") end
+		local c=Sub(Pl,k+1,k+1)
+		Ix[c]=slot
 		sum=sum+Byte(c)
 	end
-	local mul=sum%256 if mul%2==0 then mul=mul+1 end
-	local inv=mul for k=1,3 do inv=inv*(2-mul*inv)%256 end
-	local add=sum*7%256
-	local buf,last=grp(raw:sub(109),ix)
-	local prev=0
-	local out={}
-	for k=0,last do
-		local e=buf[k]
-		local x=(inv*(e-add))%256
-		out[k+1]=Char((x-prev)%256)
-		prev=e
-	end
-	return Concat(out)
+	Mul=sum%256
+	if Mul%2==0 then Mul=Mul+1 end
+	Inv=Mul
+	for k=1,3 do Inv=Inv*(2-Mul*Inv)%256 end
+	Add=sum*7%256
+	Ready=true
 end
-"#
+-- byte(j): the j-th plaintext byte (0-based), decoded on demand. There is no
+-- function in this file that returns the whole stream: each call decodes one
+-- 5-digit group with the alphabet, undoes the whitening chain against the byte
+-- before it, and remembers the result. A caller can only walk the stream
+-- forwards, one byte at a time, which is exactly what the deserializer does.
+local G={}
+local Base={}
+local Total=0
+local PrevE=0
+local function groupat(g)
+	local grp=G[g]
+	if grp then return grp end
+	local off=109+g*5
+	local acc,cnt=0,0
+	for q=0,4 do
+		local c=Sub(Raw,off+q,off+q)
+		if c=="" then break end
+		local d=Ix[c]
+		if not d then error("e") end
+		acc=acc*86+d
+		cnt=cnt+1
+	end
+	grp={}
+	for q=0,cnt-2 do grp[q]=Floor(acc/2^(8*(cnt-2-q)))%256 end
+	Base[g]=Total
+	LastN=cnt-1
+	Total=Total+LastN
+	G[g]=grp
+	return grp
+end
+local function gb(j)
+	if not Ready then setup() end
+	while At<=j do
+		local g=Floor(At/4)
+		local grp=groupat(g)
+		local e=grp[At-Base[g]]
+		if not e then return 0 end
+		local x=(Inv*(e-Add))%256
+		x=(x-(PrevE or 0))%256
+		if x<0 then x=x+256 end
+		Done[At]=x
+		PrevE=e
+		At=At+1
+	end
+	return Done[j]
+end
+"#;
+    let quoted = if blob.is_empty() {
+        "''".to_string()
+    } else {
+        format!("'{}'", crate::lua::escape(blob.as_bytes()))
+    };
+    body.replace("Blobin", &quoted)
 }
 
 #[cfg(test)]

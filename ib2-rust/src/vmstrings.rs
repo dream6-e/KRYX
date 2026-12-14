@@ -22,10 +22,13 @@ local function gBit(Bit, Start, End)
 	end;
 end;
 
-local Pos = 1;
+local Pos = 0;
 
+-- The stream is read one byte at a time through `gb`, which decodes that
+-- byte from the blob on demand. There is no `ByteString`: nothing in the file
+-- materialises the payload, so there is no single call that dumps it.
 local function gBits32()
-    local W, X, Y, Z = Byte(ByteString, Pos, Pos + 3);
+    local W, X, Y, Z = gb(Pos), gb(Pos + 1), gb(Pos + 2), gb(Pos + 3);
 
 	W = BitXOR(W, XOR_KEY)
 	X = BitXOR(X, XOR_KEY)
@@ -37,13 +40,13 @@ local function gBits32()
 end;
 
 local function gBits8()
-    local F = BitXOR(Byte(ByteString, Pos, Pos), XOR_KEY);
+    local F = BitXOR(gb(Pos), XOR_KEY);
     Pos = Pos + 1;
     return F;
 end;
 
 local function gBits16()
-    local W, X = Byte(ByteString, Pos, Pos + 2);
+    local W, X = gb(Pos), gb(Pos + 1);
 
 	W = BitXOR(W, XOR_KEY)
 	X = BitXOR(X, XOR_KEY)
@@ -83,7 +86,9 @@ local function gString(Len)
         end;
     end;
 
-    Str	= Sub(ByteString, Pos, Pos + Len - 1);
+    Str = {}
+    for Idx = 0, Len - 1 do Str[Idx + 1] = Char(gb(Pos + Idx)) end
+    Str = Concat(Str)
     Pos = Pos + Len;
 
 	local FStr = {}
