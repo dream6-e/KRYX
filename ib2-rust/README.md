@@ -116,14 +116,14 @@ local ByteString=inflate(unbase86('<payload 符号>','<86 符号字母表>'),<co
 
 顺带的好处：压缩表也一起白化了（以前它是明文），`demo.lua` 那一处从 `ZZC4vH9…00…&&` 变成没有重复结构的 Base86 文本。
 
-`--seed` 不指定时每次运行都会取一个新的随机种子（上游是 `new Random()`）；给了具体数字则逐字节可复现。体积（`demo.lua`，`--seed 7`）：raw 1164 B → payload 1019 B → base86 文本 1274 字符 → 最终 **13,202 B** 单行（白化与洗牌都不增加字节，比这之前的 12,984 B 多出来的 218 B 是名字洗牌后无法避免的机器码形态差异，仍比未接 base86 时的 14,855 B 小 11%）。
+`--seed` 不指定时每次运行都会取一个新的随机种子（上游是 `new Random()`）；给了具体数字则逐字节可复现。体积（`demo.lua`，`--seed 7`）：raw 1164 B → payload 1019 B → base86 文本 1274 字符 → 最终 **13,311 B** 单行（白化与去数字都不增加字节；比未接 base86 时的 14,855 B 仍小 10%）。
 
 ## 源码压缩器（`minify`，混淆的最后一步）
 
 `obfuscate` / `chunk` 生成的 Lua **一定**会走一遍它（对应上游流水线最后的 `luasrcdiet --maximum`，这里是进程内的 Rust 实现）：
 
 ```
-18446 -> 13202 bytes after minify      # demo.lua，--seed 7
+18619 -> 13311 bytes after minify      # demo.lua，--seed 7
 ```
 
 `--no-minify` 是唯一的关闭开关，只为调试方便（也会保留 watermark 注释 —— 水印是 Lua 注释，正常路径下会被这条流水线去掉）。
@@ -191,8 +191,8 @@ target/release/ib2 minify input.lua output.lua --verbose
 
 | 文件 | 说明 |
 |---|---|
-| `demo.lua` → `demo.obfuscated.lua` | 闭包计数器、变长参数、方法链、带洞的表；747 B → 13,202 B（单行、零转义、高熵） |
-| `demo_cflow.lua` → `demo_cflow.obfuscated.lua` | 同一个程序包在 `IB_MAX_CFLOW_START/END` 之间，触发 TestSpam + Bounce；961 B → 12,455 B（单行、零转义、高熵） |
+| `demo.lua` → `demo.obfuscated.lua` | 闭包计数器、变长参数、方法链、带洞的表；747 B → 13,311 B（单行、零转义、高熵） |
+| `demo_cflow.lua` → `demo_cflow.obfuscated.lua` | 同一个程序包在 `IB_MAX_CFLOW_START/END` 之间，触发 TestSpam + Bounce；961 B → 12,560 B（单行、零转义、高熵） |
 
 两个都能直接用 `lua examples/demo.obfuscated.lua` 跑，输出与未混淆版本逐字一致。
 

@@ -396,6 +396,38 @@ fn stripping_a_chunk_keeps_it_running() {
     assert_eq!(String::from_utf8_lossy(&got.stdout), "5\n");
 }
 
+/// The source with every string literal blanked out, so a `--` that happens to
+/// fall inside generated data is not mistaken for a comment.
+fn unquoted(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let b: Vec<char> = src.chars().collect();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == '\'' || c == '"' {
+            let q = c;
+            out.push(' ');
+            i += 1;
+            while i < b.len() {
+                if b[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
 #[test]
 fn obfuscated_output_is_always_minified() {
     if !have_tool("lua") || !have_tool("luac") {
@@ -416,7 +448,14 @@ fn obfuscated_output_is_always_minified() {
     // one line, no comments, no blank lines — this is the last stage of every
     // obfuscation, not an optional extra
     assert!(!res.lua.contains('\n'), "obfuscated output is not one line");
-    assert!(!res.lua.contains("--"), "a comment survived the last stage");
+    // `--` on its own is not a comment: the base-86 payload is arbitrary text
+    // drawn from an alphabet that contains `-`, so `--` shows up inside string
+    // literals by chance. Strip the literals before looking for comments.
+    assert!(
+        !unquoted(&res.lua).contains("--"),
+        "a comment survived the last stage"
+    );
+    assert!(!unquoted(&res.lua).contains("--[["), "a block comment survived");
     assert!(res.stats.lua_before_minify > res.stats.lua_after_minify);
     assert_eq!(res.lua.len(), res.stats.lua_after_minify);
 
