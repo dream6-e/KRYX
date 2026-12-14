@@ -64,6 +64,12 @@ fn run(src: &str) -> Option<String> {
         s.push_str("--stderr--");
         s.push_str(&err);
     }
+    // a traceback embeds the temp file's path, which differs per call
+    if let Some(k) = s.find("--stderr--") {
+        let (head, tail) = s.split_at(k);
+        let tail = tail.replace(&f.to_string_lossy().into_owned(), "FILE");
+        s = format!("{head}{tail}");
+    }
     Some(s)
 }
 
@@ -239,4 +245,153 @@ fn every_virtual_opcode_is_reachable() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Source minifier
+// ---------------------------------------------------------------------------
+
+/// Programs that exercise the scoping rules the renamer has to get right:
+/// shadowing, the two `local f = function` behaviours, `repeat`'s condition,
+/// `for` control variables, methods and their implicit `self`, and varargs.
+const MINIFY_CASES: &[&str] = &[
+    "local a = 1 do local a = 2 print(a) end print(a)",
+    // NB: in Lua 5.1 `local f = function` does *not* see the new `f`, so both
+    // the source and the minified output raise the same error here — which is
+    // exactly the rule the renamer has to reproduce.
+    "local f; f = function(n) if n <= 0 then return 1 end return n * f(n - 1) end print(f(5))",
+    // the other half of the rule: the initialiser sees the *previous* `f`
+    "local f = print local f = function() f('outer') end f()",
+    // and the previous binding can be a plain value, not just a function
+    "local g = 1 local g = function() return type(g) end print(g())",
+    "local a = 1 local b = (function() return a end)() print(a, b)",
+    "local i = 0 repeat local x = i i = i + 1 until x >= 3 print(i)",
+    "local i = 3 for i = i, 5 do print(i) end print(i)",
+    "local t = {10, 20} for k, v in ipairs(t) do print(k, v) end",
+    "local o = {n = 0} function o:inc() self.n = self.n + 1 return self.n end print(o:inc(), o:inc())",
+    "local function v(...) return select('#', ...), ... end print(v(1, nil, 3))",
+    "local mt = {} mt.__index = function(_, k) return k end \
+     local o = setmetatable({}, mt) print(o:abc, o:def())",
+    "function fact(n) if n < 2 then return 1 end return n * fact(n - 1) end print(fact(6))",
+    "local function outer() local up = 7 return function() up = up + 1 return up end end \
+     local f = outer() print(f(), f())",
+    // an unused local whose initialiser is a call must keep the call
+    "local unused = tostring(42) print('kept')",
+    // a local that is only ever assigned later is still used
+    "local x x = 5 print(x)",
+    // `;` is optional in Lua 5.1 but a removed statement can glue two together
+    "local f, g = print, print f() local dead = 1; (g)('ok')",
+    "print('multi' .. 'line' .. [[\nraw]])",
+    "local n = 0 while n < 3 do n = n + 1 end print(n)",
+    "local s = '' for i = 1, 3 do s = s .. i end print(s, #s)",
+];
+
+#[test]
+fn minified_programs_match_the_reference_output() {
+    if !have_tool("lua") || !have_tool("luac") {
+        eprintln!("skipping: lua/luac not available");
+        return;
+    }
+    for src in MINIFY_CASES {
+        let plain = run(src).expect("run source");
+        let out = match ib2::minify::minify(src, &ib2::minify::Options::default()) {
+            Ok(o) => o,
+            Err(e) => panic!("minify failed for {src:?}: {e}"),
+        };
+        assert!(
+            !out.text.contains('\n') || out.text.contains("[[") || out.text.contains("[=["),
+            "output is not a single line: {:?}",
+            out.text
+        );
+        let got = run(&out.text).expect("run minified");
+        assert_eq!(got, plain, "\n  source:   {src}\n  minified: {}", out.text);
+    }
+}
+
+#[test]
+fn minified_names_are_one_or_two_letters() {
+    let src = "local counter = 0 local accumulator = 0 \
+               for index = 1, 10 do counter = counter + index accumulator = accumulator + counter end \
+               print(counter, accumulator)";
+    let out = ib2::minify::minify(src, &ib2::minify::Options::default()).unwrap();
+    // every identifier in the output is either a short local or `print`
+    for word in out.text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        if word.is_empty() || word.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if ib2::minify::lexer::is_keyword(word) || word == "print" {
+            continue;
+        }
+        assert!(
+            word.len() <= 2 && word.chars().all(|c| c.is_ascii_alphabetic()),
+            "identifier {word:?} is not 1-2 letters: {}",
+            out.text
+        );
+    }
+    assert_eq!(out.text, "local a=0 local b=0 for c=1,10 do a=a+c b=b+a end print(a,b)");
+}
+
+#[test]
+fn unused_locals_and_functions_disappear() {
+    let src = "local unused = 1 local kept = 2 \
+               function never_called(a) return a end \
+               local function also_never(x) return x end \
+               print(kept)";
+    let out = ib2::minify::minify(src, &ib2::minify::Options::default()).unwrap();
+    assert_eq!(out.text, "local a=2 print(a)");
+    // `unused` and `local function also_never` are locals; the latter is
+    // counted here too (its name is a local) and as a dropped statement
+    assert_eq!(out.stats.dropped_locals, 2);
+    // the global function only; `local function also_never` is a local
+    assert_eq!(out.stats.dropped_functions, 1);
+}
+
+#[test]
+fn minified_chunk_runs_with_the_original_register_file() {
+    if !have_tool("lua") || !have_tool("luac") {
+        eprintln!("skipping: lua/luac not available");
+        return;
+    }
+    let src = "local unused = {1, 2, 3}\n\
+               local used = 7\n\
+               print(used)\n";
+    let original = compile(src).expect("compile");
+    let out = ib2::minify::minify(src, &ib2::minify::Options::default()).unwrap();
+    let (proto, _stats) = ib2::minify::recompile_keeping_registers(
+        &out.text,
+        &original,
+        |s| compile(s).ok_or_else(|| "luac failed".to_string()),
+    )
+    .expect("recompile");
+    // the register file is preserved, the dead store is gone
+    assert_eq!(proto.max_stack, original.max_stack);
+    assert!(proto.code.len() <= original.code.len());
+    let data = chunk::write_chunk(&proto);
+    let dir = std::env::temp_dir().join(format!("ib2-minchunk-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("m.luac");
+    std::fs::write(&f, &data).unwrap();
+    let got = std::process::Command::new("lua").arg(&f).output().expect("lua");
+    assert_eq!(String::from_utf8_lossy(&got.stdout), "7\n");
+}
+
+#[test]
+fn stripping_a_chunk_keeps_it_running() {
+    if !have_tool("lua") || !have_tool("luac") {
+        eprintln!("skipping: lua/luac not available");
+        return;
+    }
+    let proto = match compile("local unused = 1 local v = 5 print(v)") {
+        Some(p) => p,
+        None => return,
+    };
+    let data = chunk::write_chunk(&proto);
+    let (stripped, stats) = ib2::minify::strip_chunk(&data).unwrap();
+    assert!(stats.removed >= 1, "nothing was removed");
+    let dir = std::env::temp_dir().join(format!("ib2-strip-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("s.luac");
+    std::fs::write(&f, &stripped).unwrap();
+    let got = std::process::Command::new("lua").arg(&f).output().expect("lua");
+    assert_eq!(String::from_utf8_lossy(&got.stdout), "5\n");
 }

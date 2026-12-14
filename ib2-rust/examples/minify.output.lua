@@ -1,0 +1,1 @@
+local a=0 local function b(c)local d=c*2 return d+a end local e={"hello","hi"}for f,g in ipairs(e)do local h=g..", world"print(h,b(#g))end local i={n=0}function i:add(j)self.n=self.n+j return self end print(i:add(3):add(4).n)print(("x"):rep(3),#{1,nil,3})

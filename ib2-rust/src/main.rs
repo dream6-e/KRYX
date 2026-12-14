@@ -6,6 +6,7 @@
 //! ib2 roundtrip <in.luac> [out.luac]          decode + re-encode (byte exact)
 //! ib2 disasm <in.luac>                        Lua 5.1 listing
 //! ib2 info <in.lua>                           chunk statistics
+//! ib2 minify <in.lua> <out.lua> [options]      compress the source, one line
 //! ```
 //!
 //! `obfuscate` shells out to `luac5.1`/`luac` for the compile step (the one
@@ -26,6 +27,9 @@ fn usage() -> ! {
   ib2 disasm <in.luac>                        Lua 5.1 listing
   ib2 info <in.luac>                          chunk statistics
   ib2 map <in.lua>                            vindex map + mutated instructions
+  ib2 minify <in.lua> <out.lua> [options]     compress source: dead code, 1-2
+                                              letter locals, comments and all
+                                              optional layout, one single line
 
 options:
   --seed <i32>          dotnet-Random seed (default 0)
@@ -38,7 +42,16 @@ options:
   --mutations <n>       MaxMutations (default 200)
   --lines               PreserveLineInfo (rejected together with --compress)
   --superoperators      accepted for compatibility; rejected with a note
-  --verbose             per-stage statistics"
+  --verbose             per-stage statistics
+
+minify options:
+  --no-dead             keep unused locals and uncalled global functions
+  --no-rename           keep the original identifiers
+  --upper               use A..Zaa.. instead of a..zaa..
+  --semicolons          put `;` between every statement
+  --chunk-out <path>    also write a luac chunk of the minified program; its
+                        register file is the original one, with the dead
+                        stores removed"
     );
     std::process::exit(2)
 }
@@ -52,6 +65,8 @@ fn main() {
     let mut positional: Vec<String> = Vec::new();
     let mut opts = Obfuscator::default();
     let mut verbose = false;
+    let mut minify_opts = ib2::minify::Options::default();
+    let mut chunk_out: Option<String> = None;
 
     let mut i = 2;
     while i < args.len() {
@@ -82,6 +97,14 @@ fn main() {
                 opts.settings.super_operators = false;
             }
             "--verbose" => verbose = true,
+            "--no-dead" => minify_opts.dead_code = false,
+            "--no-rename" => minify_opts.rename = false,
+            "--upper" => minify_opts.upper = true,
+            "--semicolons" => minify_opts.semicolons = true,
+            "--chunk-out" => {
+                i += 1;
+                chunk_out = args.get(i).cloned();
+            }
             other if other.starts_with("--") => {
                 eprintln!("unknown option {other}");
                 usage();
@@ -158,6 +181,68 @@ fn main() {
                         ins.c
                     );
                 }
+            }
+        }
+        "minify" => {
+            let in_path = positional.first().unwrap_or_else(|| usage()).clone();
+            let out_path = positional.get(1).unwrap_or_else(|| usage()).clone();
+            let data = std::fs::read(&in_path).expect("read input");
+            if data.starts_with(&[0x1B, b'L', b'u', b'a']) {
+                // A precompiled chunk: no source to rewrite, so only the dead
+                // stores can go.
+                let (out, s) = ib2::minify::strip_chunk(&data).unwrap_or_else(|e| {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                });
+                std::fs::write(&out_path, &out).expect("write output");
+                if verbose {
+                    eprintln!("removed {} dead stores", s.removed);
+                }
+                return;
+            }
+            let src = String::from_utf8_lossy(&data).into_owned();
+            let res = ib2::minify::minify(&src, &minify_opts).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            std::fs::write(&out_path, &res.text).expect("write output");
+            if let Some(p) = chunk_out.as_ref() {
+                // Recompile the minified text, then graft the original
+                // register file on and drop the dead stores. The instructions
+                // that survive are bit-identical to the original chunk's.
+                let original = compile_with_luac(&src).unwrap_or_else(|e| {
+                    eprintln!("luac (original) failed: {e}");
+                    std::process::exit(1);
+                });
+                let (proto, dstats) = ib2::minify::recompile_keeping_registers(
+                    &res.text,
+                    &original,
+                    compile_with_luac,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                });
+                std::fs::write(p, chunk::write_chunk(&proto)).expect("write chunk");
+                if verbose {
+                    eprintln!("chunk: {} dead stores removed", dstats.removed);
+                }
+            }
+            if verbose {
+                let s = &res.stats;
+                let pct = if s.bytes_in == 0 {
+                    0.0
+                } else {
+                    100.0 * (s.bytes_in - s.bytes_out) as f64 / s.bytes_in as f64
+                };
+                eprintln!(
+                    "{} -> {} bytes ({:.1}% smaller), {} lines, longest {} bytes",
+                    s.bytes_in, s.bytes_out, pct, s.lines, s.longest_line
+                );
+                eprintln!(
+                    "locals={} dropped_locals={} dropped_functions={} pool={} overflow={}",
+                    s.locals, s.dropped_locals, s.dropped_functions, s.pool_len, s.overflow
+                );
             }
         }
         "obfuscate" | "chunk" => {

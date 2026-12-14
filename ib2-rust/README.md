@@ -12,6 +12,9 @@ cargo build --release
 # 编译 + 混淆（编译这一步调用系统 luac5.1，和上游一致）
 target/release/ib2 obfuscate input.lua output.lua --seed 7 --verbose
 
+# 压缩源码（变量名 1-2 字母、输出一行）
+target/release/ib2 minify input.lua output.lua --verbose
+
 # 直接吃 luac 产物
 target/release/ib2 chunk input.luac output.lua
 
@@ -20,6 +23,7 @@ target/release/ib2 roundtrip input.luac      # 与 luac 逐字节一致
 target/release/ib2 disasm    input.luac      # Lua 5.1 反汇编
 target/release/ib2 map       input.lua       # vindex 映射 + 变异后的指令
 tools/compare-tests.sh /tmp/ib2-ref/Tests    # 原程序 vs 混淆后程序的输出对比
+tools/minify-tests.sh  /tmp/ib2-ref/Tests    # 原程序 vs 压缩后程序的输出对比
 ```
 
 ## 流水线
@@ -49,6 +53,33 @@ source.lua ──luac5.1──▶ Lua 5.1 chunk ──▶ Proto ──▶ 控制
 | `src/vmgen.rs` | `Generator.cs` | 虚拟 opcode 规划 + VM 文本生成 |
 | `src/vmstrings.rs` | `VMStrings.cs` | Lua 侧 VM 模板 |
 | `src/obfuscator.rs` | `IB2.cs` | 整条流水线 |
+
+## 源码压缩器（`minify`）
+
+独立的纯 Rust 模块 `src/minify/`，不依赖 luac、不调用任何外部程序：
+
+| 文件 | 作用 |
+|---|---|
+| `lexer.rs` | Lua 5.1 词法：注释、短/长字符串（`[==[…]==]`）、数字规范化（`0x10`/`1.6e1`） |
+| `scope.rs` | 静态作用域绑定：块、`repeat … until`、`for`、方法 `self`、以及 `local` 初始化的特殊规则 |
+| `dead.rs` | 字节码级死存储消除（保留原寄存器文件） |
+| `printer.rs` | 最少分隔符输出，一条语句一行、整文件一行 |
+
+要做的三件事：
+
+1. **死代码** —— 从不被读取的 `local`（初始化只能是字面量/表/函数体，不能有调用或运算）以及文件内从未调用的全局 `function f()`。
+2. **改名** —— 每个 **局部** 变量按首次出现顺序取 `a`…`z`、`aa`…`zz`（共 702 个）。全局变量保持原名：它可能被 `_G`、`getfenv`、`loadstring` 或别的 chunk 按名字取到，改名就不再等价。
+3. **排版** —— 去掉注释、所有可省的空格和语句间的 `;`，输出**一行**。
+
+### 三个容易写错的地方
+
+- **`local` 初始化看不到自己**。Lua 5.1 的 `localstat` 先解析初始化表达式，再 `adjustlocalvars`：`local f = 1 local f = function() return f end` 里函数体读到的是**上一个** `f`；只有 `local function f()` 才是递归形式。写反了会静默改语义。
+- **方法名不是变量**。`function mt:__index()` 里 `__index` 是表键，`self` 是由 `:` 隐式声明的参数，两者都不能改名。
+- **删掉一条语句可能把前后粘起来**。`print(x)` 与下一条以 `(` 开头的语句之间原本没有 `;` 也行，但如果中间那条被删了，`print(x)(g)()` 就成了另一次调用 —— 这种位置会显式补一个 `;`。
+
+### 寄存器文件
+
+删掉 `local unused = 1` 会让它之后的每个局部变量在 Lua 5.1 里前移一个寄存器槽，所有 `A` 操作数随之改变。所以 `--chunk-out` 走的是：改过文本 → `luac` 重新编译 → 把**原 chunk 的 `max_stack` 嫁接回去** → 再删死存储（`dead.rs`）。留下的指令与原来逐位相同，只是死写入不再发生。
 
 ## 压缩器（替换 LZW）
 
@@ -97,6 +128,8 @@ cargo test --release
 - `lua`：Lua 字面量转义的前缀无关性
 - `tests/end_to_end.rs`：14 组程序（闭包/多级 upvalue/变长参数/比较/带洞的表/数值 for/泛型 for/方法调用/多返回值/字符串/repeat+while）逐个编译→混淆→在 Lua 5.1 下比对 stdout；另有确定性、可解析性、以及控制流标记的专项回归（4 个种子，验证 TestSpam 不会把程序改坏）
 
+- `minify`：37 个单元测试（词法/作用域/死存储/排版）+ 5 个端到端测试（逐例比对 stdout，名字必须是 1-2 字母，压缩后的 chunk 仍可运行）
+
 `tools/compare-tests.sh <dir>` 对整目录做同样的比对。在 IronBrew 自带的 `Tests/` 上（排除文档里说明过的 6 个非有效 oracle 用例）：
 
 - **16/20 语义完全一致**
@@ -107,4 +140,6 @@ cargo test --release
 
 - `--lines`（PreserveLineInfo）与 `--compress` 的组合会被拒绝：两处都需要从压缩流里读数据，尚未对照参考实现验证过。
 - 错误回溯不再是原始行号，而是 VM 内部位置（上游也是如此）。
+- `minify` 的输出只有一行，所以运行时错误的行号必然是 1（`error()` 的文本不受影响）。`--chunk-out` 出来的 chunk 里每条指令仍带原行号。
+- `minify` 只压源码，不做字符串加密/常量池重排；那些是混淆器（`obfuscate`）的事。
 - 逐字节对齐上游输出不可能：上游有 14 处未播种的 `new Random()`。本移植用 `--seed` 保证自身可重现。

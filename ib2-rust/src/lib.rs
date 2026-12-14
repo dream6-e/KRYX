@@ -22,6 +22,7 @@ pub mod context;
 pub mod generated;
 pub mod ir;
 pub mod lua;
+pub mod minify;
 pub mod obfuscator;
 pub mod opcodes;
 pub mod rng;
