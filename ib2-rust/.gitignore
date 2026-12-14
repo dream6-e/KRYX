@@ -1,0 +1,5 @@
+# build artefacts
+/target
+
+# scratch output from the CLI / test scripts
+*.obf.lua

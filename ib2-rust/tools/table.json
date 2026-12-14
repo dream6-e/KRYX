@@ -1,0 +1,1656 @@
+[
+ {
+  "name": "OpAdd",
+  "pred": {
+   "op": "Add",
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]]=Stk[Inst[OP_B]]+Stk[Inst[OP_C]];",
+  "mut": null
+ },
+ {
+  "name": "OpAddB",
+  "pred": {
+   "op": "Add",
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]] = Inst[OP_B] + Stk[Inst[OP_C]];",
+  "mut": "instruction.B -= 255; instruction.ConstantMask |= InstructionConstantMask.RB;"
+ },
+ {
+  "name": "OpAddC",
+  "pred": {
+   "op": "Add",
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]] = Stk[Inst[OP_B]] + Inst[OP_C];",
+  "mut": "instruction.C -= 255; instruction.ConstantMask |= InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpAddBC",
+  "pred": {
+   "op": "Add",
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]] = Inst[OP_B] + Inst[OP_C];",
+  "mut": "instruction.B -= 255; instruction.C -= 255; instruction.ConstantMask |= InstructionConstantMask.RB | InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpCall",
+  "pred": {
+   "op": "Call",
+   "b": [
+    "Gt",
+    2
+   ],
+   "c": [
+    "Gt",
+    2
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A]\nlocal Results = { Stk[A](Unpack(Stk, A + 1, Inst[OP_B])) };\nlocal Edx = 0;\nfor Idx = A, Inst[OP_C] do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend\n",
+  "mut": "instruction.B += instruction.A - 1; instruction.C += instruction.A - 2;"
+ },
+ {
+  "name": "OpCallB2",
+  "pred": {
+   "op": "Call",
+   "b": [
+    "Eq",
+    2
+   ],
+   "c": [
+    "Gt",
+    2
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A]\nlocal Results = { Stk[A](Stk[A + 1]) };\nlocal Edx = 0;\nfor Idx = A, Inst[OP_C] do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend\n",
+  "mut": "instruction.C += instruction.A - 2;"
+ },
+ {
+  "name": "OpCallB0",
+  "pred": {
+   "op": "Call",
+   "b": [
+    "Eq",
+    0
+   ],
+   "c": [
+    "Gt",
+    2
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A]\nlocal Results = { Stk[A](Unpack(Stk, A + 1, Top)) };\nlocal Edx = 0;\nfor Idx = A, Inst[OP_C] do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend\n",
+  "mut": "instruction.C += instruction.A - 2;"
+ },
+ {
+  "name": "OpCallB1",
+  "pred": {
+   "op": "Call",
+   "b": [
+    "Eq",
+    1
+   ],
+   "c": [
+    "Gt",
+    2
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A]\nlocal Results = { Stk[A]() };\nlocal Limit = Inst[OP_C];\nlocal Edx = 0;\nfor Idx = A, Limit do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend\n",
+  "mut": "instruction.C += instruction.A - 2;"
+ },
+ {
+  "name": "OpCallC0",
+  "pred": {
+   "op": "Call",
+   "b": [
+    "Gt",
+    2
+   ],
+   "c": [
+    "Eq",
+    0
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A]\nlocal Results, Limit = _R(Stk[A](Unpack(Stk, A + 1, Inst[OP_B])))\nTop = Limit + A - 1\nlocal Edx = 0;\nfor Idx = A, Top do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend;\n",
+  "mut": "instruction.B += instruction.A - 1;"
+ },
+ {
+  "name": "OpCallC0B2",
+  "pred": {
+   "op": "Call",
+   "b": [
+    "Eq",
+    2
+   ],
+   "c": [
+    "Eq",
+    0
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A]\nlocal Results, Limit = _R(Stk[A](Stk[A + 1]))\nTop = Limit + A - 1\nlocal Edx = 0;\nfor Idx = A, Top do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend;\n",
+  "mut": "instruction.B += instruction.A - 1;"
+ },
+ {
+  "name": "OpCallC1",
+  "pred": {
+   "op": "Call",
+   "b": [
+    "Gt",
+    2
+   ],
+   "c": [
+    "Eq",
+    1
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A]\nStk[A](Unpack(Stk, A + 1, Inst[OP_B]))\n",
+  "mut": "instruction.B += instruction.A - 1;"
+ },
+ {
+  "name": "OpCallC1B2",
+  "pred": {
+   "op": "Call",
+   "b": [
+    "Eq",
+    2
+   ],
+   "c": [
+    "Eq",
+    1
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A]\nStk[A](Stk[A + 1])\n",
+  "mut": null
+ },
+ {
+  "name": "OpCallB0C0",
+  "pred": {
+   "op": "Call",
+   "b": [
+    "Eq",
+    0
+   ],
+   "c": [
+    "Eq",
+    0
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A]\nlocal Results, Limit = _R(Stk[A](Unpack(Stk, A + 1, Top)))\nTop = Limit + A - 1\nlocal Edx = 0;\nfor Idx = A, Top do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend;\n",
+  "mut": null
+ },
+ {
+  "name": "OpCallB0C1",
+  "pred": {
+   "op": "Call",
+   "b": [
+    "Eq",
+    0
+   ],
+   "c": [
+    "Eq",
+    1
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A]\nStk[A](Unpack(Stk, A + 1, Top))\n",
+  "mut": null
+ },
+ {
+  "name": "OpCallB1C0",
+  "pred": {
+   "op": "Call",
+   "b": [
+    "Eq",
+    1
+   ],
+   "c": [
+    "Eq",
+    0
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A]\nlocal Results, Limit = _R(Stk[A]())\nTop = Limit + A - 1\nlocal Edx = 0;\nfor Idx = A, Top do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend;\n",
+  "mut": null
+ },
+ {
+  "name": "OpCallB1C1",
+  "pred": {
+   "op": "Call",
+   "b": [
+    "Eq",
+    1
+   ],
+   "c": [
+    "Eq",
+    1
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]]();",
+  "mut": null
+ },
+ {
+  "name": "OpCallC2",
+  "pred": {
+   "op": "Call",
+   "b": [
+    "Gt",
+    2
+   ],
+   "c": [
+    "Eq",
+    2
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A]\nStk[A] = Stk[A](Unpack(Stk, A + 1, Inst[OP_B])) \n",
+  "mut": "instruction.B += instruction.A - 1;"
+ },
+ {
+  "name": "OpCallC2B2",
+  "pred": {
+   "op": "Call",
+   "b": [
+    "Eq",
+    2
+   ],
+   "c": [
+    "Eq",
+    2
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A]\nStk[A] = Stk[A](Stk[A + 1]) \n",
+  "mut": null
+ },
+ {
+  "name": "OpCallB0C2",
+  "pred": {
+   "op": "Call",
+   "b": [
+    "Eq",
+    0
+   ],
+   "c": [
+    "Eq",
+    2
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A]\nStk[A] = Stk[A](Unpack(Stk, A + 1, Top))\n",
+  "mut": null
+ },
+ {
+  "name": "OpCallB1C2",
+  "pred": {
+   "op": "Call",
+   "b": [
+    "Eq",
+    1
+   ],
+   "c": [
+    "Eq",
+    2
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A]\nStk[A] = Stk[A]()\n",
+  "mut": null
+ },
+ {
+  "name": "OpClose",
+  "pred": {
+   "op": "Close"
+  },
+  "obf": "local A=Inst[OP_A];local Cls={};for Idx=1,#Lupvals do local List=Lupvals[Idx];for Idz=0,#List do local Upv=List[Idz];local NStk=Upv[1];local Pos=Upv[2]; if NStk==Stk and Pos>=A then Cls[Pos]=NStk[Pos];Upv[1]=Cls;end;end;end;",
+  "mut": null
+ },
+ {
+  "name": "OpClosure",
+  "pred": {
+   "op": "Closure",
+   "closure_uv": "Has"
+  },
+  "obf": "",
+  "mut": "instruction.InstructionType = InstructionType.AsBxC; instruction.C = instruction.Chunk.Functions[instruction.B].UpvalueCount;"
+ },
+ {
+  "name": "OpClosureNU",
+  "pred": {
+   "op": "Closure",
+   "closure_uv": "None"
+  },
+  "obf": "Stk[Inst[OP_A]]=Wrap(Proto[Inst[OP_B]],nil,Env);",
+  "mut": null
+ },
+ {
+  "name": "OpConcat",
+  "pred": {
+   "op": "Concat"
+  },
+  "obf": "local B=Inst[OP_B];local K=Stk[B] for Idx=B+1,Inst[OP_C] do K=K..Stk[Idx];end;Stk[Inst[OP_A]]=K;",
+  "mut": null
+ },
+ {
+  "name": "OpDiv",
+  "pred": {
+   "op": "Div",
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]]=Stk[Inst[OP_B]] / Stk[Inst[OP_C]];",
+  "mut": null
+ },
+ {
+  "name": "OpDivB",
+  "pred": {
+   "op": "Div",
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]] = Inst[OP_B] / Stk[Inst[OP_C]];",
+  "mut": "instruction.B -= 255; instruction.ConstantMask |= InstructionConstantMask.RB;"
+ },
+ {
+  "name": "OpDivC",
+  "pred": {
+   "op": "Div",
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]] = Stk[Inst[OP_B]] / Inst[OP_C];",
+  "mut": "instruction.C -= 255; instruction.ConstantMask |= InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpDivBC",
+  "pred": {
+   "op": "Div",
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]] =  Inst[OP_B] / Inst[OP_C];",
+  "mut": "instruction.B -= 255; instruction.C -= 255; instruction.ConstantMask |= InstructionConstantMask.RB | InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpEq",
+  "pred": {
+   "op": "Eq",
+   "a": [
+    "Eq",
+    0
+   ],
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "if(Stk[Inst[OP_A]]==Stk[Inst[OP_C]])then InstrPoint=InstrPoint+1;else InstrPoint=Inst[OP_B];end;",
+  "mut": "instruction.A = instruction.B; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC;"
+ },
+ {
+  "name": "OpEqB",
+  "pred": {
+   "op": "Eq",
+   "a": [
+    "Eq",
+    0
+   ],
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "if(Inst[OP_A] == Stk[Inst[OP_C]]) then InstrPoint = InstrPoint+1;else InstrPoint=Inst[OP_B];end;",
+  "mut": "instruction.A = instruction.B - 255; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC; instruction.ConstantMask |= InstructionConstantMask.RA;"
+ },
+ {
+  "name": "OpEqC",
+  "pred": {
+   "op": "Eq",
+   "a": [
+    "Eq",
+    0
+   ],
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "if(Stk[Inst[OP_A]] == Inst[OP_C])then InstrPoint=InstrPoint+1;else InstrPoint=Inst[OP_B];end;",
+  "mut": "instruction.A = instruction.B; instruction.C -= 255; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC; instruction.ConstantMask |= InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpEqBC",
+  "pred": {
+   "op": "Eq",
+   "a": [
+    "Eq",
+    0
+   ],
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "if(Inst[OP_A] == Inst[OP_C]) then InstrPoint=InstrPoint+1;else InstrPoint=Inst[OP_B];end;",
+  "mut": "instruction.A = instruction.B - 255; instruction.C -= 255; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC; instruction.ConstantMask |= InstructionConstantMask.RA | InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpForLoop",
+  "pred": {
+   "op": "ForLoop"
+  },
+  "obf": "\nlocal A = Inst[OP_A];\nlocal Step = Stk[A + 2];\nlocal Index = Stk[A] + Step;\nStk[A] = Index;\nif (Step > 0) then \n\tif (Index <= Stk[A+1]) then\n\t\tInstrPoint = Inst[OP_B];\n\t\tStk[A+3] = Index;\n\tend\nelseif (Index >= Stk[A+1]) then\n\tInstrPoint = Inst[OP_B];\n\tStk[A+3] = Index;\nend\n",
+  "mut": "instruction.B += instruction.PC + 1;"
+ },
+ {
+  "name": "OpForPrep",
+  "pred": {
+   "op": "ForPrep"
+  },
+  "obf": "\nlocal A = Inst[OP_A];\nlocal Index = Stk[A]\nlocal Step = Stk[A + 2];\nif (Step > 0) then \n\tif (Index > Stk[A+1]) then\n\t\tInstrPoint = Inst[OP_B];\n\telse\n\t\tStk[A+3] = Index;\n\tend\nelseif (Index < Stk[A+1]) then\n\tInstrPoint = Inst[OP_B];\nelse\n\tStk[A+3] = Index;\nend\n",
+  "mut": "instruction.B += instruction.PC + 2;"
+ },
+ {
+  "name": "OpGe",
+  "pred": {
+   "op": "Lt",
+   "a": [
+    "Ne",
+    0
+   ],
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "if (Stk[Inst[OP_A]]<Stk[Inst[OP_C]])then InstrPoint=Inst[OP_B]; else InstrPoint=InstrPoint+1; end;",
+  "mut": "instruction.A = instruction.B; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC;"
+ },
+ {
+  "name": "OpGeB",
+  "pred": {
+   "op": "Lt",
+   "a": [
+    "Ne",
+    0
+   ],
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "if (Inst[OP_A] < Stk[Inst[OP_C]]) then InstrPoint=Inst[OP_B]; else InstrPoint=InstrPoint+1; end;",
+  "mut": "instruction.A = instruction.B - 255; instruction.B -= 255; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC; instruction.ConstantMask |= InstructionConstantMask.RA;"
+ },
+ {
+  "name": "OpGeC",
+  "pred": {
+   "op": "Lt",
+   "a": [
+    "Ne",
+    0
+   ],
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "if (Stk[Inst[OP_A]] < Inst[OP_C]) then InstrPoint=Inst[OP_B]; else InstrPoint=InstrPoint+1; end;",
+  "mut": "instruction.A = instruction.B; instruction.C -= 255; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC; instruction.ConstantMask |= InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpGeBC",
+  "pred": {
+   "op": "Lt",
+   "a": [
+    "Ne",
+    0
+   ],
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "if (Inst[OP_A] < Inst[OP_C]) then InstrPoint=Inst[OP_B]; else InstrPoint=InstrPoint+1; end;",
+  "mut": "instruction.A = instruction.B - 255; instruction.C -= 255; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC; instruction.ConstantMask |= InstructionConstantMask.RA | InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpGetGlobal",
+  "pred": {
+   "op": "GetGlobal"
+  },
+  "obf": "Stk[Inst[OP_A]]=Env[Inst[OP_B]];",
+  "mut": "instruction.B++; instruction.ConstantMask |= InstructionConstantMask.RB;"
+ },
+ {
+  "name": "OpGetTable",
+  "pred": {
+   "op": "GetTable",
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]]=Stk[Inst[OP_B]][Stk[Inst[OP_C]]];",
+  "mut": null
+ },
+ {
+  "name": "OpGetTableConst",
+  "pred": {
+   "op": "GetTable",
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]]=Stk[Inst[OP_B]][Inst[OP_C]];",
+  "mut": "instruction.C -= 255; instruction.ConstantMask |= InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpGetUpval",
+  "pred": {
+   "op": "GetUpval"
+  },
+  "obf": "Stk[Inst[OP_A]]=Upvalues[Inst[OP_B]];",
+  "mut": null
+ },
+ {
+  "name": "OpGt",
+  "pred": {
+   "op": "Le",
+   "a": [
+    "Ne",
+    0
+   ],
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "if (Stk[Inst[OP_A]] <= Stk[Inst[OP_C]]) then InstrPoint=Inst[OP_B]; else InstrPoint=InstrPoint+1; end;",
+  "mut": "instruction.A = instruction.B; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC;"
+ },
+ {
+  "name": "OpGtB",
+  "pred": {
+   "op": "Le",
+   "a": [
+    "Ne",
+    0
+   ],
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "if (Inst[OP_A] <= Stk[Inst[OP_C]]) then InstrPoint=Inst[OP_B]; else InstrPoint=InstrPoint+1; end;",
+  "mut": "instruction.A = instruction.B - 255; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC; instruction.ConstantMask |= InstructionConstantMask.RA;"
+ },
+ {
+  "name": "OpGtC",
+  "pred": {
+   "op": "Le",
+   "a": [
+    "Ne",
+    0
+   ],
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "if (Stk[Inst[OP_A]] <= Inst[OP_C]) then InstrPoint=Inst[OP_B]; else InstrPoint=InstrPoint+1; end;",
+  "mut": "instruction.A = instruction.B; instruction.C -= 255; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC; instruction.ConstantMask |= InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpGtBC",
+  "pred": {
+   "op": "Le",
+   "a": [
+    "Ne",
+    0
+   ],
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "if (Inst[OP_A] <= Inst[OP_C]) then InstrPoint=Inst[OP_B]; else InstrPoint=InstrPoint+1; end;",
+  "mut": "instruction.A = instruction.B - 255; instruction.C -= 255; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC; instruction.ConstantMask |= InstructionConstantMask.RA | InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpJmp",
+  "pred": {
+   "op": "Jmp"
+  },
+  "obf": "InstrPoint=Inst[OP_B];",
+  "mut": "instruction.B += instruction.PC + 1;"
+ },
+ {
+  "name": "OpLe",
+  "pred": {
+   "op": "Le",
+   "a": [
+    "Eq",
+    0
+   ],
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "if(Stk[Inst[OP_A]]<=Stk[Inst[OP_C]])then InstrPoint=InstrPoint+1;else InstrPoint=Inst[OP_B];end;",
+  "mut": "instruction.A = instruction.B; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC;"
+ },
+ {
+  "name": "OpLeB",
+  "pred": {
+   "op": "Le",
+   "a": [
+    "Eq",
+    0
+   ],
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "if(Inst[OP_A] <= Stk[Inst[OP_C]])then InstrPoint=InstrPoint+1;else InstrPoint=Inst[OP_B];end;",
+  "mut": "instruction.A = instruction.B - 255; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC; instruction.ConstantMask |= InstructionConstantMask.RA;"
+ },
+ {
+  "name": "OpLeC",
+  "pred": {
+   "op": "Le",
+   "a": [
+    "Eq",
+    0
+   ],
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "if(Stk[Inst[OP_A]] <= Inst[OP_C])then InstrPoint=InstrPoint+1;else InstrPoint=Inst[OP_B];end;",
+  "mut": "instruction.A = instruction.B; instruction.C -= 255; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC; instruction.ConstantMask |= InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpLeBC",
+  "pred": {
+   "op": "Le",
+   "a": [
+    "Eq",
+    0
+   ],
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "if(Inst[OP_A] <= Inst[OP_C])then InstrPoint=InstrPoint+1;else InstrPoint=Inst[OP_B];end;",
+  "mut": "instruction.A = instruction.B - 255; instruction.C -= 255; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC; instruction.ConstantMask |= InstructionConstantMask.RA | InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpLen",
+  "pred": {
+   "op": "Len"
+  },
+  "obf": "Stk[Inst[OP_A]]=#Stk[Inst[OP_B]];",
+  "mut": null
+ },
+ {
+  "name": "OpLoadBool",
+  "pred": {
+   "op": "LoadBool",
+   "c": [
+    "Eq",
+    0
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]]=(Inst[OP_B]~=0);",
+  "mut": null
+ },
+ {
+  "name": "OpLoadBoolC",
+  "pred": {
+   "op": "LoadBool",
+   "c": [
+    "Ne",
+    0
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]]=(Inst[OP_B]~=0);InstrPoint=InstrPoint+1;",
+  "mut": "ins.C = 0"
+ },
+ {
+  "name": "OpLoadK",
+  "pred": {
+   "op": "LoadConst"
+  },
+  "obf": "Stk[Inst[OP_A]] = Inst[OP_B];",
+  "mut": "instruction.B++; instruction.ConstantMask |= InstructionConstantMask.RB;"
+ },
+ {
+  "name": "OpLoadNil",
+  "pred": {
+   "op": "LoadNil"
+  },
+  "obf": "for Idx=Inst[OP_A],Inst[OP_B] do Stk[Idx]=nil;end;",
+  "mut": null
+ },
+ {
+  "name": "OpLt",
+  "pred": {
+   "op": "Lt",
+   "a": [
+    "Eq",
+    0
+   ],
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "if(Stk[Inst[OP_A]] < Stk[Inst[OP_C]])then InstrPoint=InstrPoint+1;else InstrPoint=Inst[OP_B];end;",
+  "mut": "instruction.A = instruction.B; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC;"
+ },
+ {
+  "name": "OpLtB",
+  "pred": {
+   "op": "Lt",
+   "a": [
+    "Eq",
+    0
+   ],
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "if(Inst[OP_A] < Stk[Inst[OP_C]])then InstrPoint=InstrPoint+1;else InstrPoint=Inst[OP_B];end;",
+  "mut": "instruction.A = instruction.B - 255; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC; instruction.ConstantMask |= InstructionConstantMask.RA;"
+ },
+ {
+  "name": "OpLtC",
+  "pred": {
+   "op": "Lt",
+   "a": [
+    "Eq",
+    0
+   ],
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "if(Stk[Inst[OP_A]] < Inst[OP_C])then InstrPoint=InstrPoint+1;else InstrPoint=Inst[OP_B];end;",
+  "mut": "instruction.A = instruction.B; instruction.C -= 255; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC; instruction.ConstantMask |= InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpLtBC",
+  "pred": {
+   "op": "Lt",
+   "a": [
+    "Eq",
+    0
+   ],
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "if(Inst[OP_A] < Inst[OP_C])then InstrPoint=InstrPoint+1;else InstrPoint=Inst[OP_B];end;",
+  "mut": "instruction.A = instruction.B - 255; instruction.C -= 255; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC; instruction.ConstantMask |= InstructionConstantMask.RA | InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpMod",
+  "pred": {
+   "op": "Mod",
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]]=Stk[Inst[OP_B]]%Stk[Inst[OP_C]];",
+  "mut": null
+ },
+ {
+  "name": "OpModB",
+  "pred": {
+   "op": "Mod",
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]] = Inst[OP_B] % Stk[Inst[OP_C]];",
+  "mut": "instruction.B -= 255; instruction.ConstantMask |= InstructionConstantMask.RB;"
+ },
+ {
+  "name": "OpModC",
+  "pred": {
+   "op": "Mod",
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]] = Stk[Inst[OP_B]] % Inst[OP_C];",
+  "mut": "instruction.C -= 255; instruction.ConstantMask |= InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpModBC",
+  "pred": {
+   "op": "Mod",
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]]= Inst[OP_B] % Inst[OP_C];",
+  "mut": "instruction.B -= 255; instruction.C -= 255; instruction.ConstantMask |= InstructionConstantMask.RB | InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpMove",
+  "pred": {
+   "op": "Move"
+  },
+  "obf": "Stk[Inst[OP_A]]=Stk[Inst[OP_B]];",
+  "mut": null
+ },
+ {
+  "name": "OpMul",
+  "pred": {
+   "op": "Mul",
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]]=Stk[Inst[OP_B]]*Stk[Inst[OP_C]];",
+  "mut": null
+ },
+ {
+  "name": "OpMulB",
+  "pred": {
+   "op": "Mul",
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]]=Inst[OP_B]*Stk[Inst[OP_C]];",
+  "mut": "instruction.B -= 255; instruction.ConstantMask |= InstructionConstantMask.RB;"
+ },
+ {
+  "name": "OpMulC",
+  "pred": {
+   "op": "Mul",
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]] = Stk[Inst[OP_B]] * Inst[OP_C];",
+  "mut": "instruction.C -= 255; instruction.ConstantMask |= InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpMulBC",
+  "pred": {
+   "op": "Mul",
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]]=Inst[OP_B] * Inst[OP_C];",
+  "mut": "instruction.B -= 255; instruction.C -= 255; instruction.ConstantMask |= InstructionConstantMask.RB | InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpNe",
+  "pred": {
+   "op": "Eq",
+   "a": [
+    "Ne",
+    0
+   ],
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "if(Stk[Inst[OP_A]]~=Stk[Inst[OP_C]])then InstrPoint=InstrPoint+1;else InstrPoint=Inst[OP_B];end;",
+  "mut": "instruction.A = instruction.B; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC;"
+ },
+ {
+  "name": "OpNeB",
+  "pred": {
+   "op": "Eq",
+   "a": [
+    "Ne",
+    0
+   ],
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "if(Inst[OP_A] ~= Stk[Inst[OP_C]]) then InstrPoint=InstrPoint+1;else InstrPoint=Inst[OP_B];end;",
+  "mut": "instruction.A = instruction.B - 255; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC; instruction.ConstantMask |= InstructionConstantMask.RA;"
+ },
+ {
+  "name": "OpNeC",
+  "pred": {
+   "op": "Eq",
+   "a": [
+    "Ne",
+    0
+   ],
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "if(Stk[Inst[OP_A]] ~= Inst[OP_C]) then InstrPoint=InstrPoint+1;else InstrPoint=Inst[OP_B];end;",
+  "mut": "instruction.A = instruction.B; instruction.C -= 255; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC; instruction.ConstantMask |= InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpNeBC",
+  "pred": {
+   "op": "Eq",
+   "a": [
+    "Ne",
+    0
+   ],
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "if(Inst[OP_A] ~= Inst[OP_C])then InstrPoint=InstrPoint+1;else InstrPoint=Inst[OP_B];end;",
+  "mut": "instruction.A = instruction.B - 255; instruction.C -= 255; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC; instruction.ConstantMask |= InstructionConstantMask.RA | InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpNewStk",
+  "pred": {
+   "op": "NewStack"
+  },
+  "obf": "Stk = {};for Idx = 0, PCount do if Idx < Params then Stk[Idx] = Args[Idx + 1]; else break end; end;",
+  "mut": null
+ },
+ {
+  "name": "OpNewTableB0",
+  "pred": {
+   "op": "NewTable"
+  },
+  "obf": "Stk[Inst[OP_A]]={};",
+  "mut": null
+ },
+ {
+  "name": "OpNot",
+  "pred": {
+   "op": "Not"
+  },
+  "obf": "Stk[Inst[OP_A]]=(not Stk[Inst[OP_B]]);",
+  "mut": null
+ },
+ {
+  "name": "OpPow",
+  "pred": {
+   "op": "Pow",
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]]=Stk[Inst[OP_B]]^Stk[Inst[OP_C]];",
+  "mut": null
+ },
+ {
+  "name": "OpPowB",
+  "pred": {
+   "op": "Pow",
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]]= Inst[OP_B] ^ Stk[Inst[OP_C]];",
+  "mut": "instruction.B -= 255; instruction.ConstantMask |= InstructionConstantMask.RB;"
+ },
+ {
+  "name": "OpPowC",
+  "pred": {
+   "op": "Pow",
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]]= Stk[Inst[OP_B]]^ Inst[OP_C];",
+  "mut": "instruction.C -= 255; instruction.ConstantMask |= InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpPowBC",
+  "pred": {
+   "op": "Pow",
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]] = Inst[OP_B] ^ Inst[OP_C];",
+  "mut": "instruction.B -= 255; instruction.C -= 255; instruction.ConstantMask |= InstructionConstantMask.RB | InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpPushStk",
+  "pred": {
+   "op": "PushStack"
+  },
+  "obf": "Stk[Inst[OP_A]] = Stk",
+  "mut": null
+ },
+ {
+  "name": "OpReturn",
+  "pred": {
+   "op": "Return",
+   "b": [
+    "Gt",
+    3
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A];\ndo return Unpack(Stk, A, A + Inst[OP_B]) end;\n",
+  "mut": "instruction.B -= 2;"
+ },
+ {
+  "name": "OpReturnB2",
+  "pred": {
+   "op": "Return",
+   "b": [
+    "Eq",
+    2
+   ]
+  },
+  "obf": "\ndo return Stk[Inst[OP_A]] end\n",
+  "mut": null
+ },
+ {
+  "name": "OpReturnB3",
+  "pred": {
+   "op": "Return",
+   "b": [
+    "Eq",
+    3
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A]; \ndo return Stk[A], Stk[A + 1] end\n",
+  "mut": null
+ },
+ {
+  "name": "OpReturnB0",
+  "pred": {
+   "op": "Return",
+   "b": [
+    "Eq",
+    0
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A]; \ndo return Unpack(Stk, A, Top) end;",
+  "mut": null
+ },
+ {
+  "name": "OpReturnB1",
+  "pred": {
+   "op": "Return",
+   "b": [
+    "Eq",
+    1
+   ]
+  },
+  "obf": "do return end;",
+  "mut": null
+ },
+ {
+  "name": "OpSelf",
+  "pred": {
+   "op": "Self_",
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "local A=Inst[OP_A];local B=Stk[Inst[OP_B]];Stk[A+1]=B;Stk[A]=B[Stk[Inst[OP_C]]];",
+  "mut": null
+ },
+ {
+  "name": "OpSelfC",
+  "pred": {
+   "op": "Self_",
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "local A=Inst[OP_A];local B=Stk[Inst[OP_B]];Stk[A+1]=B;Stk[A]=B[Inst[OP_C]];",
+  "mut": "instruction.C -= 255; instruction.ConstantMask |= InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpSetFEnv",
+  "pred": {
+   "op": "SetFenv"
+  },
+  "obf": "Env = Stk[Inst[OP_A]]",
+  "mut": null
+ },
+ {
+  "name": "OpSetGlobal",
+  "pred": {
+   "op": "SetGlobal"
+  },
+  "obf": "Env[Inst[OP_B]] = Stk[Inst[OP_A]];",
+  "mut": "instruction.B++; instruction.ConstantMask |= InstructionConstantMask.RB;"
+ },
+ {
+  "name": "OpSetList",
+  "pred": {
+   "op": "SetList",
+   "b": [
+    "Ne",
+    0
+   ],
+   "c": [
+    "Ne",
+    0
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A];\nlocal T = Stk[A];\nfor Idx = A + 1, Inst[OP_B] do \n\tInsert(T, Stk[Idx])\nend;",
+  "mut": "instruction.B += instruction.A;"
+ },
+ {
+  "name": "OpSetListB0",
+  "pred": {
+   "op": "SetList",
+   "b": [
+    "Eq",
+    0
+   ],
+   "c": [
+    "Ne",
+    0
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A];\nlocal T = Stk[A];\nfor Idx = A + 1, Top do \n\tInsert(T, Stk[Idx])\nend;",
+  "mut": null
+ },
+ {
+  "name": "OpSetListC0",
+  "pred": {
+   "op": "SetList",
+   "c": [
+    "Eq",
+    0
+   ]
+  },
+  "obf": "\nInstrPoint = InstrPoint + 1\nlocal A = Inst[OP_A];\nlocal T = Stk[A];\nfor Idx = A + 1, Inst[OP_B] do \n\tInsert(T, Stk[Idx])\nend;",
+  "mut": "instruction.B = instruction.A + instruction.Chunk.Instructions[instruction.PC + 1].Data; instruction.InstructionType = InstructionType.ABx;"
+ },
+ {
+  "name": "OpSetTable",
+  "pred": {
+   "op": "SetTable",
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]][Stk[Inst[OP_B]]]=Stk[Inst[OP_C]];",
+  "mut": null
+ },
+ {
+  "name": "OpSetTableB",
+  "pred": {
+   "op": "SetTable",
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]][Inst[OP_B]] = Stk[Inst[OP_C]];",
+  "mut": "instruction.B -= 255; instruction.ConstantMask |= InstructionConstantMask.RB;"
+ },
+ {
+  "name": "OpSetTableC",
+  "pred": {
+   "op": "SetTable",
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]][Stk[Inst[OP_B]]] = Inst[OP_C];",
+  "mut": "instruction.C -= 255; instruction.ConstantMask |= InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpSetTableBC",
+  "pred": {
+   "op": "SetTable",
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]][Inst[OP_B]] = Inst[OP_C];",
+  "mut": "instruction.B -= 255; instruction.C -= 255; instruction.ConstantMask |= InstructionConstantMask.RB | InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpSetTop",
+  "pred": {
+   "op": "SetTop"
+  },
+  "obf": "Top=Inst[OP_A];",
+  "mut": null
+ },
+ {
+  "name": "OpSetUpval",
+  "pred": {
+   "op": "SetUpval"
+  },
+  "obf": "Upvalues[Inst[OP_B]]=Stk[Inst[OP_A]];",
+  "mut": null
+ },
+ {
+  "name": "OpSub",
+  "pred": {
+   "op": "Sub",
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]]=Stk[Inst[OP_B]]-Stk[Inst[OP_C]];",
+  "mut": null
+ },
+ {
+  "name": "OpSubB",
+  "pred": {
+   "op": "Sub",
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Le",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]] = Inst[OP_B] - Stk[Inst[OP_C]];",
+  "mut": "instruction.B -= 255; instruction.ConstantMask |= InstructionConstantMask.RB;"
+ },
+ {
+  "name": "OpSubC",
+  "pred": {
+   "op": "Sub",
+   "b": [
+    "Le",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]]=Stk[Inst[OP_B]] - Inst[OP_C];",
+  "mut": "instruction.C -= 255; instruction.ConstantMask |= InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpSubBC",
+  "pred": {
+   "op": "Sub",
+   "b": [
+    "Gt",
+    255
+   ],
+   "c": [
+    "Gt",
+    255
+   ]
+  },
+  "obf": "Stk[Inst[OP_A]] = Inst[OP_B]- Inst[OP_C];",
+  "mut": "instruction.B -= 255; instruction.C -= 255; instruction.ConstantMask |= InstructionConstantMask.RB | InstructionConstantMask.RC;"
+ },
+ {
+  "name": "OpTForLoop",
+  "pred": {
+   "op": "TForLoop"
+  },
+  "obf": "\nlocal A = Inst[OP_A];\nlocal C = Inst[OP_C];\nlocal CB = A + 2\nlocal Result = {Stk[A](Stk[A + 1],Stk[CB])};\nfor Idx = 1, C do \n\tStk[CB + Idx] = Result[Idx];\nend;\nlocal R = Result[1]\nif R then \n\tStk[CB] = R \n\tInstrPoint = Inst[OP_B];\nelse\n\tInstrPoint = InstrPoint + 1;\nend;",
+  "mut": "instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC;"
+ },
+ {
+  "name": "OpTailCall",
+  "pred": {
+   "op": "TailCall",
+   "b": [
+    "Gt",
+    1
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A];\ndo return Stk[A](Unpack(Stk, A + 1, Inst[OP_B])) end;",
+  "mut": "instruction.B += instruction.A - 1;"
+ },
+ {
+  "name": "OpTailCallB0",
+  "pred": {
+   "op": "TailCall",
+   "b": [
+    "Eq",
+    0
+   ]
+  },
+  "obf": "\nlocal A = Inst[OP_A];\ndo return Stk[A](Unpack(Stk, A + 1, Top)) end;\n",
+  "mut": null
+ },
+ {
+  "name": "OpTailCallB1",
+  "pred": {
+   "op": "TailCall",
+   "b": [
+    "Eq",
+    1
+   ]
+  },
+  "obf": "do return Stk[Inst[OP_A]](); end;",
+  "mut": null
+ },
+ {
+  "name": "OpTest",
+  "pred": {
+   "op": "Test",
+   "c": [
+    "Eq",
+    0
+   ]
+  },
+  "obf": "if Stk[Inst[OP_A]] then InstrPoint=InstrPoint + 1; else InstrPoint = Inst[OP_B]; end;",
+  "mut": "instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC;"
+ },
+ {
+  "name": "OpTestC",
+  "pred": {
+   "op": "Test",
+   "c": [
+    "Ne",
+    0
+   ]
+  },
+  "obf": "if not Stk[Inst[OP_A]] then InstrPoint=InstrPoint+1;else InstrPoint=Inst[OP_B];end;",
+  "mut": "instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC;"
+ },
+ {
+  "name": "OpTestSet",
+  "pred": {
+   "op": "TestSet",
+   "c": [
+    "Eq",
+    0
+   ]
+  },
+  "obf": "local B=Stk[Inst[OP_C]];if B then InstrPoint=InstrPoint+1;else Stk[Inst[OP_A]]=B;InstrPoint=Inst[OP_B];end;",
+  "mut": "instruction.C = instruction.B; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC;"
+ },
+ {
+  "name": "OpTestSetC",
+  "pred": {
+   "op": "TestSet",
+   "c": [
+    "Ne",
+    0
+   ]
+  },
+  "obf": "local B=Stk[Inst[OP_C]];if not B then InstrPoint=InstrPoint+1;else Stk[Inst[OP_A]]=B;InstrPoint=Inst[OP_B];end;",
+  "mut": "instruction.C = instruction.B; instruction.B = instruction.PC + instruction.Chunk.Instructions[instruction.PC + 1].B + 2; instruction.InstructionType = InstructionType.AsBxC;"
+ },
+ {
+  "name": "OpUnm",
+  "pred": {
+   "op": "Unm"
+  },
+  "obf": "Stk[Inst[OP_A]]=-Stk[Inst[OP_B]];",
+  "mut": null
+ },
+ {
+  "name": "OpVarArg",
+  "pred": {
+   "op": "VarArg",
+   "b": [
+    "Ne",
+    0
+   ]
+  },
+  "obf": "local A=Inst[OP_A];local B=Inst[OP_B];for Idx=A,B do Stk[Idx]=Vararg[Idx-A];end;",
+  "mut": "instruction.B += instruction.A - 1;"
+ },
+ {
+  "name": "OpVarArgB0",
+  "pred": {
+   "op": "VarArg",
+   "b": [
+    "Eq",
+    0
+   ]
+  },
+  "obf": "local A=Inst[OP_A];Top=A+Varargsz-1;for Idx=A,Top do local VA=Vararg[Idx-A];Stk[Idx]=VA;end;",
+  "mut": null
+ }
+]
