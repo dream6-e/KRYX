@@ -446,9 +446,26 @@ fn number(b: &[u8], start: usize) -> (usize, String) {
     (i, canonical)
 }
 
-/// Does `body` contain the closer of level `k`, i.e. `]` + `k` `=` + `]`?
-fn closes_at_level(body: &str, k: usize) -> bool {
-    !body.contains(&format!("]{}]", "=".repeat(k)))
+/// Is `body` safe inside a level-`k` long bracket?
+///
+/// Two things break it:
+///
+/// * the closer `]` + k `=` + `]` appearing anywhere in the body;
+/// * the body *starting* with `[`. Lua 5.1 tries to read a nested opener right
+///   after the outer one (`[[[foo]]`), warns `nesting of [[...]] is deprecated`
+///   and then misreads the text, so a body that begins with the same bracket
+///   needs a higher level (or a different bracket style) to be unambiguous.
+fn safe_at_level(body: &str, k: usize) -> bool {
+    if body.contains(&format!("]{}]", "=".repeat(k))) {
+        return false;
+    }
+    // Lua 5.1 warns `nesting of [[...]] is deprecated` whenever a `[[` shows up
+    // *anywhere* inside a level-0 long string, and then keeps reading in a way
+    // that does not match the reference implementation. A blob draws `[` from
+    // its 86-symbol pool, so a `[[` in the body is a matter of time. Any `[`
+    // at all therefore pushes the level up: `[=[ … [ … ]=]` has no such
+    // ambiguity.
+    !(k == 0 && body.contains('['))
 }
 
 fn src_slice(b: &[u8], from: usize, to: usize) -> String {
@@ -504,7 +521,7 @@ pub fn long_quote(raw: &str) -> (usize, String) {
     // *and* no longer closer is a prefix of a `]…]` run it does contain.
     let mut level = None;
     for k in 0..LONG_BRACKET_LEVELS {
-        if !closes_at_level(inner, k) {
+        if !safe_at_level(inner, k) {
             continue;
         }
         // A `]===]` run in the body would be fine at level 0, but a `]====]`
@@ -591,5 +608,21 @@ mod tests {
         assert!(is_ident("a_1"));
         assert!(!is_ident("1a"));
         assert!(!is_ident("é"));
+    }
+}
+
+#[cfg(test)]
+mod long_quote_regression {
+    use super::long_quote;
+
+    #[test]
+    fn keeps_the_level_a_body_with_brackets_needs() {
+        // `[` is one of the 86 blob symbols, so a body beginning with `[` is
+        // not hypothetical. At level 0 it lexes as a nested opener.
+        let (lvl, body) = long_quote("[=[[abc]def]=]");
+        assert!(lvl >= 1, "level {lvl} would nest");
+        assert_eq!(body, "[abc]def");
+        let (lvl, _) = long_quote("[=[628ME.j}K].3-F2]=]");
+        assert_eq!(lvl, 0);
     }
 }

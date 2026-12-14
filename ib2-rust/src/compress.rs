@@ -278,11 +278,7 @@ local function gb(j)
 	return Done[j]
 end
 "#;
-    let quoted = if blob.is_empty() {
-        "''".to_string()
-    } else {
-        format!("'{}'", crate::lua::escape(blob.as_bytes()))
-    };
+    let quoted = long_quote(blob);
     body.replace("Blobin", &quoted)
 }
 
@@ -598,6 +594,26 @@ impl Base86 {
 
 /// How many base-86 digits hold `n` input bytes without loss: the smallest `k`
 /// with `86^k >= 256^n`.
+/// Wrap `text` as a Lua long-bracket string with a safe level: `[=[…]=]`.
+///
+/// The blob is written as `local a=([=[…]=])` rather than as an escaped quoted
+/// string, because a long bracket needs no `\\ddd` escapes at all and reads as
+/// one uninterrupted run. The level is not fixed at one: `]` is one of the 86
+/// symbols, so `]=]` can turn up inside the data by chance, and a fixed level
+/// would produce a file that fails to lex on some unlucky seed. The lowest
+/// level whose closing sequence does not appear in `text` is used instead.
+pub fn long_quote(text: &str) -> String {
+    let mut level = 1usize;
+    loop {
+        let eq = "=".repeat(level);
+        let close = format!("]{eq}]");
+        if !text.contains(&close) {
+            return format!("([{eq}[{text}]{eq}])");
+        }
+        level += 1;
+    }
+}
+
 pub fn digits_for(n: usize) -> usize {
     let mut k = 1usize;
     let mut cap: u64 = RADIX as u64;
