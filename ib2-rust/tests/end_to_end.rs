@@ -541,45 +541,78 @@ fn bytecode_payload_is_printable_and_escape_free() {
 #[test]
 fn the_result_is_one_table_with_numbered_libraries() {
     // The program is a single table literal: twelve library functions under
-    // *random* number keys (deliberately not 1..12 in order), then one
-    // `[letter]=function(s)` per section, entered through one call at the end.
+    // random number keys and one `[letter]=function(s)` per section. The two
+    // kinds of field are shuffled together -- the libraries are not a block at
+    // the front -- and one call at the end starts the entry section.
     let src = "print('hi')\n";
     let proto = match compile(src) {
         Some(p) => p,
         None => return,
     };
-    let res = Obfuscator::new(ObfuscationSettings::default(), 7)
-        .run_chunk(&proto)
-        .unwrap();
+    // parse the pre-minify layout: the minified file is one line, but the
+    // fields are the same, and this is a test about how the table is shaped
+    let mut ob = Obfuscator::new(ObfuscationSettings::default(), 7);
+    ob.minify_output = false;
+    let res = ob.run_chunk(&proto).unwrap();
     assert!(
-        res.lua.starts_with("return({["),
+        res.lua.starts_with("return({"),
         "not a table: {}",
         &res.lua[..60.min(res.lua.len())]
     );
-    assert!(res.lua.contains("end;}):"));
-    // the old flat form is gone: no top-level alias declarations
-    for gone in ["local Byte", "local Char", "local Concat", "local Floor"] {
+    assert!(res.lua.contains("}):"), "no entry call after the table");
+    // the old flat form is gone: the library names are no longer bound at the
+    // top of the program as `local Byte=string.byte` style aliases
+    for gone in ["local Byte=", "local Char=", "local Concat=", "local Floor="] {
         assert!(!res.lua.contains(gone), "{gone} survived");
     }
-    // every library is present under a number key, and those keys are not
-    // the contiguous 1..12 block the previous shape used
-    // only the literal: stop at the first section, whose body starts with
-    // `=function(` and would otherwise contribute its own indexed reads
-    let head = &res.lua[..res.lua.find("=function(").unwrap_or(res.lua.len())];
+
+    let lit = res.lua.strip_prefix("return({").unwrap();
+    let fields: Vec<&str> = lit.split(",\n").collect();
+    assert_eq!(fields.len(), 16, "expected 12 libraries + 4 sections");
     let mut keys: Vec<u32> = Vec::new();
-    for pair in head.split("[").skip(1) {
-        if let Some(eq) = pair.find("]=") {
-            if let Ok(n) = pair[..eq].parse() {
-                keys.push(n);
-            }
+    let mut kinds: Vec<bool> = Vec::new();
+    for f in &fields {
+        let head = f.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        if let Some(rest) = head.strip_prefix('[') {
+            let rb = rest.find("]=").expect("library field");
+            keys.push(rest[..rb].parse().unwrap());
+            kinds.push(true);
+        } else {
+            assert!(
+                head.contains("=function(s)"),
+                "unexpected field head: {head}"
+            );
+            kinds.push(false);
         }
     }
     assert_eq!(keys.len(), 12, "expected 12 library keys, got {keys:?}");
     let contiguous: Vec<u32> = (1..=12).collect();
     assert_ne!(keys, contiguous, "library keys are still 1..12 in order");
+    // the libraries are interleaved with the sections, not parked in a block:
+    // at least one section must sit between two library entries, which means
+    // the libraries form more than one run of adjacent fields
+    let runs = kinds
+        .split(|&is_lib| !is_lib)
+        .filter(|run| !run.is_empty())
+        .count();
+    assert!(
+        runs >= 2,
+        "library entries are still one contiguous block: {kinds:?}"
+    );
+    assert!(
+        kinds.iter().any(|&is_lib| is_lib) && kinds.iter().any(|&is_lib| !is_lib),
+        "expected both libraries and sections: {kinds:?}"
+    );
     // and each one resolves to a real library path
-    for lib in ["string.", "table.", "math.", "select", "getfenv", "setmetatable"] {
-        assert!(head.contains(lib), "no {lib} in the library table: {head}");
+    for lib in [
+        "string.byte",
+        "table.concat",
+        "math.ldexp",
+        "select",
+        "getfenv",
+        "setmetatable",
+    ] {
+        assert!(res.lua.contains(lib), "no {lib} in the library table");
     }
     // no leftover template placeholders
     for bad in ["[KEY", "[F_", "[S0]", "[S1]", "[S2]", "[S3]"] {
@@ -590,31 +623,41 @@ fn the_result_is_one_table_with_numbered_libraries() {
 #[test]
 fn the_library_entries_are_not_in_a_fixed_slot_order() {
     // Random number keys are not enough on their own: if the twelve entries
-    // still come out in the same order every run, position one is always
-    // `string.byte` and a reader can rebuild the map by counting. Draw several
-    // seeds and require the first entry to vary, and the whole order to differ.
+    // keep coming out in the same sequence every run, a reader can rebuild the
+    // map by counting. Draw several seeds and require both the order of the
+    // entry values and the position of the first library field to vary.
     let proto = match compile("print('hi')\n") {
         Some(p) => p,
         None => return,
     };
     let mut orders: Vec<Vec<String>> = Vec::new();
+    let mut first_positions: Vec<usize> = Vec::new();
     for seed in 1..=12 {
-        let res = Obfuscator::new(ObfuscationSettings::default(), seed)
-            .run_chunk(&proto)
-            .unwrap();
-        let head = &res.lua[..res.lua.find("=function(").unwrap_or(res.lua.len())];
-        // each entry is `[<key>]=<expr>`; take the expression, which is the
-        // part that used to be pinned to `LIBS` order
+        let mut ob = Obfuscator::new(ObfuscationSettings::default(), seed);
+        ob.minify_output = false;
+        let res = ob.run_chunk(&proto).unwrap();
+        let lit = res.lua.strip_prefix("return({").unwrap();
+        let fields: Vec<&str> = lit.split(",\n").collect();
         let mut order = Vec::new();
-        for entry in head.split('[').skip(1) {
-            if let Some(eq) = entry.find("]=") {
-                let rest = &entry[eq + 2..];
-                let end = rest.find(',').unwrap_or(rest.len());
-                order.push(rest[..end].to_string());
+        let mut first = usize::MAX;
+        for (i, f) in fields.iter().enumerate() {
+            let head = f.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+            if let Some(rest) = head.strip_prefix('[') {
+                if let Some(rb) = rest.find("]=") {
+                    if rest[..rb].parse::<u32>().is_ok() {
+                        if first == usize::MAX {
+                            first = i;
+                        }
+                        let val = &rest[rb + 2..];
+                        let end = val.find('}').unwrap_or(val.len());
+                        order.push(val[..end].to_string());
+                    }
+                }
             }
         }
         assert_eq!(order.len(), 12, "seed {seed}: {order:?}");
         orders.push(order);
+        first_positions.push(first);
     }
     let firsts: std::collections::HashSet<&str> =
         orders.iter().map(|o| o[0].as_str()).collect();
@@ -625,6 +668,13 @@ fn the_library_entries_are_not_in_a_fixed_slot_order() {
     );
     let distinct: std::collections::HashSet<&Vec<String>> = orders.iter().collect();
     assert!(distinct.len() > 1, "every seed produced the same slot order");
+    // where the first library entry lands must move too
+    let min_start = *first_positions.iter().min().unwrap();
+    let max_start = *first_positions.iter().max().unwrap();
+    assert!(
+        max_start > min_start,
+        "the first library entry is always field {min_start}"
+    );
 }
 
 #[test]

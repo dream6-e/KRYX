@@ -58,32 +58,40 @@ tools/minify-tests.sh  tests/corpus          # 原程序 vs 压缩后程序的�
 生成的文件整体是一个表字面量，最后通过一次方法调用启动：
 
 ```lua
-return({[4]=string.byte,[17]=string.char,[25]=string.sub,[10]=table.concat,…,
-  pU=function(s)   -- ① blob 读取器：解码 + 位读取器，内部再分 4 个 function
+return({
+  [17]=string.char,          -- 12 个库函数散落在整张表里，每轮位置不同
+  CNQ=function(s)            -- ② 反序列化器：常量池 + 递归驱动，2 个 function
+      local function pool() … end
+      local function Deserialize() … end
+  end,
+  [4]=string.byte,
+  [29]=table.insert,
+  pU=function(s)             -- ① blob 读取器：解码 + 位读取器，内部再分 4 个 function
       s.gBit=function(Bit,Start,End) … end
       s.gb=function(j) … end          -- 5 位一组按需解码单个字节
       s.gBits8=function() … end  s.gBits16=function() … end  s.gBits32=function() … end
       s.gFloat=function() … end  s.gString=function(Len) … end
   end,
-  CNQ=function(s)  -- ② 反序列化器：常量池 + 递归驱动，2 个 function
-      local function pool() … end
-      local function Deserialize() … end
-  end,
-  bS=function(s)   -- ③ 解释器：参数编组 + 闭包 + 二分派发树
+  [8]=math.ldexp,
+  bS=function(s)             -- ③ 解释器：参数编组 + 闭包 + 二分派发树
       local function spread(Args,PCount,Params) … end
       local function Wrap(Chunk,Upvalues,Env) return function(...) … end end
   end,
-  QMg=function(s)  -- ④ 入口：按顺序启动各节
+  [25]=string.sub,
+  QMg=function(s)            -- ④ 入口：按顺序启动各节
       s:pU() s:CNQ() s:bS()
       local C = s.Deserialize()
       return s.Wrap(C, {}, s[28]())()
   end,
+  [10]=table.concat,
 }):QMg();
 ```
 
+（`[17]=string.char` 之类只是示意：每条的键号和它落在第几个字段，每轮都由 RNG 决定，没有任何固定位置。）
+
 几个要点：
 
-- **库函数全部数字化，键随机、条目的顺序也随机**：`string.byte` 这一轮是 `s[4]`、下一轮可能是 `s[19]`。12 个库函数从 `[1, 3×12)` 的池里洗牌取 12 个不重复的键，所以开头**不再是一段 `[1]..[12]` 连号**。只洗键还不够：如果条目仍按 `LIBS` 的固定顺序列出，第 1 位永远是 `string.byte`，读者一个键都不用看，数位置就能把整张映射表还原出来；所以 `library_table` 同时洗**槽位顺序**，`[4]=string.byte,…` 里哪一项排在第几位每轮都不同（`the_library_entries_are_not_in_a_fixed_slot_order` 用 12 个 seed 断言这一点）。
+- **库函数全部数字化，而且散落在整张表里**：`string.byte` 这一轮是 `s[4]`、下一轮可能是 `s[19]`。12 个库函数从 `[1, 3×12)` 的池里洗牌取 12 个不重复的键，所以开头**不再是一段 `[1]..[12]` 连号**。更关键的是**位置**：库条目不再堆在表头，而是和 4 个 `字母=function(s)` 节**一起洗牌，交错分布**在整个 `return({…})` 里——有的 seed 第一个字段就是节，有的 seed 最后一节后面还挂着两个库条目。攻击者既不能按编号、也不能按位置把映射表一次捞出来，得在几万字的无关代码里一个个捡。`the_result_is_one_table_with_numbered_libraries` 断言库条目分成不止一段（中间夹着节），`the_library_entries_are_not_in_a_fixed_slot_order` 断言 12 个 seed 下首个库条目落在不同的字段位。
 - **节名、共享字段名每轮随机**：`pU/CNQ/bS/QMg` 是这一轮的字母，`s.gBit`、`s.Wrap`、`s.Deserialize` 同理。占位符（`[KEY<n>]`、`[F_<name>]`、`[S<n>]`）在 `emit_vm` 末尾一次性替换，模板里保持可读，产物里一个都不剩。
 - **每节都拆成几个小 function**：一个节不再是"从上到下读完就懂"的胖函数，而是 2–4 个具名局部函数（`pool`/`spread`/`gBits32`…），调用关系散布在各节里。
 - **节之间靠 `s.xxx` 显式传态**：分节之后没有共同的外层词法作用域，`Const`/`Wrap`/`Deserialize`/`gb` 都挂到表上。`Wrap` 需要的常量池走 `Chunk[5]`——挂在 `s` 上会被**最后一个**反序列化的嵌套函数覆盖，外层函数的常量就全读错了。

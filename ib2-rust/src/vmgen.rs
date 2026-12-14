@@ -274,38 +274,40 @@ pub fn emit_vm(
     bytecode_lua: &str,
     rng: &mut DotNetRandom,
 ) -> String {
-    // Everything is one table: the library table first, then one
-    // `[letter]=function(s) ... end` per section.
+    // Everything is one table: twelve `[key]=library` entries and one
+    // `[letter]=function(s) ... end` per section, shuffled together so the
+    // libraries are not a block at the front.
     let keys = LibKeys::random(rng);
     let nm = Names::random(rng);
-    let libs = library_table(&keys, rng);
-    let mut vm = String::from("return(");
-    // open the table literal: `{` from library_table(), minus its closing `}`
-    vm.push_str(&libs[..libs.len() - 1]);
-    vm.push(',');
-    vm.push('\n');
 
     // `d`: the byte reader. `bytecode_lua` declares the blob inside it.
-    vm.push_str(&subst_constants(vmstrings::VMP1.trim_start_matches('\n'), ctx));
-    vm.push_str(&subst_constants(bytecode_lua, ctx));
+    let mut sec0 = String::new();
+    sec0.push_str(&subst_constants(vmstrings::VMP1.trim_start_matches('\n'), ctx));
+    sec0.push_str(&subst_constants(bytecode_lua, ctx));
     if !bytecode_lua.ends_with('\n') {
-        vm.push('\n');
+        sec0.push('\n');
     }
-    vm.push_str(&subst_constants(vmstrings::BITXOR, ctx));
-    vm.push_str("end;\n");
+    sec0.push_str(&subst_constants(vmstrings::BITXOR, ctx));
+    sec0.push_str("end;\n");
 
-    // `e`: the deserializer, closed by DESER_END once the chunk steps are in.
-    vm.push_str(&subst_constants(vmstrings::DESER, ctx));
-    vm.push_str(&deserialize_driver(ctx, settings));
-    vm.push_str(vmstrings::DESER_STEP_END);
+    // `e`: the deserializer, closed once the chunk steps are in.
+    let mut sec1 = String::new();
+    sec1.push_str(&subst_constants(vmstrings::DESER, ctx));
+    sec1.push_str(&deserialize_driver(ctx, settings));
+    sec1.push_str(vmstrings::DESER_STEP_END);
 
     // `w`: the interpreter wrapper and its dispatch tree.
-    vm.push_str(vmstrings::VMP2);
-    vm.push_str(&subst_constants(&dispatch_tree(&plan.virtuals, rng), ctx));
-    vm.push_str(vmstrings::VMP3);
+    let mut sec2 = String::new();
+    sec2.push_str(vmstrings::VMP2);
+    sec2.push_str(&subst_constants(&dispatch_tree(&plan.virtuals, rng), ctx));
+    sec2.push_str(vmstrings::VMP3);
 
-    // `z`: the entry point, and the call that starts it.
-    vm.push_str(vmstrings::ENTRY);
+    // `z`: the entry point.
+    let sec3 = vmstrings::ENTRY.to_string();
+
+    let fields = table_fields(&keys, &[sec0, sec1, sec2, sec3], rng);
+    let mut vm = String::from("return({");
+    vm.push_str(&fields);
     vm.push_str("}):[S3]();");
 
     let vm = resolve_names(&vm, &keys, &nm);
@@ -510,31 +512,53 @@ fn ident(rng: &mut DotNetRandom) -> String {
     }
 }
 
-/// `{[k]=string.byte,[k]=string.char,…}`, with both the keys and the slot order
-/// drawn at random. Shuffling only the keys is not enough: if the entries keep
-/// coming out in `LIBS` order then position one is always `string.byte`, and a
-/// reader can recover the whole map without touching a single key.
-pub fn library_table(k: &LibKeys, rng: &mut DotNetRandom) -> String {
-    let mut order: Vec<usize> = (0..LIBS.len()).collect();
-    crate::rng::shuffle(rng, &mut order);
-    let mut s = String::from("{");
-    for (slot, i) in order.into_iter().enumerate() {
+/// One `[<key>]=<library>` entry. `unpack` and `getfenv` need a fallback:
+/// `unpack` is a global on 5.1 and moved into `table` on 5.4, `getfenv`
+/// likewise, and the fallback is the only entry that is not a plain path.
+pub fn library_entry(k: &LibKeys, i: usize) -> String {
+    let path = LIBS[i].1;
+    match path {
+        "unpack" => format!("[{}]=unpack or table.unpack", k.get(i)),
+        "getfenv" => format!("[{}]=getfenv or function()return _ENV end", k.get(i)),
+        _ => format!("[{}]={path}", k.get(i)),
+    }
+}
+
+/// Order the table fields: twelve library entries and the four section
+/// functions, shuffled together.
+///
+/// The library entries used to sit as one block at the front of the table.
+/// Twelve adjacent `[n]=<library>` fields read as a block and can be lifted
+/// out in one go; mixed in among the section functions they have to be picked
+/// out of unrelated code, and nothing about the file's opening says "the
+/// libraries are here". Every entry keeps its own key, so a library resolves
+/// wherever it lands.
+pub fn table_fields(k: &LibKeys, sections: &[String], rng: &mut DotNetRandom) -> String {
+    // `Field::Lib(i)` or `Field::Sec(j)`, shuffled as one list.
+    let mut items: Vec<(u8, usize)> = Vec::new();
+    for i in 0..LIBS.len() {
+        items.push((0, i));
+    }
+    for j in 0..sections.len() {
+        items.push((1, j));
+    }
+    crate::rng::shuffle(rng, &mut items);
+    let mut out = String::new();
+    for (slot, (kind, idx)) in items.into_iter().enumerate() {
         if slot > 0 {
-            s.push(',');
+            out.push_str(",\n");
         }
-        let path = LIBS[i].1;
-        // `unpack` is a global on 5.1 and absent on 5.4, where it moved into
-        // `table`; `getfenv` likewise. Those two need a fallback expression.
-        if path == "unpack" {
-            s.push_str(&format!("[{}]=unpack or table.unpack", k.get(i)));
-        } else if path == "getfenv" {
-            s.push_str(&format!("[{}]=getfenv or function()return _ENV end", k.get(i)));
+        if kind == 0 {
+            out.push_str(&library_entry(k, idx));
         } else {
-            s.push_str(&format!("[{}]={path}", k.get(i)));
+            // `end;` would put a `;` between the field and its `,`; the table
+            // separator supplies the punctuation, so drop the trailing `;`.
+            let sec = sections[idx].trim_end();
+            let sec = sec.strip_suffix(';').unwrap_or(sec);
+            out.push_str(sec);
         }
     }
-    s.push('}');
-    s
+    out
 }
 
 pub const VM_HEAD: &str = "";
