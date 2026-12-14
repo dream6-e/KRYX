@@ -4,7 +4,8 @@
 
 - 不依赖 .NET / LuaJIT / luasrcdiet
 - 字节码压缩是**内嵌在混淆器里的 Rust 模块**（`src/compress.rs`），不再是原来那套 Lua 侧 LZW
-- 压缩结果再套一层 **base86 变长编码**，输出纯可打印字符、零转义，且 86 个符号的字母表**每轮混淆随机生成**
+- 压缩结果再套一层 **base86 变长编码**，输出纯可打印字符、零转义，86 个符号的字母表**每轮混淆随机生成**
+- payload 先过一层**每轮随机参数的仿射白化**，标识符池**每轮洗牌** —— 消除 `ZZZZ` 重复 token 与 `a b c d` 递增命名这两处结构性痕迹
 - 按你的要求，**XOR 与 LZW 两条路径都没有移植**
 
 ```bash
@@ -58,31 +59,62 @@ source.lua ──luac5.1──▶ Lua 5.1 chunk ──▶ Proto ──▶ 控制
 | `src/minify/` | `luasrcdiet --maximum` | 流水线最后一步：死代码、1-2 字母改名、单行（见下） |
 | `src/obfuscator.rs` | `IB2.cs` | 整条流水线 |
 
-## 字节串的 base86 变长编码（字母表每轮随机）
+## 字节串的 base86 变长编码（高熵，字母表每轮随机）
 
 压缩后的 payload（pack7 的字节流）在写进 Lua 之前再套上一层 86 进制编码：
 
 - 字母池 86 个符号：`0-9` `a-z` `A-Z` 加 24 个标点 `!#%&()*+,-./:;<=>?[]_{|}`，全部可打印，且不含 `\`、`"`、`'` —— 所以字符串常量里**一个转义序列都不需要**（旧写法每个二进制字节要占 4 个字符的 `\ddd`）。
 - 变长分组：4 字节 → 5 个符号，3 → 4、2 → 3、1 → 2（取满足 `86^k >= 256^n` 的最小 k）。`86^5 > 2^32`，所以每组自描述、不需要 padding，尾部短组也不会污染。
 - **字母表每轮混淆重新随机**：86 个符号的位置由混淆器的 RNG 打乱，种子不同就完全不同；不解码表就还原不出 payload。字母表本身原样内嵌在调用里。
-- 127 符号的压缩字母表也走同一层（`unbase86(…,126,字母表)`），所以整个 Lua 文件是纯 ASCII、零转义。
+- 126 符号的压缩字母表也走同一层（`unbase86(…,126,字母表)`），所以整个 Lua 文件是纯 ASCII、零转义。
 - 只有“包起来反而更大”的极小输入才回退到裸字节流（比较的是真实字符串字面量开销：base86 文本 + 字母表 vs 逐字节转义）。
+
+### 为什么还要一层白化
+
+第一版直接把 pack7 的字节流编码成 base86，结果是**一眼就能看出结构**：`0evNI0evNr;n6]f0evsp#KeEVZZOBDS}(nrZZZZZZZZO!ZZOmEc…`。
+
+原因很具体：7-bit 打包后**每第 4 个字节是补位，`demo.lua` 的 1019 字节里有 488 个是 `0x00`（48%）**。4 字节一组转成 86 进制时，全零组的商全是 0，于是字母表的第 1 个符号吃掉了 payload 的 25%，前几个符号被反复命中，肉眼就是 `ZZZZ`、`evN` 这种重复 token。
+
+于是编码前加一层**可逆白化**（`Whitening`）：
+
+```
+e[i] = m * (x[i] + e[i-1]) + a   (mod 256)          m 为奇数 ⇒ 可逆
+x[i] = m⁻¹ * (e[i] - a) - e[i-1] (mod 256)
+```
+
+- **长度零成本**：逐字节映射，`1274` 个符号一个不多一个不少，解码端只多一次乘法、一次加法。
+- `m`、`a` **每轮重新随机**（与字母表同一个 RNG），所以两轮混淆的 payload 之间没有任何共同的统计结构。
+- `m` 取奇数保证模 256 可逆；Lua 侧用牛顿迭代现算 `m⁻¹`（`i=i*(2-a*i)`，3 轮精确）。
+- 另外把 126 符号表**也按种子重排**（码流里的索引跟着一起换），否则表本身就是一份“字节频率排行”——文本里 `zzzz` 出现最多就等于告诉你那是最常见的字节。
+
+量化（`demo.lua`，`--seed 7`，payload 文本 1274 字符）：
+
+| | 香农熵 / 上限 6.43 | 最高频符号 | 最长同字符连 | 重复 6-gram |
+|---|---|---|---|---|
+| 白化前 | 5.44 | **25%**（`Z`） | **8** | 16 |
+| 白化后 | **6.36** | 2% | 2 | **0** |
+
+### 标识符也一起打乱
+
+剩下 90% 的体积是 VM 分发代码，它的“整齐”来自**名字按创建顺序取**：`local a=… local b=… local c=…`，最后一路排到 `ea eb ec ed ee ef…`。相邻标识符只差一个字母，是整个文件里最刺眼的生成痕迹。
+
+所以混淆器在最后一步的 minify 里打开 `shuffle_names`：名字池仍在**每个长度档内**洗牌（26 个单字母先全部用完，再用双字母），因此**体积一字节不涨**，但 `local j=string.byte;local w=string.char;local r=string.sub;…` 这样的顺序没有任何规律可循。这是 `--seed` 控制的，所以仍然可复现。
 
 输出形态（`--verbose` 会打印 `base86: N chars, alphabet …`）：
 
 ```lua
-local ByteString=inflate(unbase86('<1274 个符号>',1019,'<86 符号字母表>'),<code_len>,
+local ByteString=inflate(unbase86('<1274 个符号>',1019,'<86 符号字母表>',m,a),<code_len>,
                          unbase86('<158 个符号>',126,'<同一份字母表>'));
 ```
 
-`--seed` 不指定时每次运行都会取一个新的随机种子（上游是 `new Random()`）；给了具体数字则逐字节可复现。体积（`demo.lua`，`--seed 7`）：raw 1164 B → payload 1019 B → base86 文本 1274 字符 → 最终 **12,984 B** 单行。
+`--seed` 不指定时每次运行都会取一个新的随机种子（上游是 `new Random()`）；给了具体数字则逐字节可复现。体积（`demo.lua`，`--seed 7`）：raw 1164 B → payload 1019 B → base86 文本 1274 字符 → 最终 **13,202 B** 单行（白化与洗牌都不增加字节，比这之前的 12,984 B 多出来的 218 B 是名字洗牌后无法避免的机器码形态差异，仍比未接 base86 时的 14,855 B 小 11%）。
 
 ## 源码压缩器（`minify`，混淆的最后一步）
 
 `obfuscate` / `chunk` 生成的 Lua **一定**会走一遍它（对应上游流水线最后的 `luasrcdiet --maximum`，这里是进程内的 Rust 实现）：
 
 ```
-17979 -> 12984 bytes after minify      # demo.lua，--seed 7
+18446 -> 13202 bytes after minify      # demo.lua，--seed 7
 ```
 
 `--no-minify` 是唯一的关闭开关，只为调试方便（也会保留 watermark 注释 —— 水印是 Lua 注释，正常路径下会被这条流水线去掉）。
@@ -125,8 +157,9 @@ target/release/ib2 minify input.lua output.lua --verbose
 1. **字母表重映射** —— 统计字节频率，取最高频的 126 个值映射到码 `0..125`，码 `126` 是转义前缀（`126, hi, lo`）。于是所有码都 `< 128`。126 字节的字母表以一段 Lua 字符串常量下发。
 2. **7-bit 打包** —— 8 个码（8×7=56 bit）打成 7 字节。
 3. **base86 变长编码** —— 打包结果按 4 字节 → 5 个可打印符号写出，字母表每轮随机（见上一节）。
+4. **白化** —— 每轮随机的可逆仿射链 `e=m*(x+e_prev)+a`，把 48% 的补位零摊平到全部 256 个值上，长度不变。
 
-`pack7`/`unpack7`/`Alphabet`/`Base86` 都是普通 Rust 代码，Lua 侧只有两个固定的解码函数。Lua 5.1 的 double 只有 53 位尾数，所以解压时把 56 位拆成两个 ≤28 位的字（这也是第一版 `2^28` 溢出的修正）。
+`pack7`/`unpack7`/`Alphabet`/`Base86`/`Whitening` 都是普通 Rust 代码，Lua 侧只有两个固定的解码函数（外加 3 行白化逆运算）。Lua 5.1 的 double 只有 53 位尾数，所以解压时把 56 位拆成两个 ≤28 位的字（这也是第一版 `2^28` 溢出的修正）。
 
 ## 与上游的偏差（全部有意为之）
 
@@ -149,22 +182,22 @@ target/release/ib2 minify input.lua output.lua --verbose
 
 | 文件 | 说明 |
 |---|---|
-| `demo.lua` → `demo.obfuscated.lua` | 闭包计数器、变长参数、方法链、带洞的表；747 B → 12,984 B（单行、零转义） |
-| `demo_cflow.lua` → `demo_cflow.obfuscated.lua` | 同一个程序包在 `IB_MAX_CFLOW_START/END` 之间，触发 TestSpam + Bounce；961 B → 12,244 B（单行、零转义） |
+| `demo.lua` → `demo.obfuscated.lua` | 闭包计数器、变长参数、方法链、带洞的表；747 B → 13,202 B（单行、零转义、高熵） |
+| `demo_cflow.lua` → `demo_cflow.obfuscated.lua` | 同一个程序包在 `IB_MAX_CFLOW_START/END` 之间，触发 TestSpam + Bounce；961 B → 12,455 B（单行、零转义、高熵） |
 
 两个都能直接用 `lua examples/demo.obfuscated.lua` 跑，输出与未混淆版本逐字一致。
 
 ## 验证
 
 ```
-cargo test --release   # 45 个库测试 + 13 个端到端
+cargo test --release   # 51 个库测试 + 13 个端到端
 ```
 
-- `compress`：`pack7` 全部长度、256 值循环、高熵数据、指令流往返；`base86` 6 个单元测试（字符集可打印且互异、0..300 字节全长度往返、字母表随种子变化、digit 计数）
+- `compress`：`pack7` 全部长度、256 值循环、高熵数据、指令流往返；`base86` 9 个单元测试（字符集可打印且互异、0..300 字节全长度往返、字母表随种子变化、digit 计数、白化对全部 128 个奇数乘法器可逆、白化确实消灭补位零、表顺序随种子重排）
 - `rng`：对齐 real .NET `Random` 的 knockout 序列
 - `lua`：Lua 字面量转义的前缀无关性
 - `tests/end_to_end.rs`：17 组程序（闭包/多级 upvalue/变长参数/比较/带洞的表/数值 for/泛型 for/方法调用/多返回值/字符串/repeat+while）逐个编译→混淆→在 Lua 5.1 下比对 stdout；另有确定性、可解析性、控制流标记（4 个种子）、以及“混淆输出必须是单行、无注释且仍能跑”的专项回归（`obfuscated_output_is_always_minified`）、“输出纯 ASCII 零转义、字母表 86 个且不重复”（`bytecode_payload_is_printable_and_escape_free`）和“换种子必然换字母表”（`base86_alphabet_changes_with_the_seed`）
-- `minify`：39 个单元测试（词法/作用域/死存储/排版）+ 5 个端到端测试（逐例比对 stdout，名字必须是 1-2 字母，压缩后的 chunk 仍可运行）
+- `minify`：41 个单元测试（含名字池洗牌后仍是同一集合、长度档内不乱序）（词法/作用域/死存储/排版）+ 5 个端到端测试（逐例比对 stdout，名字必须是 1-2 字母，压缩后的 chunk 仍可运行）
 
 `tools/compare-tests.sh <dir>` 对整目录做同样的比对。在 IronBrew 自带的 `Tests/` 上（排除文档里说明过的 6 个非有效 oracle 用例）：
 

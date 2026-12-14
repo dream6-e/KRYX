@@ -818,6 +818,24 @@ pub fn reserved(s: &str) -> bool {
     super::lexer::is_keyword(s) || s == "next"
 }
 
+/// [`name_pool`], but with the order shuffled *inside* each length class.
+///
+/// Shuffling the whole pool would waste bytes: the first slots would sometimes
+/// hand out a two-letter name while single letters were still unused. Keeping
+/// the classes but randomising their contents gives the same total size as the
+/// ordered pool, while name 1 / name 2 / name 3 are unrelated to each other
+/// instead of being `a`, `b`, `c`.
+pub fn shuffled_name_pool(taken: &HashSet<String>, upper: bool, seed: i32) -> Vec<String> {
+    let ordered = name_pool(taken, upper);
+    let mut singles: Vec<String> = ordered.iter().filter(|s| s.len() == 1).cloned().collect();
+    let mut pairs: Vec<String> = ordered.iter().filter(|s| s.len() > 1).cloned().collect();
+    let mut rng = crate::rng::DotNetRandom::new(seed);
+    crate::rng::shuffle(&mut rng, &mut singles);
+    crate::rng::shuffle(&mut rng, &mut pairs);
+    singles.extend(pairs);
+    singles
+}
+
 /// Every 1–2 character alphabetic name, minus keywords and minus any name the
 /// program uses as a global (a local with that spelling would shadow it).
 pub fn name_pool(taken: &HashSet<String>, upper: bool) -> Vec<String> {
@@ -945,6 +963,31 @@ mod tests {
         assert_eq!(b.sym_name(g), "foo");
         assert_eq!(b.global_reads[&g], 1);
         assert!(b.global_defs[0].start == 0);
+    }
+
+    #[test]
+    fn shuffled_pool_keeps_the_short_names_first() {
+        // randomised inside each length class, so it costs no bytes: the first
+        // 26 slots are all single letters, just not in alphabetical order
+        let plain = name_pool(&HashSet::new(), false);
+        let mixed = shuffled_name_pool(&HashSet::new(), false, 7);
+        assert_eq!(plain.len(), mixed.len());
+        assert_eq!(mixed[0].len(), 1);
+        assert!(mixed[..26].iter().all(|s| s.len() == 1));
+        assert_ne!(mixed[..26], plain[..26], "the order must be shuffled");
+        // and it is a permutation of the same names: no duplicates, nothing lost
+        let a: std::collections::BTreeSet<_> = plain.into_iter().collect();
+        let b: std::collections::BTreeSet<_> = mixed.into_iter().collect();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn shuffled_pool_depends_on_the_seed() {
+        let one = shuffled_name_pool(&HashSet::new(), false, 1);
+        let two = shuffled_name_pool(&HashSet::new(), false, 2);
+        let one_again = shuffled_name_pool(&HashSet::new(), false, 1);
+        assert_eq!(one, one_again);
+        assert_ne!(one, two);
     }
 
     #[test]

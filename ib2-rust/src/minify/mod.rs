@@ -37,7 +37,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::chunk::{self, Proto};
 use crate::minify::lexer::{lex, Kind, Token};
-use crate::minify::scope::{name_pool, Binder};
+use crate::minify::scope::{name_pool, shuffled_name_pool as name_pool_shuffled, Binder};
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -49,6 +49,19 @@ pub struct Options {
     pub dead_code: bool,
     /// Rename locals to 1–2 character names.
     pub rename: bool,
+    /// Draw the new names from a *shuffled* pool instead of `a, b, c …`.
+    ///
+    /// Sequential names are the loudest generated-code tell there is: the VM
+    /// dispatcher ends up as `ea eb ec ed ek ej eg …`, so neighbouring
+    /// identifiers differ by one letter and the whole file reads like a
+    /// counter. With this on, name 1 is `zs`, name 2 is `q`, name 3 is `bw` —
+    /// no order, no arithmetic on characters, nothing to cluster.
+    ///
+    /// Off in `minify`'s own default so its output stays byte-stable; the
+    /// obfuscator turns it on and seeds it from `--seed`.
+    pub shuffle_names: bool,
+    /// Seed for [`Options::shuffle_names`]. Only read when that is on.
+    pub name_seed: i32,
 }
 
 impl Default for Options {
@@ -58,6 +71,8 @@ impl Default for Options {
             semicolons: false,
             dead_code: true,
             rename: true,
+            shuffle_names: false,
+            name_seed: 0,
         }
     }
 }
@@ -214,7 +229,14 @@ impl<'a> Minifier<'a> {
             return;
         }
         let taken: HashSet<String> = self.binder.globals().into_iter().collect();
-        let pool = name_pool(&taken, self.opts.upper);
+        let pool = if self.opts.shuffle_names {
+            // Same pool, different order inside each length class: shuffling is
+            // a bijection, so this can never introduce a collision the ordered
+            // pool did not have, and it costs no bytes.
+            name_pool_shuffled(&taken, self.opts.upper, self.opts.name_seed)
+        } else {
+            name_pool(&taken, self.opts.upper)
+        };
         self.stats.pool_len = pool.len();
         let mut assigned: HashMap<u32, usize> = HashMap::new();
         let mut next = 0usize;

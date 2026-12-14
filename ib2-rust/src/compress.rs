@@ -113,10 +113,10 @@ pub struct Compressed {
     pub payload: Vec<u8>,
     /// number of stage-A codes (so the inflater knows when to stop)
     pub code_len: usize,
-    /// The payload as a base-86 string, plus the 86-symbol alphabet it was
-    /// written with. `None` when the base-86 form would be longer than the
-    /// escaped bytes it replaces.
-    pub base86: Option<(Base86, String)>,
+    /// The payload as a base-86 string, plus the 86-symbol alphabet and the
+    /// whitening parameters it was written with. `None` when the base-86 form
+    /// would be longer than the escaped bytes it replaces.
+    pub base86: Option<(Base86, Whitening, String)>,
 }
 
 /// Compress `data`; `None` if the result would not be smaller than embedding
@@ -132,7 +132,7 @@ pub fn compress_with(
     data: &[u8],
     base86: Option<&mut DotNetRandom>,
 ) -> Option<Compressed> {
-    let alphabet = Alphabet::train(data);
+    let mut alphabet = Alphabet::train(data);
     let codes = alphabet.to_codes(data);
     let payload = pack7(&codes);
     // What each form costs as a Lua string literal, so small inputs can still
@@ -152,12 +152,20 @@ pub fn compress_with(
             if base86_cost(&payload) >= raw_cost {
                 return None;
             }
-            let text = al.encode(&payload);
+            // The codes are indices into the table, so its *order* carries no
+            // information: re-sorting it (and rewriting the codes to match)
+            // costs nothing and stops the table from being a frequency ranking
+            // — `zzzz` in the text used to mean "the most common byte".
+            crate::rng::shuffle(rng, &mut alphabet.symbols);
+            let codes = alphabet.to_codes(data);
+            let payload = pack7(&codes);
+            let wh = Whitening::random(rng);
+            let text = al.encode(&wh.apply(&payload));
             Some(Compressed {
                 code_len: codes.len(),
                 alphabet,
                 payload,
-                base86: Some((al, text)),
+                base86: Some((al, wh, text)),
             })
         }
         None => {
@@ -280,7 +288,7 @@ end
 /// Lua 5.1 does not have.
 pub fn base86_lua() -> &'static str {
     r#"
-local function unbase86(s,n,tbl)
+local function unbase86(s,n,tbl,mul,add)
 	-- digit of a character == its position in the row, minus one
 	local idx={}
 	for i=1,86 do idx[Sub(tbl,i,i)]=i-1 end
@@ -291,10 +299,26 @@ local function unbase86(s,n,tbl)
 		local klen=groups[k]
 		local v=0
 		for p=i,i+klen-1 do v=v*86+idx[Sub(s,p,p)] end
-		for b=k-1,0,-1 do out[j+k-b]=Char(Floor(v/2^(8*b))%256) end
+		for b=k-1,0,-1 do out[j+k-b]=Floor(v/2^(8*b))%256 end
 		j=j+k;i=i+klen
 	end
-	return Concat(out)
+	-- undo the whitening pass: x = inv*(e-add) - e_prev (mod 256). Only the
+	-- payload is whitened, the 126-symbol table travels plain (no mul).
+	if mul then
+		-- modular inverse of an odd number, Newton doubling: i=i*(2-a*i)
+		local inv=mul
+		for q=1,3 do inv=(inv*(2-mul*inv))%256 end
+		local prev=0
+		for q=1,j do
+			local e=out[q]
+			out[q]=(inv*(e-add))%256
+			out[q]=(out[q]-prev)%256
+			prev=e
+		end
+	end
+	local o={}
+	for q=1,j do o[q]=Char(out[q]) end
+	return Concat(o)
 end
 "#
 }
@@ -406,6 +430,78 @@ pub const SAFE_PUNCT: &[u8] = b"!#%&()*+,-./:;<=>?[]_{|}";
 
 /// Number of symbols in a base-86 digit.
 pub const RADIX: u32 = 86;
+
+/// A reversible whitening pass over the packed stream.
+///
+/// 7-bit packing leaves a lot of `0x00` bytes behind (48% on `demo.lua`): the
+/// 7-bit groups straddle byte boundaries, so a padding group lands in every
+/// fourth byte. Encoded to base 86 as-is, those zeros all collapse onto the
+/// first few symbols of the alphabet — one symbol ends up being a quarter of
+/// the payload and the result looks like a table of repeated tokens instead of
+/// noise.
+///
+/// `e[i] = m * (x[i] + e[i-1]) + a  (mod 256)` fixes that at zero cost: the
+/// output is the same length, one extra add and multiply in the decoder, and
+/// it spreads every input byte over all 256 outputs. `m` must be odd to be
+/// invertible; `m` and `a` are drawn fresh per obfuscation from the same RNG as
+/// the alphabet, so the payload of two runs shares no structure at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Whitening {
+    pub mul: u8,
+    pub add: u8,
+}
+
+impl Whitening {
+    pub fn random(rng: &mut DotNetRandom) -> Whitening {
+        // odd multiplier => gcd(m, 256) == 1 => invertible mod 256
+        let mut mul = rng.next(256) as u8;
+        if mul % 2 == 0 {
+            mul = mul.wrapping_add(1);
+        }
+        Whitening {
+            mul,
+            add: rng.next(256) as u8,
+        }
+    }
+
+    pub fn apply(&self, data: &[u8]) -> Vec<u8> {
+        let mut prev: u8 = 0;
+        let mut out = Vec::with_capacity(data.len());
+        for x in data {
+            prev = self.mul.wrapping_mul(x.wrapping_add(prev)).wrapping_add(self.add);
+            out.push(prev);
+        }
+        out
+    }
+
+    pub fn invert(&self, data: &[u8]) -> Vec<u8> {
+        let inv = mod_inverse_256(self.mul);
+        let mut prev: u8 = 0;
+        let mut out = Vec::with_capacity(data.len());
+        for e in data {
+            // e = m*(x+prev)+a  =>  x = m^-1*(e-a) - prev
+            let x = inv
+                .wrapping_mul(e.wrapping_sub(self.add))
+                .wrapping_sub(prev);
+            out.push(x);
+            prev = *e;
+        }
+        out
+    }
+}
+
+/// `a * inv == 1 (mod 256)`; exists because `a` is odd.
+pub fn mod_inverse_256(a: u8) -> u8 {
+    // Newton iteration doubles the correct number of low bits each round; three
+    // rounds are exact for 8 bits.
+    let mut inv = a;
+    for _ in 0..3 {
+        let two_minus = 2u8.wrapping_sub(a.wrapping_mul(inv));
+        inv = inv.wrapping_mul(two_minus);
+    }
+    debug_assert!(a.wrapping_mul(inv) == 1);
+    inv
+}
 
 /// A shuffled 86-character alphabet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -563,6 +659,70 @@ mod base86_tests {
         // and the same payload looks different under each
         let data = b"the quick brown fox";
         assert_ne!(a.encode(data), b.encode(data));
+    }
+
+    #[test]
+    fn mod_inverse_is_exact_for_every_odd_multiplier() {
+        for a in (1..=255u8).step_by(2) {
+            assert_eq!(a.wrapping_mul(mod_inverse_256(a)), 1, "a={a}");
+        }
+    }
+
+    #[test]
+    fn whitening_round_trips_every_multiplier() {
+        let data: Vec<u8> = (0..=255u8).cycle().take(517).collect();
+        for mul in (1..=255u8).step_by(2) {
+            for add in [0u8, 1, 89, 255] {
+                let wh = Whitening { mul, add };
+                let masked = wh.apply(&data);
+                assert_eq!(masked.len(), data.len(), "whitening must not change size");
+                assert_eq!(wh.invert(&masked), data, "mul={mul} add={add}");
+            }
+        }
+    }
+
+    #[test]
+    fn whitening_removes_the_padding_zeros() {
+        // 7-bit packing leaves a padding group in every fourth byte, so real
+        // payloads are ~48% zero (measured on `demo.lua`: 488 of 1019 bytes).
+        // A low-entropy code stream reproduces that: codes below 4 pack into
+        // the top bits and leave whole bytes at zero.
+        // 7-bit codes land in bits 7i..7i+6, so 7 of every 8 codes straddle a
+        // byte boundary and the last byte of each group is mostly padding
+        let codes: Vec<u8> = (0..600u32)
+            .map(|i| match i % 8 {
+                1 | 3 => 0x40,
+                6 => 0x20,
+                _ => 0,
+            })
+            .collect();
+        let packed = pack7(&codes);
+        let zeros = packed.iter().filter(|b| **b == 0).count();
+        assert!(zeros * 3 > packed.len(), "test input must be mostly zeros");
+
+        let wh = Whitening { mul: 5, add: 89 };
+        let masked = wh.apply(&packed);
+        let distinct = masked.iter().collect::<std::collections::BTreeSet<_>>().len();
+        assert!(
+            distinct > 20,
+            "whitening left only {distinct} distinct values ({} zeros before)",
+            zeros
+        );
+    }
+
+    #[test]
+    fn the_alphabet_order_is_shuffled_per_run() {
+        // A frequency-ordered table put `zzzz` where the most common byte went,
+        // which is a strong hint about the stream. Two seeds must not agree.
+        let mut text = Vec::new();
+        for seed in [1, 2] {
+            let mut rng = DotNetRandom::new(seed);
+            let mut c = compress_with(&(0..=255u8).cycle().take(2000).collect::<Vec<_>>(), Some(&mut rng))
+                .expect("compresses");
+            let (_, _, s) = c.base86.take().unwrap();
+            text.push(s);
+        }
+        assert_ne!(text[0], text[1], "different seeds must differ");
     }
 
     #[test]

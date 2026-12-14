@@ -51,6 +51,9 @@ minify options:
   --no-dead             keep unused locals and uncalled global functions
   --no-rename           keep the original identifiers
   --upper               use A..Zaa.. instead of a..zaa..
+  --shuffle-names       draw the local names from a shuffled pool (obfuscate
+                        always does this; here it is opt-in so the standalone
+                        `minify` output stays byte-stable)
   --semicolons          put `;` between every statement
   --chunk-out <path>    also write a luac chunk of the minified program; its
                         register file is the original one, with the dead
@@ -126,6 +129,7 @@ fn main() {
             "--no-minify" => opts.minify_output = false,
             "--no-dead" => minify_opts.dead_code = false,
             "--no-rename" => minify_opts.rename = false,
+            "--shuffle-names" => minify_opts.shuffle_names = true,
             "--upper" => minify_opts.upper = true,
             "--semicolons" => minify_opts.semicolons = true,
             "--chunk-out" => {
@@ -142,6 +146,7 @@ fn main() {
     }
 
     opts.seed = seed.unwrap_or_else(fresh_seed);
+    minify_opts.name_seed = opts.seed;
     if verbose {
         eprintln!("seed: {}", opts.seed);
     }

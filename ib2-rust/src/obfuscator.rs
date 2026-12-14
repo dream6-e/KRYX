@@ -140,7 +140,7 @@ impl Obfuscator {
                     stats.compressed = true;
                     stats.packed_bytes = c.payload.len();
                     match c.base86.as_ref() {
-                        Some((al, text)) => {
+                        Some((al, wh, text)) => {
                             stats.base86 = true;
                             stats.base86_bytes = text.len();
                             stats.base86_alphabet = String::from_utf8_lossy(&al.symbols).into_owned();
@@ -151,13 +151,17 @@ impl Obfuscator {
                             let inner = al.encode(&c.alphabet.symbols);
                             let al_text: String =
                                 al.symbols.iter().map(|b| *b as char).collect();
+                            // the table travels plain; only the payload is
+                            // whitened, so it is the only call with mul/add
                             format!(
-                                "{}{}\nlocal ByteString=inflate(unbase86('{}',{},'{}'),{},unbase86('{}',{},'{}'));",
+                                "{}{}\nlocal ByteString=inflate(unbase86('{}',{},'{}',{},{}),{},unbase86('{}',{},'{}'));",
                                 compress::base86_lua(),
                                 inflate_runtime(),
                                 text,
                                 c.payload.len(),
                                 al_text,
+                                wh.mul,
+                                wh.add,
                                 c.code_len,
                                 inner,
                                 c.alphabet.symbols.len(),
@@ -206,7 +210,12 @@ impl Obfuscator {
         // pass: `--no-minify` keeps it, the normal path drops it.
         stats.lua_before_minify = lua.len();
         if self.minify_output {
-            lua = minify::minify(&lua, &self.minify)?.text;
+            let mut mopts = self.minify.clone();
+            // the whole point of obfuscation is that nothing is predictable,
+            // and an `a b c d` name sequence is the first thing anyone notices
+            mopts.shuffle_names = true;
+            mopts.name_seed = self.seed;
+            lua = minify::minify(&lua, &mopts)?.text;
         }
         stats.lua_after_minify = lua.len();
 
