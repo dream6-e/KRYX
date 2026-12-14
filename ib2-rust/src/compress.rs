@@ -204,8 +204,10 @@ local function setup()
 			local c=str:sub(q,q)
 			local d=pm[c]
 			if Ix then d=Ix[c] end
-			if not d then error("e") end
-			acc=acc*86+d
+			-- An unknown symbol contributes 0 rather than raising: a wrong
+			-- symbol must not announce itself, or it points at the byte that
+			-- was tampered with.
+			acc=acc*86+(d or 0)
 			cnt=cnt+1
 		end
 		for q=cnt-2,0,-1 do
@@ -218,8 +220,8 @@ local function setup()
 	Ix={}
 	local sum=0
 	for k=0,85 do
-		local slot=hb[k]
-		if not slot or slot>85 then error("e") end
+		local slot=hb[k] or 0
+		if slot>85 then slot=slot%86 end
 		local c=Sub(Pl,k+1,k+1)
 		Ix[c]=slot
 		sum=sum+Byte(c)
@@ -248,9 +250,7 @@ local function groupat(g)
 	for q=0,4 do
 		local c=Sub(Raw,off+q,off+q)
 		if c=="" then break end
-		local d=Ix[c]
-		if not d then error("e") end
-		acc=acc*86+d
+		acc=acc*86+(Ix[c] or 0)
 		cnt=cnt+1
 	end
 	grp={}

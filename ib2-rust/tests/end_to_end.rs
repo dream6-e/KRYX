@@ -539,6 +539,29 @@ fn bytecode_payload_is_printable_and_escape_free() {
 }
 
 #[test]
+fn the_decoder_never_raises() {
+    // An `error()` inside the decoder is a free oracle for anyone poking at the
+    // file: flip a symbol, and the decoder tells you whether you landed on
+    // something meaningful. Nothing in the emitted file may validate itself.
+    let src = "print('hello')\n";
+    let proto = match compile(src) {
+        Some(p) => p,
+        None => return,
+    };
+    for seed in [1, 7, 42, 99] {
+        let res = Obfuscator::new(ObfuscationSettings::default(), seed)
+            .run_chunk(&proto)
+            .unwrap();
+        // the only `error` left is the VM's own trap for program-level
+        // exceptions, which carries the script's message and nothing else
+        assert!(
+            !res.lua.contains("error('e')") && !res.lua.contains("error(\"e\")"),
+            "seed {seed}: the decoder has a validation trap"
+        );
+    }
+}
+
+#[test]
 fn base86_alphabet_changes_with_the_seed() {
     let mut seen = std::collections::BTreeSet::new();
     for seed in [1, 2, 3, 7, 99] {
