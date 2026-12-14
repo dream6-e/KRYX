@@ -395,3 +395,44 @@ fn stripping_a_chunk_keeps_it_running() {
     let got = std::process::Command::new("lua").arg(&f).output().expect("lua");
     assert_eq!(String::from_utf8_lossy(&got.stdout), "5\n");
 }
+
+#[test]
+fn obfuscated_output_is_always_minified() {
+    if !have_tool("lua") || !have_tool("luac") {
+        eprintln!("skipping: lua/luac not available");
+        return;
+    }
+    let src = "local t = {1, 2, 3}\n-- a comment that must not survive\n\
+               local function sum(a) local s = 0 for i = 1, #a do s = s + a[i] end return s end\n\
+               print(sum(t), #t)\n";
+    let proto = match compile(src) {
+        Some(p) => p,
+        None => return,
+    };
+    let res = Obfuscator::new(ObfuscationSettings::default(), 7)
+        .run_chunk(&proto)
+        .unwrap();
+
+    // one line, no comments, no blank lines — this is the last stage of every
+    // obfuscation, not an optional extra
+    assert!(!res.lua.contains('\n'), "obfuscated output is not one line");
+    assert!(!res.lua.contains("--"), "a comment survived the last stage");
+    assert!(res.stats.lua_before_minify > res.stats.lua_after_minify);
+    assert_eq!(res.lua.len(), res.stats.lua_after_minify);
+
+    // and it still runs
+    assert_eq!(run(&res.lua).expect("run obfuscated"), "6\t3\n");
+}
+
+#[test]
+fn disabling_the_last_stage_keeps_the_watermark() {
+    let proto = match compile("print(1)") {
+        Some(p) => p,
+        None => return,
+    };
+    let mut opts = Obfuscator::new(ObfuscationSettings::default(), 7);
+    opts.minify_output = false;
+    let res = opts.run_chunk(&proto).unwrap();
+    assert!(res.lua.contains("IronBrew:tm:"));
+    assert!(res.lua.contains('\n'));
+}

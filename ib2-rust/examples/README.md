@@ -3,9 +3,9 @@
 | 文件 | 内容 |
 |---|---|
 | `demo.lua` | 源码：闭包计数器、变长参数、方法链、带洞的表 |
-| `demo.obfuscated.lua` | 用 `ib2 obfuscate examples/demo.lua --seed 7` 生成 |
+| `demo.obfuscated.lua` | 用 `ib2 obfuscate examples/demo.lua --seed 7` 生成（14,855 B，单行，已过 minify） |
 | `demo_cflow.lua` | 同上，另包在 `IB_MAX_CFLOW_START/END` 之间（触发 TestSpam + Bounce） |
-| `demo_cflow.obfuscated.lua` | 用 `ib2 obfuscate examples/demo_cflow.lua --seed 7` 生成 |
+| `demo_cflow.obfuscated.lua` | 用 `ib2 obfuscate examples/demo_cflow.lua --seed 7` 生成（15,008 B，单行） |
 
 复现：
 

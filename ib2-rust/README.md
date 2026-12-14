@@ -33,6 +33,7 @@ source.lua ──luac5.1──▶ Lua 5.1 chunk ──▶ Proto ──▶ 控制
         ──▶ 虚拟 opcode 规划 (IsUsed → 变异 → 洗牌 → VIndex)
         ──▶ 操作数改写 (Mutate) ──▶ IronBrew 字节流 ──▶ pack7+字母表压缩
         ──▶ 生成 Lua：VMP1 + 反序列化器 + 二分派发树 + VMP2/VMP3
+        ──▶ minify（最后一步：死代码/1-2 字母改名/单行）
 ```
 
 上游 `Generator.GenerateVM` 的顺序被逐条保留（`src/vmgen.rs` 顶部有注释）。
@@ -52,11 +53,24 @@ source.lua ──luac5.1──▶ Lua 5.1 chunk ──▶ Proto ──▶ 控制
 | `src/compress.rs` | （替换 LZW） | Rust 侧 7-bit 打包 + 126 符号字母表，附带 Lua 解压器 |
 | `src/vmgen.rs` | `Generator.cs` | 虚拟 opcode 规划 + VM 文本生成 |
 | `src/vmstrings.rs` | `VMStrings.cs` | Lua 侧 VM 模板 |
+| `src/minify/` | `luasrcdiet --maximum` | 流水线最后一步：死代码、1-2 字母改名、单行（见下） |
 | `src/obfuscator.rs` | `IB2.cs` | 整条流水线 |
 
-## 源码压缩器（`minify`）
+## 源码压缩器（`minify`，混淆的最后一步）
 
-独立的纯 Rust 模块 `src/minify/`，不依赖 luac、不调用任何外部程序：
+`obfuscate` / `chunk` 生成的 Lua **一定**会走一遍它（对应上游流水线最后的 `luasrcdiet --maximum`，这里是进程内的 Rust 实现）：
+
+```
+19760 -> 14855 bytes after minify      # demo.lua，--seed 7
+```
+
+`--no-minify` 是唯一的关闭开关，只为调试方便（也会保留 watermark 注释 —— 水印是 Lua 注释，正常路径下会被这条流水线去掉）。
+
+它本身是独立的纯 Rust 模块 `src/minify/`（不依赖 luac、不调用任何外部程序），也能单独用：
+
+```bash
+target/release/ib2 minify input.lua output.lua --verbose
+```
 
 | 文件 | 作用 |
 |---|---|
@@ -104,7 +118,8 @@ source.lua ──luac5.1──▶ Lua 5.1 chunk ──▶ Proto ──▶ 控制
 8. **`NEWTABLE` 预分配数组部分** —— 上游写 `{}`，`#{1,nil,3,4,nil,6}` 从 6 变成 6/4 不定的错值。这里按 `fb2int(B)` 预分配（先填非 nil 再清空，让 `sizearray` 落在正确位置）。
 9. **`SETLIST` 写回顺序** —— 上游用 `table.insert` 追加，既忽略 `C` 里的块号又把空洞吞掉；这里按 Lua 语义倒序写入 `T[(C-1)*50 + i]`。
 10. **`OpClosure` 伪指令** —— `CLOSURE` 后面的 upvalue 伪指令（`MOVE`/`GETUPVAL`）不参与变异，否则闭包捕获会被误判成 upvalue 读取。
-11. **`PreserveLineInfo`** —— 上游 `VMP2_LI`/`VMP3_LI` 读 `Chunk[7]`（表里只有 4 项）且引用未定义的 `Const`，本来就不可能工作。这里实现了自己的一版。
+11. **最后一步 `minify`** —— 上游用外部 `luasrcdiet --maximum`；这里换成进程内的 `src/minify/`，且**无条件执行**（`--no-minify` 仅用于调试）。水印 `--[[ IronBrew:tm: ... ]]` 是注释，因此正常路径下不再出现在输出里。
+12. **`PreserveLineInfo`** —— 上游 `VMP2_LI`/`VMP3_LI` 读 `Chunk[7]`（表里只有 4 项）且引用未定义的 `Const`，本来就不可能工作。这里实现了自己的一版。
 
 ## 例子
 
@@ -112,8 +127,8 @@ source.lua ──luac5.1──▶ Lua 5.1 chunk ──▶ Proto ──▶ 控制
 
 | 文件 | 说明 |
 |---|---|
-| `demo.lua` → `demo.obfuscated.lua` | 闭包计数器、变长参数、方法链、带洞的表；747 B → 19,760 B |
-| `demo_cflow.lua` → `demo_cflow.obfuscated.lua` | 同一个程序包在 `IB_MAX_CFLOW_START/END` 之间，触发 TestSpam + Bounce；961 B → 20,141 B |
+| `demo.lua` → `demo.obfuscated.lua` | 闭包计数器、变长参数、方法链、带洞的表；747 B → 14,855 B（单行） |
+| `demo_cflow.lua` → `demo_cflow.obfuscated.lua` | 同一个程序包在 `IB_MAX_CFLOW_START/END` 之间，触发 TestSpam + Bounce；961 B → 15,008 B（单行） |
 
 两个都能直接用 `lua examples/demo.obfuscated.lua` 跑，输出与未混淆版本逐字一致。
 
@@ -126,9 +141,8 @@ cargo test --release
 - `compress`：`pack7` 全部长度、256 值循环、高熵数据、指令流往返
 - `rng`：对齐 real .NET `Random` 的 knockout 序列
 - `lua`：Lua 字面量转义的前缀无关性
-- `tests/end_to_end.rs`：14 组程序（闭包/多级 upvalue/变长参数/比较/带洞的表/数值 for/泛型 for/方法调用/多返回值/字符串/repeat+while）逐个编译→混淆→在 Lua 5.1 下比对 stdout；另有确定性、可解析性、以及控制流标记的专项回归（4 个种子，验证 TestSpam 不会把程序改坏）
-
-- `minify`：37 个单元测试（词法/作用域/死存储/排版）+ 5 个端到端测试（逐例比对 stdout，名字必须是 1-2 字母，压缩后的 chunk 仍可运行）
+- `tests/end_to_end.rs`：17 组程序（闭包/多级 upvalue/变长参数/比较/带洞的表/数值 for/泛型 for/方法调用/多返回值/字符串/repeat+while）逐个编译→混淆→在 Lua 5.1 下比对 stdout；另有确定性、可解析性、控制流标记（4 个种子）、以及“混淆输出必须是单行、无注释且仍能跑”的专项回归（`obfuscated_output_is_always_minified`）
+- `minify`：39 个单元测试（词法/作用域/死存储/排版）+ 5 个端到端测试（逐例比对 stdout，名字必须是 1-2 字母，压缩后的 chunk 仍可运行）
 
 `tools/compare-tests.sh <dir>` 对整目录做同样的比对。在 IronBrew 自带的 `Tests/` 上（排除文档里说明过的 6 个非有效 oracle 用例）：
 

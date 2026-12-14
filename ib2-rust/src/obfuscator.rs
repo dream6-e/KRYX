@@ -13,12 +13,18 @@
 //! and the bytecode stream is compressed and embedded. The compression is the
 //! Rust module (`compress.rs`) rather than the Lua-side LZW decoder, and the
 //! byte stream is no longer XOR-ed.
+//!
+//! The last stage upstream runs is `luasrcdiet --maximum` over the generated
+//! Lua. This port replaces that external step with the in-tree compressor
+//! (`minify.rs`): every obfuscated file that leaves `run_chunk` has been
+//! through it, which is why the watermark — a Lua comment — is gone.
 
 use crate::cflow;
 use crate::chunk::Proto;
 use crate::compress;
 use crate::context::ObfuscationContext;
 use crate::ir::Module;
+use crate::minify;
 use crate::rng::DotNetRandom;
 use crate::serializer::Serializer;
 use crate::settings::ObfuscationSettings;
@@ -30,6 +36,11 @@ pub struct Obfuscator {
     pub seed: i32,
     pub cflow: cflow::Opts,
     pub verbose: bool,
+    /// Run the final `minify` pass (on by default; `--no-minify` turns it off
+    /// for debugging, which is also the only way to keep the watermark).
+    pub minify_output: bool,
+    /// Options for that pass.
+    pub minify: minify::Options,
 }
 
 impl Default for Obfuscator {
@@ -39,6 +50,8 @@ impl Default for Obfuscator {
             seed: 0,
             cflow: cflow::Opts::default(),
             verbose: false,
+            minify_output: true,
+            minify: minify::Options::default(),
         }
     }
 }
@@ -53,6 +66,10 @@ pub struct Stats {
     pub packed_bytes: usize,
     pub compressed: bool,
     pub cflow: cflow::Stats,
+    /// Bytes of generated Lua put into the minifier.
+    pub lua_before_minify: usize,
+    /// Bytes of one-line Lua that came out of it.
+    pub lua_after_minify: usize,
 }
 
 pub struct ObfuscateResult {
@@ -145,6 +162,19 @@ impl Obfuscator {
             &mut rng,
         );
         lua.push_str(WATERMARK);
+
+        // --- final stage: compress the generated Lua -------------------------
+        // Upstream calls `luasrcdiet --maximum` here. This is the same idea
+        // done in-process, and it is unconditional: every file this function
+        // returns has been through it.
+        //
+        // The watermark is a Lua *comment*, so it is the one casualty of the
+        // pass: `--no-minify` keeps it, the normal path drops it.
+        stats.lua_before_minify = lua.len();
+        if self.minify_output {
+            lua = minify::minify(&lua, &self.minify)?.text;
+        }
+        stats.lua_after_minify = lua.len();
 
         Ok(ObfuscateResult { lua, stats })
     }

@@ -42,6 +42,8 @@ options:
   --mutations <n>       MaxMutations (default 200)
   --lines               PreserveLineInfo (rejected together with --compress)
   --superoperators      accepted for compatibility; rejected with a note
+  --no-minify           skip the final source-compression pass (keeps the
+                        watermark comment; only useful for debugging)
   --verbose             per-stage statistics
 
 minify options:
@@ -97,6 +99,7 @@ fn main() {
                 opts.settings.super_operators = false;
             }
             "--verbose" => verbose = true,
+            "--no-minify" => opts.minify_output = false,
             "--no-dead" => minify_opts.dead_code = false,
             "--no-rename" => minify_opts.rename = false,
             "--upper" => minify_opts.upper = true,
@@ -277,6 +280,10 @@ fn main() {
                 eprintln!(
                     "cflow: flipped={} bounced={} spammed={} chunks={}",
                     s.cflow.flipped, s.cflow.bounced, s.cflow.spammed, s.cflow.chunks_with_cflow
+                );
+                eprintln!(
+                    "lua: {} -> {} bytes after minify",
+                    s.lua_before_minify, s.lua_after_minify
                 );
                 eprintln!("out: {} bytes", res.lua.len());
             }
