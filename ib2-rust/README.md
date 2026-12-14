@@ -8,6 +8,31 @@
 - payload 先过一层**每轮随机参数的仿射白化**，标识符池**每轮洗牌** —— 消除 `ZZZZ` 重复 token 与 `a b c d` 递增命名这两处结构性痕迹
 - 按你的要求，**XOR 与 LZW 两条路径都没有移植**
 
+## 环境（一条命令）
+
+全新沙箱里没有 Rust，也没有 `lua`/`luac`，而且 `static.rust-lang.org`、`crates.io`、`deb.debian.org`、`lua.org` 全部连不通。能用的只有 npm 和 PyPI，所以仓库自带了一套引导脚本：
+
+```bash
+tools/env/setup.sh              # 装好并打印要 export 的 PATH
+. tools/env/setup.sh --export   # 或者装好并直接改当前 shell 的 PATH
+```
+
+它做的事：
+
+| 需要的东西 | 从哪来 |
+|---|---|
+| `rustc` / `cargo` 1.88.0 | npm 的 `@rustbin/rustc-…` / `-cargo-…` / `-rust-std-…`（预编译，不动 `static.rust-lang.org`），装到 `.toolchains/rust/` |
+| `lua` / `luac` 5.1.5 | `tools/env/vendor/lua-5.1.5/` 里的官方源码，用系统 `gcc` 跑 `make posix`（避开镜像里没有的 readline），装到 `.toolchains/bin/` |
+
+`.toolchains/` 已进 `.gitignore`，两个脚本和 Lua 源码（600 KB）进仓库。`tools/env/bootstrap-rust.sh` 是 IronBrew 包里的原脚本，`setup.sh` 只是给它设好 `OBF_RUST_PREFIX` 再顺手编 Lua。
+
+装完之后：
+
+```bash
+export PATH="$PWD/.toolchains/rust/bin:$PWD/.toolchains/bin:$PATH"
+cargo test --release       # 53 库测试 + 13 端到端
+```
+
 ```bash
 cargo build --release
 
@@ -24,8 +49,8 @@ target/release/ib2 chunk input.luac output.lua
 target/release/ib2 roundtrip input.luac      # 与 luac 逐字节一致
 target/release/ib2 disasm    input.luac      # Lua 5.1 反汇编
 target/release/ib2 map       input.lua       # vindex 映射 + 变异后的指令
-tools/compare-tests.sh /tmp/ib2-ref/Tests    # 原程序 vs 混淆后程序的输出对比
-tools/minify-tests.sh  /tmp/ib2-ref/Tests    # 原程序 vs 压缩后程序的输出对比
+tools/compare-tests.sh tests/corpus          # 原程序 vs 混淆后程序的输出对比
+tools/minify-tests.sh  tests/corpus          # 原程序 vs 压缩后程序的输出对比
 ```
 
 ## 流水线
@@ -58,6 +83,8 @@ source.lua ──luac5.1──▶ Lua 5.1 chunk ──▶ Proto ──▶ 控制
 | `src/vmstrings.rs` | `VMStrings.cs` | Lua 侧 VM 模板 |
 | `src/minify/` | `luasrcdiet --maximum` | 流水线最后一步：死代码、1-2 字母改名、单行（见下） |
 | `src/obfuscator.rs` | `IB2.cs` | 整条流水线 |
+| `tools/env/` | （新增） | 无网沙箱里重建工具链：npm 装 Rust、源码编 Lua 5.1.5 |
+| `tests/corpus/` | `Tests/` | IronBrew 自带的 26 个对照用例，随仓库提供 |
 
 ## 字节串的 base86 变长编码（高熵，字母表每轮随机）
 
