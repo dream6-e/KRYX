@@ -159,7 +159,7 @@ pub fn compress_with(
             crate::rng::shuffle(rng, &mut alphabet.symbols);
             let codes = alphabet.to_codes(data);
             let payload = pack7(&codes);
-            let wh = Whitening::random(rng);
+            let wh = Whitening::from_alphabet(&al.symbols);
             let text = al.encode(&wh.apply(&payload));
             Some(Compressed {
                 code_len: codes.len(),
@@ -288,33 +288,34 @@ end
 /// Lua 5.1 does not have.
 pub fn base86_lua() -> &'static str {
     r#"
-local function unbase86(s,n,tbl,mul,add)
-	-- digit of a character == its position in the row, minus one
-	local idx={}
-	for i=1,86 do idx[Sub(tbl,i,i)]=i-1 end
-	local out={};local j=0;local i=1;local len=#s
-	local groups={2,3,4,5}
+local function unbase86(s,tbl)
+	-- digit of a character == its position in the row, minus one; the same
+	-- pass accumulates the key, so the call needs no numbers at all
+	local idx={}local sum=0
+	for i=1,#tbl do local ch=Sub(tbl,i,i)idx[ch]=i-1 sum=sum+Byte(ch) end
+	local mul=sum%256 if mul%2==0 then mul=mul+1 end
+	local add=sum*7%256
+	local inv=mul for q=1,3 do inv=inv*(2-mul*inv)%256 end
+	-- 5 digits per 4 bytes, 2..4 for the short tail: the byte count follows
+	-- from the digit count, so the caller does not pass it
+	local len=#s local rem=len%5
+	local n=(len-rem)/5*4+(rem>1 and rem-1 or 0)
+	local out={}local j=0 local i=1 local groups={2,3,4,5}
 	while i<=len do
 		local k=(n-j)<4 and (n-j) or 4
 		local klen=groups[k]
 		local v=0
-		for p=i,i+klen-1 do v=v*86+idx[Sub(s,p,p)] end
+		for p=i,i+klen-1 do v=v*#tbl+idx[Sub(s,p,p)] end
 		for b=k-1,0,-1 do out[j+k-b]=Floor(v/2^(8*b))%256 end
-		j=j+k;i=i+klen
+		j=j+k i=i+klen
 	end
-	-- undo the whitening pass: x = inv*(e-add) - e_prev (mod 256). Only the
-	-- payload is whitened, the 126-symbol table travels plain (no mul).
-	if mul then
-		-- modular inverse of an odd number, Newton doubling: i=i*(2-a*i)
-		local inv=mul
-		for q=1,3 do inv=(inv*(2-mul*inv))%256 end
-		local prev=0
-		for q=1,j do
-			local e=out[q]
-			out[q]=(inv*(e-add))%256
-			out[q]=(out[q]-prev)%256
-			prev=e
-		end
+	-- undo the whitening: x = inv*(e-add) - e_prev (mod 256)
+	local prev=0
+	for q=1,j do
+		local e=out[q]
+		out[q]=(inv*(e-add))%256
+		out[q]=(out[q]-prev)%256
+		prev=e
 	end
 	local o={}
 	for q=1,j do o[q]=Char(out[q]) end
@@ -452,6 +453,31 @@ pub struct Whitening {
 }
 
 impl Whitening {
+    /// Derive the key from the alphabet instead of shipping it.
+    ///
+    /// The alphabet is already in the file and already different every run, so
+    /// the two numbers were pure decoration: an attacker who could recognise
+    /// the alphabet could read them off anyway, and anyone else just sees two
+    /// unexplained magic numbers in the output. `sum` is the same arithmetic in
+    /// `base86_lua`, so the two sides cannot drift apart.
+    pub fn from_alphabet(symbols: &[u8]) -> Whitening {
+        let mut sum: u32 = 0;
+        for b in symbols {
+            sum = sum.wrapping_add(*b as u32);
+        }
+        let mut mul = (sum & 0xFF) as u8;
+        if mul % 2 == 0 {
+            mul = mul.wrapping_add(1);
+        }
+        Whitening {
+            mul,
+            add: ((sum.wrapping_mul(7)) & 0xFF) as u8,
+        }
+    }
+
+    /// Only used by the tests: the emitter derives the key from the alphabet
+    /// ([`Whitening::from_alphabet`]), so nothing ships these two numbers.
+    #[cfg(test)]
     pub fn random(rng: &mut DotNetRandom) -> Whitening {
         // odd multiplier => gcd(m, 256) == 1 => invertible mod 256
         let mut mul = rng.next(256) as u8;
@@ -723,6 +749,40 @@ mod base86_tests {
             text.push(s);
         }
         assert_ne!(text[0], text[1], "different seeds must differ");
+    }
+
+    #[test]
+    fn the_key_comes_from_the_alphabet() {
+        // whichever alphabet is drawn, Rust and the Lua template must agree: the
+        // Lua side sums the same bytes with the same wrapping arithmetic
+        for seed in [1, 2, 7, 99] {
+            let mut rng = DotNetRandom::new(seed);
+            let al = Base86::random(&mut rng);
+            let wh = Whitening::from_alphabet(&al.symbols);
+            let sum: u32 = al.symbols.iter().fold(0u32, |a, b| a.wrapping_add(*b as u32));
+            assert_eq!(wh.mul % 2, 1, "multiplier must be odd (invertible)");
+            assert_eq!(wh.mul, {
+                let m = (sum & 0xFF) as u8;
+                if m % 2 == 0 { m.wrapping_add(1) } else { m }
+            });
+            assert_eq!(wh.add, ((sum.wrapping_mul(7)) & 0xFF) as u8);
+        }
+    }
+
+    #[test]
+    fn the_emitted_call_needs_no_byte_counts() {
+        // the payload length follows from the digit count: 5 digits -> 4 bytes,
+        // and a tail of 2..4 digits -> 1..3 bytes
+        assert_eq!(digits_for(4), 5);
+        for n in 0..400usize {
+            let full = n / 4;
+            let rem = n % 4;
+            let digits = full * 5 + if rem > 0 { digits_for(rem) } else { 0 };
+            // this is the arithmetic the Lua template performs
+            let r = digits % 5;
+            let back = (digits - r) / 5 * 4 + if r > 1 { r - 1 } else { 0 };
+            assert_eq!(back, n, "n={n} digits={digits}");
+        }
     }
 
     #[test]

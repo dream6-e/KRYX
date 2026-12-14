@@ -100,12 +100,21 @@ x[i] = m⁻¹ * (e[i] - a) - e[i-1] (mod 256)
 
 所以混淆器在最后一步的 minify 里打开 `shuffle_names`：名字池仍在**每个长度档内**洗牌（26 个单字母先全部用完，再用双字母），因此**体积一字节不涨**，但 `local j=string.byte;local w=string.char;local r=string.sub;…` 这样的顺序没有任何规律可循。这是 `--seed` 控制的，所以仍然可复现。
 
-输出形态（`--verbose` 会打印 `base86: N chars, alphabet …`）：
+### 输出里不留“魔法数字”
+
+第一版还在调用里带了四个数：payload 字节数、126 符号表长度、白化的 `m` 和 `a`。
+
+- **字节数可以反推**：4 字节写成 5 个符号，尾部短组 2/3/4 个符号就是 1/2/3 字节，所以 `5k+尾(2..4) → 4k+尾−1`。解码器自己算。
+- **白化参数可以反推**：字母表本来就在文件里，`m`、`a` 由它派生（`m = Σ字节 mod 256`，偶数则 +1 保证可逆；`a = 7Σ mod 256`），Rust 和 Lua 两侧同一套算术。原来那两个数既暴露了参数、又只是噪音。
+
+于是调用干净到只剩两段字符串和一个 `code_len`（`inflate` 必须知道解出多少个 7-bit 码，这个数确实无法从长度推出）：
 
 ```lua
-local ByteString=inflate(unbase86('<1274 个符号>',1019,'<86 符号字母表>',m,a),<code_len>,
-                         unbase86('<158 个符号>',126,'<同一份字母表>'));
+local ByteString=inflate(unbase86('<payload 符号>','<86 符号字母表>'),<code_len>,
+                         unbase86('<表符号>','<同一份字母表>'));
 ```
+
+顺带的好处：压缩表也一起白化了（以前它是明文），`demo.lua` 那一处从 `ZZC4vH9…00…&&` 变成没有重复结构的 Base86 文本。
 
 `--seed` 不指定时每次运行都会取一个新的随机种子（上游是 `new Random()`）；给了具体数字则逐字节可复现。体积（`demo.lua`，`--seed 7`）：raw 1164 B → payload 1019 B → base86 文本 1274 字符 → 最终 **13,202 B** 单行（白化与洗牌都不增加字节，比这之前的 12,984 B 多出来的 218 B 是名字洗牌后无法避免的机器码形态差异，仍比未接 base86 时的 14,855 B 小 11%）。
 
@@ -190,10 +199,10 @@ target/release/ib2 minify input.lua output.lua --verbose
 ## 验证
 
 ```
-cargo test --release   # 51 个库测试 + 13 个端到端
+cargo test --release   # 53 个库测试 + 13 个端到端
 ```
 
-- `compress`：`pack7` 全部长度、256 值循环、高熵数据、指令流往返；`base86` 9 个单元测试（字符集可打印且互异、0..300 字节全长度往返、字母表随种子变化、digit 计数、白化对全部 128 个奇数乘法器可逆、白化确实消灭补位零、表顺序随种子重排）
+- `compress`：`pack7` 全部长度、256 值循环、高熵数据、指令流往返；`base86` 11 个单元测试（字符集可打印且互异、0..300 字节全长度往返、字母表随种子变化、digit 计数、白化对全部 128 个奇数乘法器可逆、白化确实消灭补位零、表顺序随种子重排、密钥由字母表派生、字节数可从符号数反推）
 - `rng`：对齐 real .NET `Random` 的 knockout 序列
 - `lua`：Lua 字面量转义的前缀无关性
 - `tests/end_to_end.rs`：17 组程序（闭包/多级 upvalue/变长参数/比较/带洞的表/数值 for/泛型 for/方法调用/多返回值/字符串/repeat+while）逐个编译→混淆→在 Lua 5.1 下比对 stdout；另有确定性、可解析性、控制流标记（4 个种子）、以及“混淆输出必须是单行、无注释且仍能跑”的专项回归（`obfuscated_output_is_always_minified`）、“输出纯 ASCII 零转义、字母表 86 个且不重复”（`bytecode_payload_is_printable_and_escape_free`）和“换种子必然换字母表”（`base86_alphabet_changes_with_the_seed`）

@@ -148,23 +148,22 @@ impl Obfuscator {
                             // alphabet travel as base-86 text (the same decoder
                             // handles both), so the file is printable and
                             // escape free.
-                            let inner = al.encode(&c.alphabet.symbols);
+                            // The whitening key is derived from the alphabet
+                            // (in Lua too), and both byte counts follow from
+                            // the digit counts, so the call carries nothing but
+                            // the two strings and the code count the inflater
+                            // genuinely needs.
+                            let inner = al.encode(&wh.apply(&c.alphabet.symbols));
                             let al_text: String =
                                 al.symbols.iter().map(|b| *b as char).collect();
-                            // the table travels plain; only the payload is
-                            // whitened, so it is the only call with mul/add
                             format!(
-                                "{}{}\nlocal ByteString=inflate(unbase86('{}',{},'{}',{},{}),{},unbase86('{}',{},'{}'));",
+                                "{}{}\nlocal ByteString=inflate(unbase86('{}','{}'),{},unbase86('{}','{}'));",
                                 compress::base86_lua(),
                                 inflate_runtime(),
                                 text,
-                                c.payload.len(),
                                 al_text,
-                                wh.mul,
-                                wh.add,
                                 c.code_len,
                                 inner,
-                                c.alphabet.symbols.len(),
                                 al_text
                             )
                         }
