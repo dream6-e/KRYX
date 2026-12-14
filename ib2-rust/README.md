@@ -4,6 +4,7 @@
 
 - 不依赖 .NET / LuaJIT / luasrcdiet
 - 字节码压缩是**内嵌在混淆器里的 Rust 模块**（`src/compress.rs`），不再是原来那套 Lua 侧 LZW
+- 压缩结果再套一层 **base86 变长编码**，输出纯可打印字符、零转义，且 86 个符号的字母表**每轮混淆随机生成**
 - 按你的要求，**XOR 与 LZW 两条路径都没有移植**
 
 ```bash
@@ -32,6 +33,7 @@ tools/minify-tests.sh  /tmp/ib2-ref/Tests    # 原程序 vs 压缩后程序的�
 source.lua ──luac5.1──▶ Lua 5.1 chunk ──▶ Proto ──▶ 控制流 (TestFlip/Bounce/TestSpam)
         ──▶ 虚拟 opcode 规划 (IsUsed → 变异 → 洗牌 → VIndex)
         ──▶ 操作数改写 (Mutate) ──▶ IronBrew 字节流 ──▶ pack7+字母表压缩
+        ──▶ base86 变长编码（字母表每轮随机）
         ──▶ 生成 Lua：VMP1 + 反序列化器 + 二分派发树 + VMP2/VMP3
         ──▶ minify（最后一步：死代码/1-2 字母改名/单行）
 ```
@@ -50,18 +52,37 @@ source.lua ──luac5.1──▶ Lua 5.1 chunk ──▶ Proto ──▶ 控制
 | `src/context.rs` | `ObfuscationContext.cs` | 打乱的 chunk/instruction 步骤、常量类型置换 |
 | `src/rng.rs` | `System.Random` | .NET 兼容随机数（含 knockout 向量测试） |
 | `src/serializer.rs` | `Bytecode Library/Bytecode/Serializer.cs` | IronBrew 字节流，去掉了 XOR |
-| `src/compress.rs` | （替换 LZW） | Rust 侧 7-bit 打包 + 126 符号字母表，附带 Lua 解压器 |
+| `src/compress.rs` | （替换 LZW） | Rust 侧 7-bit 打包 + 126 符号字母表，外层 base86 编码，附带 Lua 解压器 |
 | `src/vmgen.rs` | `Generator.cs` | 虚拟 opcode 规划 + VM 文本生成 |
 | `src/vmstrings.rs` | `VMStrings.cs` | Lua 侧 VM 模板 |
 | `src/minify/` | `luasrcdiet --maximum` | 流水线最后一步：死代码、1-2 字母改名、单行（见下） |
 | `src/obfuscator.rs` | `IB2.cs` | 整条流水线 |
+
+## 字节串的 base86 变长编码（字母表每轮随机）
+
+压缩后的 payload（pack7 的字节流）在写进 Lua 之前再套上一层 86 进制编码：
+
+- 字母池 86 个符号：`0-9` `a-z` `A-Z` 加 24 个标点 `!#%&()*+,-./:;<=>?[]_{|}`，全部可打印，且不含 `\`、`"`、`'` —— 所以字符串常量里**一个转义序列都不需要**（旧写法每个二进制字节要占 4 个字符的 `\ddd`）。
+- 变长分组：4 字节 → 5 个符号，3 → 4、2 → 3、1 → 2（取满足 `86^k >= 256^n` 的最小 k）。`86^5 > 2^32`，所以每组自描述、不需要 padding，尾部短组也不会污染。
+- **字母表每轮混淆重新随机**：86 个符号的位置由混淆器的 RNG 打乱，种子不同就完全不同；不解码表就还原不出 payload。字母表本身原样内嵌在调用里。
+- 127 符号的压缩字母表也走同一层（`unbase86(…,126,字母表)`），所以整个 Lua 文件是纯 ASCII、零转义。
+- 只有“包起来反而更大”的极小输入才回退到裸字节流（比较的是真实字符串字面量开销：base86 文本 + 字母表 vs 逐字节转义）。
+
+输出形态（`--verbose` 会打印 `base86: N chars, alphabet …`）：
+
+```lua
+local ByteString=inflate(unbase86('<1274 个符号>',1019,'<86 符号字母表>'),<code_len>,
+                         unbase86('<158 个符号>',126,'<同一份字母表>'));
+```
+
+`--seed` 不指定时每次运行都会取一个新的随机种子（上游是 `new Random()`）；给了具体数字则逐字节可复现。体积（`demo.lua`，`--seed 7`）：raw 1164 B → payload 1019 B → base86 文本 1274 字符 → 最终 **12,984 B** 单行。
 
 ## 源码压缩器（`minify`，混淆的最后一步）
 
 `obfuscate` / `chunk` 生成的 Lua **一定**会走一遍它（对应上游流水线最后的 `luasrcdiet --maximum`，这里是进程内的 Rust 实现）：
 
 ```
-19760 -> 14855 bytes after minify      # demo.lua，--seed 7
+17979 -> 12984 bytes after minify      # demo.lua，--seed 7
 ```
 
 `--no-minify` 是唯一的关闭开关，只为调试方便（也会保留 watermark 注释 —— 水印是 Lua 注释，正常路径下会被这条流水线去掉）。
@@ -99,17 +120,18 @@ target/release/ib2 minify input.lua output.lua --verbose
 
 要求是"用 Rust 的压缩器，直接作为模块内嵌"。约束是输出必须能在**裸 Lua 5.1** 上自解压（没有 FFI、没有 `require`、没有位运算库）。
 
-两级：
+三级：
 
 1. **字母表重映射** —— 统计字节频率，取最高频的 126 个值映射到码 `0..125`，码 `126` 是转义前缀（`126, hi, lo`）。于是所有码都 `< 128`。126 字节的字母表以一段 Lua 字符串常量下发。
 2. **7-bit 打包** —— 8 个码（8×7=56 bit）打成 7 字节。
+3. **base86 变长编码** —— 打包结果按 4 字节 → 5 个可打印符号写出，字母表每轮随机（见上一节）。
 
-`pack7`/`unpack7`/`Alphabet` 都是普通 Rust 代码，Lua 侧只有一个固定的 20 行解压器。Lua 5.1 的 double 只有 53 位尾数，所以解压时把 56 位拆成两个 ≤28 位的字（这也是第一版 `2^28` 溢出的修正）。
+`pack7`/`unpack7`/`Alphabet`/`Base86` 都是普通 Rust 代码，Lua 侧只有两个固定的解码函数。Lua 5.1 的 double 只有 53 位尾数，所以解压时把 56 位拆成两个 ≤28 位的字（这也是第一版 `2^28` 溢出的修正）。
 
 ## 与上游的偏差（全部有意为之）
 
 1. **XOR 移除** —— 不实现 `PrimaryXorKey` 对字节流的异或，`XOR_KEY` 占位符替换为 `0`，Lua 模板因此保持与上游一致而该环节消失。
-2. **LZW 移除** —— 换成本仓库的 `compress.rs`。
+2. **LZW 移除** —— 换成本仓库的 `compress.rs`，并在其上加一层 base86 变长编码（字母表每轮随机，输出零转义）。
 3. **SuperOperator 未实现** —— `--superoperators` 相关选项在 CLI 里直接拒绝并给出原因：上游的折叠 pass 需要完整复刻 `FoldAdditionalSuperOperators` 的 80/10 窗口回溯，半实现会产出"看起来能跑"的错误代码。它只影响体积，不影响语义。
 4. **`TestSpam` 的控制流保证** —— 上游把垃圾跳转指向 `Instructions[Random.Next(0, i-2)]`，而那些跳转**是可达的**（Lua 5.1 的比较指令在条件与 `A` 不符时会跳过下一条，于是 `cmp; JMP correct; JMP junk` 里的 `JMP junk` 真会执行），这也是原版偶尔产出"靠运气才能跑"的字节码、以及 `Random.Next(0, n)` 在 `n<=0` 时直接抛异常的原因。这里保留克隆/递归增长的形状，但改为显式 `JMP true_target` / `JMP fall_through` 终止，垃圾放在终止之后，永不执行。
 5. **Inlining 未实现** —— `IB_INLINING_START` 需要 `Chunk.Rebase`（按 opcode 分类重写整段寄存器），同上，宁可不做也不做错。
@@ -127,21 +149,21 @@ target/release/ib2 minify input.lua output.lua --verbose
 
 | 文件 | 说明 |
 |---|---|
-| `demo.lua` → `demo.obfuscated.lua` | 闭包计数器、变长参数、方法链、带洞的表；747 B → 14,855 B（单行） |
-| `demo_cflow.lua` → `demo_cflow.obfuscated.lua` | 同一个程序包在 `IB_MAX_CFLOW_START/END` 之间，触发 TestSpam + Bounce；961 B → 15,008 B（单行） |
+| `demo.lua` → `demo.obfuscated.lua` | 闭包计数器、变长参数、方法链、带洞的表；747 B → 12,984 B（单行、零转义） |
+| `demo_cflow.lua` → `demo_cflow.obfuscated.lua` | 同一个程序包在 `IB_MAX_CFLOW_START/END` 之间，触发 TestSpam + Bounce；961 B → 12,244 B（单行、零转义） |
 
 两个都能直接用 `lua examples/demo.obfuscated.lua` 跑，输出与未混淆版本逐字一致。
 
 ## 验证
 
 ```
-cargo test --release
+cargo test --release   # 45 个库测试 + 13 个端到端
 ```
 
-- `compress`：`pack7` 全部长度、256 值循环、高熵数据、指令流往返
+- `compress`：`pack7` 全部长度、256 值循环、高熵数据、指令流往返；`base86` 6 个单元测试（字符集可打印且互异、0..300 字节全长度往返、字母表随种子变化、digit 计数）
 - `rng`：对齐 real .NET `Random` 的 knockout 序列
 - `lua`：Lua 字面量转义的前缀无关性
-- `tests/end_to_end.rs`：17 组程序（闭包/多级 upvalue/变长参数/比较/带洞的表/数值 for/泛型 for/方法调用/多返回值/字符串/repeat+while）逐个编译→混淆→在 Lua 5.1 下比对 stdout；另有确定性、可解析性、控制流标记（4 个种子）、以及“混淆输出必须是单行、无注释且仍能跑”的专项回归（`obfuscated_output_is_always_minified`）
+- `tests/end_to_end.rs`：17 组程序（闭包/多级 upvalue/变长参数/比较/带洞的表/数值 for/泛型 for/方法调用/多返回值/字符串/repeat+while）逐个编译→混淆→在 Lua 5.1 下比对 stdout；另有确定性、可解析性、控制流标记（4 个种子）、以及“混淆输出必须是单行、无注释且仍能跑”的专项回归（`obfuscated_output_is_always_minified`）、“输出纯 ASCII 零转义、字母表 86 个且不重复”（`bytecode_payload_is_printable_and_escape_free`）和“换种子必然换字母表”（`base86_alphabet_changes_with_the_seed`）
 - `minify`：39 个单元测试（词法/作用域/死存储/排版）+ 5 个端到端测试（逐例比对 stdout，名字必须是 1-2 字母，压缩后的 chunk 仍可运行）
 
 `tools/compare-tests.sh <dir>` 对整目录做同样的比对。在 IronBrew 自带的 `Tests/` 上（排除文档里说明过的 6 个非有效 oracle 用例）：
@@ -156,4 +178,4 @@ cargo test --release
 - 错误回溯不再是原始行号，而是 VM 内部位置（上游也是如此）。
 - `minify` 的输出只有一行，所以运行时错误的行号必然是 1（`error()` 的文本不受影响）。`--chunk-out` 出来的 chunk 里每条指令仍带原行号。
 - `minify` 只压源码，不做字符串加密/常量池重排；那些是混淆器（`obfuscate`）的事。
-- 逐字节对齐上游输出不可能：上游有 14 处未播种的 `new Random()`。本移植用 `--seed` 保证自身可重现。
+- 逐字节对齐上游输出不可能：上游有 14 处未播种的 `new Random()`。本移植在不给 `--seed` 时也每次取一个新种子（和上游一样每次都不同），给数字则完全可重现 —— 差分测试都带 `--seed`。

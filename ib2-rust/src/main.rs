@@ -32,7 +32,8 @@ fn usage() -> ! {
                                               optional layout, one single line
 
 options:
-  --seed <i32>          dotnet-Random seed (default 0)
+  --seed <i32>          dotnet-Random seed (default: a fresh random one per
+                        run; pass a number for byte-identical output)
   --no-cflow            disable control flow
   --no-compress         embed the bytecode stream verbatim (no inflater)
   --no-mutate           disable OpMutated
@@ -58,6 +59,24 @@ minify options:
     std::process::exit(2)
 }
 
+/// `System.Random()` with no seed — a per-run nonce for the seed itself.
+fn fresh_seed() -> i32 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    // Mix in the address of a fresh allocation so two runs that land in the
+    // same nano-tick still differ.
+    let boxed = Box::new(0u8);
+    let addr = &*boxed as *const u8 as u64;
+    let mut x = nanos ^ addr.rotate_left(32) ^ (std::process::id() as u64).rotate_left(17);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    (x as u32 & 0x7fff_ffff) as i32
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
@@ -69,6 +88,11 @@ fn main() {
     let mut verbose = false;
     let mut minify_opts = ib2::minify::Options::default();
     let mut chunk_out: Option<String> = None;
+    // Upstream calls `new Random()`, so every run is different. This port
+    // stays reproducible when the user names a seed, and picks a fresh one
+    // when they do not — which is what makes the base86 alphabet, the name
+    // pool order and the junk targets change from run to run.
+    let mut seed: Option<i32> = None;
 
     let mut i = 2;
     while i < args.len() {
@@ -76,7 +100,7 @@ fn main() {
         match a {
             "--seed" => {
                 i += 1;
-                opts.seed = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+                seed = Some(args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0));
             }
             "--mutations" => {
                 i += 1;
@@ -115,6 +139,11 @@ fn main() {
             other => positional.push(other.to_string()),
         }
         i += 1;
+    }
+
+    opts.seed = seed.unwrap_or_else(fresh_seed);
+    if verbose {
+        eprintln!("seed: {}", opts.seed);
     }
 
     match cmd.as_str() {
@@ -277,6 +306,12 @@ fn main() {
                     s.packed_bytes,
                     s.compressed
                 );
+                if s.base86 {
+                    eprintln!(
+                        "base86: {} chars, alphabet {}",
+                        s.base86_bytes, s.base86_alphabet
+                    );
+                }
                 eprintln!(
                     "cflow: flipped={} bounced={} spammed={} chunks={}",
                     s.cflow.flipped, s.cflow.bounced, s.cflow.spammed, s.cflow.chunks_with_cflow

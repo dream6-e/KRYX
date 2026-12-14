@@ -26,6 +26,8 @@
 //! algorithm appears in the output as generated source, unlike IronBrew's
 //! inlined `decompress` string.
 
+use crate::rng::DotNetRandom;
+
 /// Code points above this are the escape marker.
 pub const ESC: u8 = 126;
 /// Number of bytes that get a direct code.
@@ -111,29 +113,74 @@ pub struct Compressed {
     pub payload: Vec<u8>,
     /// number of stage-A codes (so the inflater knows when to stop)
     pub code_len: usize,
+    /// The payload as a base-86 string, plus the 86-symbol alphabet it was
+    /// written with. `None` when the base-86 form would be longer than the
+    /// escaped bytes it replaces.
+    pub base86: Option<(Base86, String)>,
 }
 
 /// Compress `data`; `None` if the result would not be smaller than embedding
 /// the stream verbatim (then the caller should store it raw).
 pub fn compress(data: &[u8]) -> Option<Compressed> {
+    compress_with(data, None)
+}
+
+/// `base86` is the alphabet for the outer layer. A fresh random one is what
+/// makes every obfuscated file look different; passing an existing one keeps
+/// the encoder usable from tests without an RNG.
+pub fn compress_with(
+    data: &[u8],
+    base86: Option<&mut DotNetRandom>,
+) -> Option<Compressed> {
     let alphabet = Alphabet::train(data);
     let codes = alphabet.to_codes(data);
     let payload = pack7(&codes);
-    // Rough cost model: the payload plus the 126-byte table, both escaped
-    // into a Lua literal, versus the raw stream escaped the same way.
-    // Cost model: what each form costs inside a Lua string literal. Packed
-    // bytes are mostly binary and cost 4 chars each, raw bytes are either
-    // printable (1 char) or 4 — so compare *escaped* sizes, plus the table.
-    let packed_cost: usize = payload.iter().map(|b| escape_len(*b)).sum::<usize>() + ALPHABET_LEN * 4;
+    // What each form costs as a Lua string literal, so small inputs can still
+    // fall back to the raw stream: the base-86 text plus its alphabet and the
+    // inner 126-symbol table (also base-86, see `obfuscator`), versus the raw
+    // bytes escaped one by one.
     let raw_cost: usize = data.iter().map(|b| escape_len(*b)).sum::<usize>();
-    if packed_cost >= raw_cost {
-        return None;
+    let base86_cost = |packed: &[u8]| -> usize {
+        let full = packed.len() / 4;
+        let rem = packed.len() % 4;
+        let digits = full * 5 + if rem > 0 { digits_for(rem) } else { 0 };
+        digits + RADIX as usize + alphabet_text_len()
+    };
+    match base86 {
+        Some(rng) => {
+            let al = Base86::random(rng);
+            if base86_cost(&payload) >= raw_cost {
+                return None;
+            }
+            let text = al.encode(&payload);
+            Some(Compressed {
+                code_len: codes.len(),
+                alphabet,
+                payload,
+                base86: Some((al, text)),
+            })
+        }
+        None => {
+            // the plain packed form: escaped bytes plus the escaped table
+            let packed_cost = payload.iter().map(|b| escape_len(*b)).sum::<usize>()
+                + ALPHABET_LEN * 4;
+            if packed_cost >= raw_cost {
+                return None;
+            }
+            Some(Compressed {
+                code_len: codes.len(),
+                alphabet,
+                payload,
+                base86: None,
+            })
+        }
     }
-    Some(Compressed {
-        code_len: codes.len(),
-        alphabet,
-        payload,
-    })
+}
+
+/// The 126-symbol table travels as base-86 digits too, so its in-file cost is
+/// `ALPHABET_LEN` bytes at 5 digits per 4 bytes, not 4 chars per byte.
+fn alphabet_text_len() -> usize {
+    (ALPHABET_LEN / 4) * 5 + digits_for(ALPHABET_LEN % 4)
 }
 
 fn escape_len(b: u8) -> usize {
@@ -226,6 +273,32 @@ end
 "#
 }
 
+/// Lua source for the base-86 layer, parameterised by the alphabet row.
+///
+/// The row is turned into a `character -> digit` table once, so the inner loop
+/// is a single table lookup plus a multiply — no bit operations, which bare
+/// Lua 5.1 does not have.
+pub fn base86_lua() -> &'static str {
+    r#"
+local function unbase86(s,n,tbl)
+	-- digit of a character == its position in the row, minus one
+	local idx={}
+	for i=1,86 do idx[Sub(tbl,i,i)]=i-1 end
+	local out={};local j=0;local i=1;local len=#s
+	local groups={2,3,4,5}
+	while i<=len do
+		local k=(n-j)<4 and (n-j) or 4
+		local klen=groups[k]
+		local v=0
+		for p=i,i+klen-1 do v=v*86+idx[Sub(s,p,p)] end
+		for b=k-1,0,-1 do out[j+k-b]=Char(Floor(v/2^(8*b))%256) end
+		j=j+k;i=i+klen
+	end
+	return Concat(out)
+end
+"#
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +316,7 @@ mod tests {
             alphabet,
             payload: packed,
             code_len: codes.len(),
+            base86: None,
         }
     }
 
@@ -305,5 +379,197 @@ mod tests {
         // and on a *high entropy* stream no compression is claimed
         let noise: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
         assert!(compress(&noise).is_none() || compress(&noise).unwrap().payload.len() > 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Base-86 layer: the packed byte stream as one long printable string.
+// ---------------------------------------------------------------------------
+//
+// Why 86 and not 64: 62 alphanumerics plus 24 punctuation characters can be
+// written inside a Lua string literal *without an escape*, and every extra
+// symbol is a shorter string (86**5 > 2**32, so five characters carry four
+// bytes). Any of the remaining 8 (and every byte >= 128)
+// would cost four characters (`\ddd`) in the output, so they are avoided.
+//
+// The alphabet carries no positional meaning: it is shuffled from the
+// obfuscation seed and embedded in the file, so the same byte stream produces
+// a different-looking string for every seed. The Lua decoder rebuilds the
+// 86-entry row and reads each character's digit from it, which costs nothing
+// at runtime because the string is decoded once per file.
+
+/// The 24 punctuation characters a base-86 digit may use. All of them are
+/// printable inside a Lua string literal with no escape; the ones left out are
+/// `"`, `'` and `\` (escapes) plus `@`, `^`, `` ` `` and `~`, which only exist
+/// to keep the pool at exactly 86.
+pub const SAFE_PUNCT: &[u8] = b"!#%&()*+,-./:;<=>?[]_{|}";
+
+/// Number of symbols in a base-86 digit.
+pub const RADIX: u32 = 86;
+
+/// A shuffled 86-character alphabet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Base86 {
+    pub symbols: Vec<u8>,
+}
+
+impl Base86 {
+    /// The full pool, in a fixed order, before shuffling.
+    pub fn pool() -> Vec<u8> {
+        let mut p: Vec<u8> = Vec::with_capacity(RADIX as usize);
+        p.extend(b'0'..=b'9');
+        p.extend(b'a'..=b'z');
+        p.extend(b'A'..=b'Z');
+        p.extend_from_slice(SAFE_PUNCT);
+        debug_assert_eq!(p.len(), RADIX as usize);
+        debug_assert!(p.iter().all(|b| b.is_ascii_graphic() && !b"\\\"'".contains(b)));
+        p
+    }
+
+    /// Shuffle the pool with the obfuscator's own RNG, so the alphabet is
+    /// reproducible from `--seed` but different for every run otherwise.
+    pub fn random(rng: &mut DotNetRandom) -> Base86 {
+        let mut symbols = Self::pool();
+        crate::rng::shuffle(rng, &mut symbols);
+        Base86 { symbols }
+    }
+
+    /// Digit -> byte and byte -> digit, both indexed by the 86 symbols.
+    fn digits(&self) -> [u8; 256] {
+        let mut d = [0xFFu8; 256];
+        for (i, s) in self.symbols.iter().enumerate() {
+            d[*s as usize] = i as u8;
+        }
+        d
+    }
+
+    /// Encode as one base-86 string. Every group is `digits_for(k)` characters
+    /// for `k` input bytes (4 -> 5, 3 -> 4, 2 -> 3, 1 -> 2), so a group is
+    /// self-describing and no padding or width rules are needed.
+    pub fn encode(&self, data: &[u8]) -> String {
+        let mut out = String::with_capacity(data.len() * 5 / 4 + 4);
+        for word in data.chunks(4) {
+            // the group is a plain big-endian integer of its own length, so a
+            // short final group costs no padding: 1 byte -> 2 digits, etc.
+            let mut v: u64 = 0;
+            for b in word {
+                v = (v << 8) | *b as u64;
+            }
+            let ndigits = digits_for(word.len());
+            let mut buf = [0u8; 5];
+            for i in (0..ndigits).rev() {
+                buf[i] = self.symbols[(v % RADIX as u64) as usize];
+                v /= RADIX as u64;
+            }
+            for b in &buf[..ndigits] {
+                out.push(*b as char);
+            }
+        }
+        out
+    }
+
+    /// Inverse of `encode`.
+    pub fn decode(&self, s: &[u8], out_len: usize) -> Vec<u8> {
+        let d = self.digits();
+        let mut out = Vec::with_capacity(out_len);
+        let mut pos = 0usize;
+        while pos < s.len() && out.len() < out_len {
+            let n = (out_len - out.len()).min(4);
+            let ndigits = digits_for(n).min(s.len() - pos);
+            let mut v: u64 = 0;
+            for b in &s[pos..pos + ndigits] {
+                let digit = d[*b as usize];
+                if digit == 0xFF {
+                    break;
+                }
+                v = v * RADIX as u64 + digit as u64;
+            }
+            let word = (v as u32).to_be_bytes();
+            out.extend_from_slice(&word[4 - n..]);
+            pos += ndigits;
+        }
+        out
+    }
+}
+
+/// How many base-86 digits hold `n` input bytes without loss: the smallest `k`
+/// with `86^k >= 256^n`.
+pub fn digits_for(n: usize) -> usize {
+    let mut k = 1usize;
+    let mut cap: u64 = RADIX as u64;
+    let target: u128 = 1u128 << (8 * n as u32).min(63);
+    while (cap as u128) < target && k < 8 {
+        cap *= RADIX as u64;
+        k += 1;
+    }
+    k
+}
+
+#[cfg(test)]
+mod base86_tests {
+    use super::*;
+
+    #[test]
+    fn base86_alphabet_is_printable_and_distinct() {
+        let pool = Base86::pool();
+        assert_eq!(pool.len(), RADIX as usize);
+        let mut seen = std::collections::HashSet::new();
+        for b in &pool {
+            assert!(b.is_ascii_graphic(), "{} is not printable", *b as char);
+            assert!(!b"\\\"'".contains(b), "{} needs escaping", *b as char);
+            assert!(seen.insert(*b), "duplicate {}", *b as char);
+        }
+    }
+
+    #[test]
+    fn base86_round_trips_every_length() {
+        let mut rng = DotNetRandom::new(7);
+        let al = Base86::random(&mut rng);
+        for n in 0..300usize {
+            let data: Vec<u8> = (0..n).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+            let enc = al.encode(&data);
+            assert_eq!(al.decode(enc.as_bytes(), data.len()), data, "n={n}");
+        }
+    }
+
+    #[test]
+    fn base86_handles_every_byte_value() {
+        let mut rng = DotNetRandom::new(3);
+        let al = Base86::random(&mut rng);
+        // all byte values, and in a length that is not a multiple of 4
+        let data: Vec<u8> = (0..=255u8).cycle().take(1001).collect();
+        let enc = al.encode(&data);
+        assert_eq!(al.decode(enc.as_bytes(), data.len()), data);
+    }
+
+    #[test]
+    fn base86_is_four_fifths_plus_a_bit() {
+        let mut rng = DotNetRandom::new(9);
+        let al = Base86::random(&mut rng);
+        let data = vec![0xA5u8; 40_000];
+        // 5 digits per 4 bytes: 25% bigger than the input, and every character
+        // is a plain printable so Lua's escaping costs nothing
+        assert_eq!(al.encode(&data).len(), 40_000 / 4 * 5);
+        assert!(al.encode(&data).bytes().all(|b| b.is_ascii_graphic()));
+    }
+
+    #[test]
+    fn base86_alphabet_depends_on_the_seed() {
+        let a = Base86::random(&mut DotNetRandom::new(1));
+        let b = Base86::random(&mut DotNetRandom::new(2));
+        let a2 = Base86::random(&mut DotNetRandom::new(1));
+        assert_eq!(a, a2, "same seed, same alphabet");
+        assert_ne!(a, b, "different seeds, different alphabets");
+        // and the same payload looks different under each
+        let data = b"the quick brown fox";
+        assert_ne!(a.encode(data), b.encode(data));
+    }
+
+    #[test]
+    fn base86_digit_counts() {
+        assert_eq!(digits_for(1), 2); // 86^2 = 7396 >= 256
+        assert_eq!(digits_for(2), 3);
+        assert_eq!(digits_for(3), 4);
+        assert_eq!(digits_for(4), 5); // 86^5 = 4.7e9 >= 2^32
     }
 }

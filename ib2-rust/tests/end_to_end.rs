@@ -436,3 +436,57 @@ fn disabling_the_last_stage_keeps_the_watermark() {
     assert!(res.lua.contains("IronBrew:tm:"));
     assert!(res.lua.contains('\n'));
 }
+
+#[test]
+fn bytecode_payload_is_printable_and_escape_free() {
+    if !have_tool("lua") || !have_tool("luac") {
+        eprintln!("skipping: lua/luac not available");
+        return;
+    }
+    let src = "local function f(a, b)\n  local t = {}\n  for i = 1, 10 do t[i] = (a * i + b) % 7 end\n  return t\nend\n\
+               local s = 0\nfor _, v in ipairs(f(3, 5)) do s = s + v end\nprint(s)\n";
+    let proto = match compile(src) {
+        Some(p) => p,
+        None => return,
+    };
+    for seed in [1, 7, 42] {
+        let res = Obfuscator::new(ObfuscationSettings::default(), seed)
+            .run_chunk(&proto)
+            .unwrap();
+        // a padded payload is never larger as base-86 text, so the layer runs
+        assert!(res.stats.base86, "seed {seed}: base86 layer did not run");
+        // no `\ddd` escapes anywhere: payload and compression alphabet are both
+        // carried as base-86 text
+        assert!(
+            !res.lua.contains('\\'),
+            "seed {seed}: escape sequence in the output"
+        );
+        assert!(
+            res.lua.is_ascii(),
+            "seed {seed}: non-ASCII byte in the output"
+        );
+        assert_eq!(
+            res.stats.base86_alphabet.len(),
+            86,
+            "seed {seed}: alphabet is not 86 symbols"
+        );
+        assert_eq!(
+            res.stats.base86_alphabet.chars().collect::<std::collections::BTreeSet<_>>().len(),
+            86,
+            "seed {seed}: alphabet has a repeated symbol"
+        );
+        // (3*i + 5) % 7 over i = 1..10 sums to 26
+        assert_eq!(run(&res.lua).expect("run obfuscated"), "26\n");
+    }
+}
+
+#[test]
+fn base86_alphabet_changes_with_the_seed() {
+    let mut seen = std::collections::BTreeSet::new();
+    for seed in [1, 2, 3, 7, 99] {
+        let mut rng = ib2::rng::DotNetRandom::new(seed);
+        let al = ib2::compress::Base86::random(&mut rng);
+        let text: String = al.symbols.iter().map(|b| *b as char).collect();
+        assert!(seen.insert(text), "seed {seed} reused an alphabet");
+    }
+}

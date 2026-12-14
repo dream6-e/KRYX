@@ -65,6 +65,11 @@ pub struct Stats {
     pub raw_bytes: usize,
     pub packed_bytes: usize,
     pub compressed: bool,
+    /// The outer base-86 layer was used, with a randomly shuffled alphabet.
+    pub base86: bool,
+    /// Characters of the base-86 string (the payload as it appears in the file).
+    pub base86_bytes: usize,
+    pub base86_alphabet: String,
     pub cflow: cflow::Stats,
     /// Bytes of generated Lua put into the minifier.
     pub lua_before_minify: usize,
@@ -127,17 +132,46 @@ impl Obfuscator {
         };
 
         let bytecode_lua = if self.settings.bytecode_compress {
-            match compress::compress(&raw) {
+            // The payload leaves the process as one printable base-86 string
+            // written with a fresh random alphabet, so the file carries no
+            // escape sequences and no two runs look alike.
+            match compress::compress_with(&raw, Some(&mut rng)) {
                 Some(c) => {
                     stats.compressed = true;
                     stats.packed_bytes = c.payload.len();
-                    format!(
-                        "{}\nlocal ByteString=inflate('{}',{},'{}');",
-                        inflate_runtime(),
-                        crate::lua::escape(&c.payload),
-                        c.code_len,
-                        crate::lua::escape(&c.alphabet.symbols)
-                    )
+                    match c.base86.as_ref() {
+                        Some((al, text)) => {
+                            stats.base86 = true;
+                            stats.base86_bytes = text.len();
+                            stats.base86_alphabet = String::from_utf8_lossy(&al.symbols).into_owned();
+                            // Both the payload and the 126-byte compression
+                            // alphabet travel as base-86 text (the same decoder
+                            // handles both), so the file is printable and
+                            // escape free.
+                            let inner = al.encode(&c.alphabet.symbols);
+                            let al_text: String =
+                                al.symbols.iter().map(|b| *b as char).collect();
+                            format!(
+                                "{}{}\nlocal ByteString=inflate(unbase86('{}',{},'{}'),{},unbase86('{}',{},'{}'));",
+                                compress::base86_lua(),
+                                inflate_runtime(),
+                                text,
+                                c.payload.len(),
+                                al_text,
+                                c.code_len,
+                                inner,
+                                c.alphabet.symbols.len(),
+                                al_text
+                            )
+                        }
+                        None => format!(
+                            "{}\nlocal ByteString=inflate('{}',{},'{}');",
+                            inflate_runtime(),
+                            crate::lua::escape(&c.payload),
+                            c.code_len,
+                            crate::lua::escape(&c.alphabet.symbols)
+                        ),
+                    }
                 }
                 None => format!("local ByteString='{}';", crate::lua::escape(&raw)),
             }

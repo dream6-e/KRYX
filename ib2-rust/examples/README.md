@@ -3,9 +3,9 @@
 | 文件 | 内容 |
 |---|---|
 | `demo.lua` | 源码：闭包计数器、变长参数、方法链、带洞的表 |
-| `demo.obfuscated.lua` | 用 `ib2 obfuscate examples/demo.lua --seed 7` 生成（14,855 B，单行，已过 minify） |
+| `demo.obfuscated.lua` | 用 `ib2 obfuscate examples/demo.lua --seed 7` 生成（12,984 B，单行，已过 base86 + minify，零转义） |
 | `demo_cflow.lua` | 同上，另包在 `IB_MAX_CFLOW_START/END` 之间（触发 TestSpam + Bounce） |
-| `demo_cflow.obfuscated.lua` | 用 `ib2 obfuscate examples/demo_cflow.lua --seed 7` 生成（15,008 B，单行） |
+| `demo_cflow.obfuscated.lua` | 用 `ib2 obfuscate examples/demo_cflow.lua --seed 7` 生成（12,244 B，单行，零转义） |
 
 复现：
 
@@ -24,7 +24,7 @@ lua demo_cflow.obfuscated.lua   # 同上
 `demo_cflow.lua` 里给 `IB_MAX_CFLOW_START/END` 预置了空函数，这样**未混淆时也能直接跑**；
 混淆器会把这两个 `GETGLOBAL` + `CALL` 改写成 `MOVE 0 0`，标记本身不会留在产物里。
 
-固定 `--seed` 时产物逐字节可复现；换种子会得到不同的 opcode 映射、变异选择和跳转布局，但运行结果一致。
+固定 `--seed` 时产物逐字节可复现；换种子会得到不同的 opcode 映射、变异选择、跳转布局，以及**不同的 base86 字母表**（86 个符号的位置每轮重新洗牌），但运行结果一致。不给 `--seed` 时每次运行都会取一个新的随机种子。
 
 ## 源码压缩（`ib2 minify`）
 
