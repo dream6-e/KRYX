@@ -275,6 +275,9 @@ pub fn emit_vm(
     rng: &mut DotNetRandom,
 ) -> String {
     let mut vm = String::new();
+    // The aliases (`Byte`, `Char`, `Concat`, `Floor`, …) are used by the
+    // dispatch tree and by the decoders the caller prepends to
+    // `bytecode_lua`, so the head always comes first.
     vm.push_str(VM_HEAD);
 
     // `local function decompress(b) ...` / `local ByteString=...`

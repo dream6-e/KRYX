@@ -70,6 +70,9 @@ pub struct Stats {
     /// Characters of the base-86 string (the payload as it appears in the file).
     pub base86_bytes: usize,
     pub base86_alphabet: String,
+    /// `inflate(T(...),n,T(...))` — the expression the shell evaluates to get
+    /// the bytecode stream. Kept out of `lua` so the decoder appears once.
+    pub bytecode_expr: Option<String>,
     pub cflow: cflow::Stats,
     /// Bytes of generated Lua put into the minifier.
     pub lua_before_minify: usize,
@@ -140,31 +143,29 @@ impl Obfuscator {
                     stats.compressed = true;
                     stats.packed_bytes = c.payload.len();
                     match c.base86.as_ref() {
-                        Some((al, wh, text)) => {
+                        Some(blob) => {
                             stats.base86 = true;
-                            stats.base86_bytes = text.len();
-                            stats.base86_alphabet = String::from_utf8_lossy(&al.symbols).into_owned();
-                            // Both the payload and the 126-byte compression
-                            // alphabet travel as base-86 text (the same decoder
-                            // handles both), so the file is printable and
-                            // escape free.
-                            // The whitening key is derived from the alphabet
-                            // (in Lua too), and both byte counts follow from
-                            // the digit counts, so the call carries nothing but
-                            // the two strings and the code count the inflater
-                            // genuinely needs.
-                            let inner = al.encode(&wh.apply(&c.alphabet.symbols));
-                            let al_text: String =
-                                al.symbols.iter().map(|b| *b as char).collect();
+                            stats.base86_bytes = blob.text.len();
+                            stats.base86_alphabet = String::from_utf8_lossy(&blob.alphabet.symbols)
+                                .into_owned();
+                            // Both the payload and the 126-symbol table travel as
+                            // one opaque string; the decoder is emitted once, by
+                            // the shell, instead of sitting next to the data.
+                            let inner = {
+                                let al = &blob.alphabet;
+                                let wh = compress::Whitening::from_alphabet(&al.symbols);
+                                let mut t: String =
+                                    al.symbols.iter().map(|b| *b as char).collect();
+                                t.push_str(&al.encode(&wh.apply(&c.alphabet.symbols)));
+                                t
+                            };
+                            // Decoded inside the VM chunk, because `inflate`
+                            // and `T` close over the chunk's own `Byte`/`Char`
+                            // aliases; the shell would need copies of all of
+                            // them, and those copies would be visible.
                             format!(
-                                "{}{}\nlocal ByteString=inflate(unbase86('{}','{}'),{},unbase86('{}','{}'));",
-                                compress::base86_lua(),
-                                inflate_runtime(),
-                                text,
-                                al_text,
-                                c.code_len,
-                                inner,
-                                al_text
+                                "local ByteString=inflate(T('{}'),{},T('{}'));",
+                                blob.text, c.code_len, inner
                             )
                         }
                         None => format!(
@@ -190,12 +191,20 @@ impl Obfuscator {
             s
         };
 
+        // The decoder lives inside the chunk, ahead of the data it reads, so it
+        // resolves the chunk's own aliases instead of needing global copies.
+        let bytecode_lua = format!(
+            "{}\n{}\n{}",
+            compress::unpack_lua().trim(),
+            compress::inflate_lua().trim(),
+            bytecode_lua.trim_end()
+        );
         let mut lua = vmgen::emit_vm(
             &module,
             &self.settings,
             &ctx,
             &plan,
-            bytecode_lua.trim_end(),
+            &bytecode_lua,
             &mut rng,
         );
         lua.push_str(WATERMARK);

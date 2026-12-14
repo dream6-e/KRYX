@@ -134,23 +134,37 @@ x[i] = m⁻¹ * (e[i] - a) - e[i-1] (mod 256)
 - **字节数可以反推**：4 字节写成 5 个符号，尾部短组 2/3/4 个符号就是 1/2/3 字节，所以 `5k+尾(2..4) → 4k+尾−1`。解码器自己算。
 - **白化参数可以反推**：字母表本来就在文件里，`m`、`a` 由它派生（`m = Σ字节 mod 256`，偶数则 +1 保证可逆；`a = 7Σ mod 256`），Rust 和 Lua 两侧同一套算术。原来那两个数既暴露了参数、又只是噪音。
 
-于是调用干净到只剩两段字符串和一个 `code_len`（`inflate` 必须知道解出多少个 7-bit 码，这个数确实无法从长度推出）：
+### 字母表不再是一个独立字面量
+
+再往下走一步：即使数字都去掉了，文件里仍然明摆着两样东西——一个"恰好 86 个互异字符"的字符串（谁看都知道是字母表），和 `unbase86('<payload>', '<字母表>')` 这种自解释的调用形态。写个十几行的脚本就能把它解出来，等于没混淆。
+
+现在只发**一个不透明串**，前 86 个符号就是字母表，后面才是 payload 的位数字：
 
 ```lua
-local ByteString=inflate(unbase86('<payload 符号>','<86 符号字母表>'),<code_len>,
-                         unbase86('<表符号>','<同一份字母表>'));
+local ByteString=inflate(T('<86 字母表 + payload 位数字>'),<code_len>,
+                         T('<86 字母表 + 126 符号表位数字>'));
 ```
+
+配合改名后的解码器 `T`，攻击者拿到文件后：
+
+| 攻击手法 | 之前 | 现在 |
+|---|---|---|
+| 找"86 个互异字符的串"= 字母表 | 命中 | **0 命中** |
+| 抓最长串按 5 符号/4 字节硬解 | 解出 1018 字节 | 失败（字母表混在头部） |
+| 从调用形态读出算法 | `unbase86(payload, 字母表)` | `T(…, n, T(…))`，看不出是什么 |
+
+字母表本身也仍是**每轮重新洗牌**的（种子决定），所以两轮产物的 blob 之间没有共同结构。
 
 顺带的好处：压缩表也一起白化了（以前它是明文），`demo.lua` 那一处从 `ZZC4vH9…00…&&` 变成没有重复结构的 Base86 文本。
 
-`--seed` 不指定时每次运行都会取一个新的随机种子（上游是 `new Random()`）；给了具体数字则逐字节可复现。体积（`demo.lua`，`--seed 7`）：raw 1164 B → payload 1019 B → base86 文本 1274 字符 → 最终 **13,311 B** 单行（白化与去数字都不增加字节；比未接 base86 时的 14,855 B 仍小 10%）。
+`--seed` 不指定时每次运行都会取一个新的随机种子（上游是 `new Random()`）；给了具体数字则逐字节可复现。体积（`demo.lua`，`--seed 7`）：raw 1164 B → payload 1019 B → blob 1360 字符（86 字母表 + 1274 位数字）→ 最终 **13,348 B** 单行。
 
 ## 源码压缩器（`minify`，混淆的最后一步）
 
 `obfuscate` / `chunk` 生成的 Lua **一定**会走一遍它（对应上游流水线最后的 `luasrcdiet --maximum`，这里是进程内的 Rust 实现）：
 
 ```
-18619 -> 13311 bytes after minify      # demo.lua，--seed 7
+18288 -> 13348 bytes after minify      # demo.lua，--seed 7
 ```
 
 `--no-minify` 是唯一的关闭开关，只为调试方便（也会保留 watermark 注释 —— 水印是 Lua 注释，正常路径下会被这条流水线去掉）。
@@ -218,18 +232,18 @@ target/release/ib2 minify input.lua output.lua --verbose
 
 | 文件 | 说明 |
 |---|---|
-| `demo.lua` → `demo.obfuscated.lua` | 闭包计数器、变长参数、方法链、带洞的表；747 B → 13,311 B（单行、零转义、高熵） |
-| `demo_cflow.lua` → `demo_cflow.obfuscated.lua` | 同一个程序包在 `IB_MAX_CFLOW_START/END` 之间，触发 TestSpam + Bounce；961 B → 12,560 B（单行、零转义、高熵） |
+| `demo.lua` → `demo.obfuscated.lua` | 闭包计数器、变长参数、方法链、带洞的表；747 B → 13,348 B（单行、零转义、高熵） |
+| `demo_cflow.lua` → `demo_cflow.obfuscated.lua` | 同一个程序包在 `IB_MAX_CFLOW_START/END` 之间，触发 TestSpam + Bounce；961 B → 12,598 B（单行、零转义、高熵） |
 
 两个都能直接用 `lua examples/demo.obfuscated.lua` 跑，输出与未混淆版本逐字一致。
 
 ## 验证
 
 ```
-cargo test --release   # 53 个库测试 + 13 个端到端
+cargo test --release   # 55 个库测试 + 13 个端到端
 ```
 
-- `compress`：`pack7` 全部长度、256 值循环、高熵数据、指令流往返；`base86` 11 个单元测试（字符集可打印且互异、0..300 字节全长度往返、字母表随种子变化、digit 计数、白化对全部 128 个奇数乘法器可逆、白化确实消灭补位零、表顺序随种子重排、密钥由字母表派生、字节数可从符号数反推）
+- `compress`：`pack7` 全部长度、256 值循环、高熵数据、指令流往返；`base86` 13 个单元测试（字符集可打印且互异、0..300 字节全长度往返、字母表随种子变化、digit 计数、白化对全部 128 个奇数乘法器可逆、白化确实消灭补位零、表顺序随种子重排、密钥由字母表派生、字节数可从符号数反推）
 - `rng`：对齐 real .NET `Random` 的 knockout 序列
 - `lua`：Lua 字面量转义的前缀无关性
 - `tests/end_to_end.rs`：17 组程序（闭包/多级 upvalue/变长参数/比较/带洞的表/数值 for/泛型 for/方法调用/多返回值/字符串/repeat+while）逐个编译→混淆→在 Lua 5.1 下比对 stdout；另有确定性、可解析性、控制流标记（4 个种子）、以及“混淆输出必须是单行、无注释且仍能跑”的专项回归（`obfuscated_output_is_always_minified`）、“输出纯 ASCII 零转义、字母表 86 个且不重复”（`bytecode_payload_is_printable_and_escape_free`）和“换种子必然换字母表”（`base86_alphabet_changes_with_the_seed`）

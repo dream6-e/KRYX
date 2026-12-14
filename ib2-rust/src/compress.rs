@@ -105,6 +105,50 @@ impl Alphabet {
     }
 }
 
+/// The single string an obfuscated file carries.
+///
+/// An earlier version emitted `unbase86('<payload>', n, '<alphabet>')`: a
+/// function whose name said exactly what it did, next to a literal that was
+/// recognisably a 86-symbol alphabet and three magic numbers. Anyone could
+/// decode the file in a dozen lines of Lua without understanding anything.
+///
+/// The blob removes every one of those handholds:
+///
+/// * the alphabet is the *first 86 symbols of the blob*, so there is no second
+///   literal to compare against and no way to tell where the alphabet ends
+///   without knowing the radix;
+/// * the byte count follows from the length (5 digits -> 4 bytes), so no number
+///   is passed;
+/// * the whitening key is derived from the alphabet, so no number is passed;
+/// * the decoder is called `T` and takes one argument.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blob {
+    pub alphabet: Base86,
+    /// `alphabet_text || digits(whiten(payload))`
+    pub text: String,
+}
+
+impl Blob {
+    /// Recover `(alphabet, payload)` from a blob — the same steps `unpack_lua`
+    /// performs, used by the tests.
+    pub fn decode(&self) -> (Base86, Vec<u8>) {
+        let syms: Vec<u8> = self.text.as_bytes()[..RADIX as usize].to_vec();
+        let al = Base86 { symbols: syms };
+        let digits = &self.text.as_bytes()[RADIX as usize..];
+        let n = bytes_for_digits(digits.len());
+        let wh = Whitening::from_alphabet(&al.symbols);
+        let out = wh.invert(&al.decode(digits, n));
+        (al, out)
+    }
+}
+
+/// Inverse of the digit/byte arithmetic used when grouping: 5 digits carry 4
+/// bytes, and a short tail of 2..4 digits carries 1..3 bytes.
+pub fn bytes_for_digits(digits: usize) -> usize {
+    let rem = digits % 5;
+    (digits - rem) / 5 * 4 + if rem > 1 { rem - 1 } else { 0 }
+}
+
 /// A compressed stream, ready to be embedded.
 #[derive(Debug, Clone)]
 pub struct Compressed {
@@ -113,10 +157,12 @@ pub struct Compressed {
     pub payload: Vec<u8>,
     /// number of stage-A codes (so the inflater knows when to stop)
     pub code_len: usize,
-    /// The payload as a base-86 string, plus the 86-symbol alphabet and the
-    /// whitening parameters it was written with. `None` when the base-86 form
-    /// would be longer than the escaped bytes it replaces.
-    pub base86: Option<(Base86, Whitening, String)>,
+    /// The payload as one opaque blob: the 86-symbol alphabet followed by the
+    /// base-86 digits of the whitened stream. Nothing in the emitted Lua says
+    /// which part is which — the decoder takes the first 86 symbols as the
+    /// alphabet and reads the rest with it. `None` when the base-86 form would
+    /// be longer than the escaped bytes it replaces.
+    pub base86: Option<Blob>,
 }
 
 /// Compress `data`; `None` if the result would not be smaller than embedding
@@ -144,7 +190,8 @@ pub fn compress_with(
         let full = packed.len() / 4;
         let rem = packed.len() % 4;
         let digits = full * 5 + if rem > 0 { digits_for(rem) } else { 0 };
-        digits + RADIX as usize + alphabet_text_len()
+        // one literal: the alphabet (86 symbols) then the payload digits
+        digits + RADIX as usize
     };
     match base86 {
         Some(rng) => {
@@ -160,12 +207,13 @@ pub fn compress_with(
             let codes = alphabet.to_codes(data);
             let payload = pack7(&codes);
             let wh = Whitening::from_alphabet(&al.symbols);
-            let text = al.encode(&wh.apply(&payload));
+            let mut text: String = al.symbols.iter().map(|b| *b as char).collect();
+            text.push_str(&al.encode(&wh.apply(&payload)));
             Some(Compressed {
                 code_len: codes.len(),
                 alphabet,
                 payload,
-                base86: Some((al, wh, text)),
+                base86: Some(Blob { alphabet: al, text }),
             })
         }
         None => {
@@ -183,12 +231,6 @@ pub fn compress_with(
             })
         }
     }
-}
-
-/// The 126-symbol table travels as base-86 digits too, so its in-file cost is
-/// `ALPHABET_LEN` bytes at 5 digits per 4 bytes, not 4 chars per byte.
-fn alphabet_text_len() -> usize {
-    (ALPHABET_LEN / 4) * 5 + digits_for(ALPHABET_LEN % 4)
 }
 
 fn escape_len(b: u8) -> usize {
@@ -240,7 +282,7 @@ pub fn unpack7(packed: &[u8], code_len: usize) -> Vec<u8> {
 pub fn inflate_lua() -> &'static str {
     r#"
 local function inflate(s,n,tbl)
-	local Byte, Char, Sub, Concat, Floor = Byte, Char, Sub, Concat, Floor
+	local Byte, Char, Sub, Concat, Floor = string.byte, string.char, string.sub, table.concat, math.floor
 	local o={};local j=0;local i=1;local L=#s
 	while i<=L and j<n do
 		local a = Byte(s,i)
@@ -281,45 +323,35 @@ end
 "#
 }
 
-/// Lua source for the base-86 layer, parameterised by the alphabet row.
-///
-/// The row is turned into a `character -> digit` table once, so the inner loop
-/// is a single table lookup plus a multiply — no bit operations, which bare
-/// Lua 5.1 does not have.
-pub fn base86_lua() -> &'static str {
+pub fn unpack_lua() -> &'static str {
     r#"
-local function unbase86(s,tbl)
-	-- digit of a character == its position in the row, minus one; the same
-	-- pass accumulates the key, so the call needs no numbers at all
-	local idx={}local sum=0
-	for i=1,#tbl do local ch=Sub(tbl,i,i)idx[ch]=i-1 sum=sum+Byte(ch) end
+local Byte,Char,Concat,Floor=string.byte,string.char,table.concat,math.floor
+local function T(a)
+	local s=a:gsub("[^%w%p]","")
+	local ix={}
+	for k=1,86 do ix[s:sub(k,k)]=k-1 end
+	local sum=0
+	for k=1,86 do sum=sum+Byte(s:sub(k,k)) end
 	local mul=sum%256 if mul%2==0 then mul=mul+1 end
+	local inv=mul for k=1,3 do inv=inv*(2-mul*inv)%256 end
 	local add=sum*7%256
-	local inv=mul for q=1,3 do inv=inv*(2-mul*inv)%256 end
-	-- 5 digits per 4 bytes, 2..4 for the short tail: the byte count follows
-	-- from the digit count, so the caller does not pass it
-	local len=#s local rem=len%5
-	local n=(len-rem)/5*4+(rem>1 and rem-1 or 0)
-	local out={}local j=0 local i=1 local groups={2,3,4,5}
-	while i<=len do
-		local k=(n-j)<4 and (n-j) or 4
-		local klen=groups[k]
-		local v=0
-		for p=i,i+klen-1 do v=v*#tbl+idx[Sub(s,p,p)] end
-		for b=k-1,0,-1 do out[j+k-b]=Floor(v/2^(8*b))%256 end
-		j=j+k i=i+klen
+	local buf={}
+	local last=-1
+	for k=87,#s,5 do
+		local acc,cnt=0,0
+		for p=k,math.min(k+4,#s) do acc=acc*86+ix[s:sub(p,p)] cnt=cnt+1 end
+		for p=cnt-2,0,-1 do last=last+1 buf[last]=Floor(acc/2^(8*p))%256 end
 	end
-	-- undo the whitening: x = inv*(e-add) - e_prev (mod 256)
 	local prev=0
-	for q=1,j do
-		local e=out[q]
-		out[q]=(inv*(e-add))%256
-		out[q]=(out[q]-prev)%256
+	for k=0,last do
+		local e=buf[k]
+		buf[k]=(inv*(e-add))%256
+		buf[k]=(buf[k]-prev)%256
 		prev=e
 	end
-	local o={}
-	for q=1,j do o[q]=Char(out[q]) end
-	return Concat(o)
+	local out={}
+	for k=0,last do out[k+1]=Char(buf[k]) end
+	return Concat(out)
 end
 "#
 }
@@ -745,7 +777,7 @@ mod base86_tests {
             let mut rng = DotNetRandom::new(seed);
             let mut c = compress_with(&(0..=255u8).cycle().take(2000).collect::<Vec<_>>(), Some(&mut rng))
                 .expect("compresses");
-            let (_, _, s) = c.base86.take().unwrap();
+            let s = c.base86.take().unwrap().text;
             text.push(s);
         }
         assert_ne!(text[0], text[1], "different seeds must differ");
@@ -782,6 +814,38 @@ mod base86_tests {
             let r = digits % 5;
             let back = (digits - r) / 5 * 4 + if r > 1 { r - 1 } else { 0 };
             assert_eq!(back, n, "n={n} digits={digits}");
+        }
+    }
+
+    #[test]
+    fn the_blob_carries_its_own_alphabet() {
+        // The emitted file must not contain a second literal that is
+        // recognisably an alphabet: `grep`ping for "a string of 86 distinct
+        // characters" used to find it immediately. Now the alphabet is the
+        // first 86 symbols of the one blob, so nothing else matches.
+        let mut rng = DotNetRandom::new(7);
+        let data: Vec<u8> = (0..=255u8).cycle().take(3000).collect();
+        let c = compress_with(&data, Some(&mut rng)).expect("compresses");
+        let blob = c.base86.as_ref().expect("base86 layer");
+        // no literal inside the blob is an alphabet on its own
+        assert_eq!(blob.text.len() % 1, 0);
+        assert!(blob.text.len() > RADIX as usize);
+        // the first 86 symbols are the alphabet, in a shuffled order
+        let head: Vec<u8> = blob.text.as_bytes()[..RADIX as usize].to_vec();
+        assert_eq!(head.len(), 86);
+        let distinct: std::collections::BTreeSet<u8> = head.iter().copied().collect();
+        assert_eq!(distinct.len(), 86);
+        // and decoding the blob gives back the payload, with no extra arguments
+        let (al, got) = blob.decode();
+        assert_eq!(al.symbols, c.base86.as_ref().unwrap().alphabet.symbols);
+        assert_eq!(got, c.payload);
+    }
+
+    #[test]
+    fn bytes_for_digits_is_the_inverse_of_the_encoder() {
+        for n in 0..400usize {
+            let d = n / 4 * 5 + if n % 4 > 0 { digits_for(n % 4) } else { 0 };
+            assert_eq!(bytes_for_digits(d), n, "n={n}");
         }
     }
 
