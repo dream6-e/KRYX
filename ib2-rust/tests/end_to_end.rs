@@ -155,6 +155,37 @@ fn obfuscated_programs_match_the_reference_output() {
     }
 }
 
+/// Regression for the control-flow passes: the marker scan used to treat
+/// `IB_MAX_CFLOW_END` as a new `START` (the constant name contains the other
+/// one), which recursed forever, and `TestSpam` used to rewrite the operand
+/// register of comparisons. Both made this file either hang the obfuscator or
+/// produce a chunk that throws.
+#[test]
+fn control_flow_markers_are_safe() {
+    if !have_tool("lua") || !have_tool("luac") {
+        eprintln!("skipping: lua/luac not available");
+        return;
+    }
+    let src = "local function noop() end\n               IB_MAX_CFLOW_START, IB_MAX_CFLOW_END = noop, noop\n               IB_MAX_CFLOW_START()\n               local t = {3,1,4,1,5,9,2,6}\n               local n = 0\n               for round = 1, 5 do\n                 for i = 1, #t do\n                   for j = 1, #t do\n                     if t[i] < t[j] then n = n + 1 end\n                     if t[i] <= t[j] then n = n + 1 end\n                     if t[i] ~= t[j] then n = n + 1 end\n                   end\n                 end\n               end\n               IB_MAX_CFLOW_END()\n               print(n)\n";
+    let plain = run(src).expect("run reference");
+    let proto = match compile(src) {
+        Some(p) => p,
+        None => return,
+    };
+    // several seeds: the junk targets are random, so one seed is not enough
+    for seed in [1, 7, 11, 99] {
+        let obf = Obfuscator::new(ObfuscationSettings::default(), seed)
+            .run_chunk(&proto)
+            .expect("obfuscate");
+        assert!(
+            obf.stats.cflow.spammed > 0,
+            "TestSpam did not run for seed {seed}"
+        );
+        let got = run(&obf.lua).expect("run obfuscated");
+        assert_eq!(got, plain, "control flow broke the program (seed {seed})");
+    }
+}
+
 #[test]
 fn obfuscation_is_deterministic_for_a_seed() {
     let proto = match compile("local t={1,2,3} print(#t)") {

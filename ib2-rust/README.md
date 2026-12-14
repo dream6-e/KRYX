@@ -66,13 +66,25 @@ source.lua ──luac5.1──▶ Lua 5.1 chunk ──▶ Proto ──▶ 控制
 1. **XOR 移除** —— 不实现 `PrimaryXorKey` 对字节流的异或，`XOR_KEY` 占位符替换为 `0`，Lua 模板因此保持与上游一致而该环节消失。
 2. **LZW 移除** —— 换成本仓库的 `compress.rs`。
 3. **SuperOperator 未实现** —— `--superoperators` 相关选项在 CLI 里直接拒绝并给出原因：上游的折叠 pass 需要完整复刻 `FoldAdditionalSuperOperators` 的 80/10 窗口回溯，半实现会产出"看起来能跑"的错误代码。它只影响体积，不影响语义。
-4. **Inlining 未实现** —— `IB_INLINING_START` 需要 `Chunk.Rebase`（按 opcode 分类重写整段寄存器），同上，宁可不做也不做错。
-5. **Lua 侧 XOR 回退修正** —— 上游在缺少 `bit` 库时的 `BitXOR` 回退只处理"两个操作数都为正"的情况，`bxor(0,4)` 返回 0，导致所有 `gBits*` 读者解出垃圾。这里保留 `bit` 快速路径，回退改成完整实现。
-6. **`Deserialize` 的收尾** —— 上游只在打乱后 `StringTable` 恰好排最后时才写出 `return Chunk;end;`，其余情况生成的 Lua 根本无法解析。这里无条件写出。
-7. **`NEWTABLE` 预分配数组部分** —— 上游写 `{}`，`#{1,nil,3,4,nil,6}` 从 6 变成 6/4 不定的错值。这里按 `fb2int(B)` 预分配（先填非 nil 再清空，让 `sizearray` 落在正确位置）。
-8. **`SETLIST` 写回顺序** —— 上游用 `table.insert` 追加，既忽略 `C` 里的块号又把空洞吞掉；这里按 Lua 语义倒序写入 `T[(C-1)*50 + i]`。
-9. **`OpClosure` 伪指令** —— `CLOSURE` 后面的 upvalue 伪指令（`MOVE`/`GETUPVAL`）不参与变异，否则闭包捕获会被误判成 upvalue 读取。
-10. **`PreserveLineInfo`** —— 上游 `VMP2_LI`/`VMP3_LI` 读 `Chunk[7]`（表里只有 4 项）且引用未定义的 `Const`，本来就不可能工作。这里实现了自己的一版。
+4. **`TestSpam` 的控制流保证** —— 上游把垃圾跳转指向 `Instructions[Random.Next(0, i-2)]`，而那些跳转**是可达的**（Lua 5.1 的比较指令在条件与 `A` 不符时会跳过下一条，于是 `cmp; JMP correct; JMP junk` 里的 `JMP junk` 真会执行），这也是原版偶尔产出"靠运气才能跑"的字节码、以及 `Random.Next(0, n)` 在 `n<=0` 时直接抛异常的原因。这里保留克隆/递归增长的形状，但改为显式 `JMP true_target` / `JMP fall_through` 终止，垃圾放在终止之后，永不执行。
+5. **Inlining 未实现** —— `IB_INLINING_START` 需要 `Chunk.Rebase`（按 opcode 分类重写整段寄存器），同上，宁可不做也不做错。
+6. **Lua 侧 XOR 回退修正** —— 上游在缺少 `bit` 库时的 `BitXOR` 回退只处理"两个操作数都为正"的情况，`bxor(0,4)` 返回 0，导致所有 `gBits*` 读者解出垃圾。这里保留 `bit` 快速路径，回退改成完整实现。
+7. **`Deserialize` 的收尾** —— 上游只在打乱后 `StringTable` 恰好排最后时才写出 `return Chunk;end;`，其余情况生成的 Lua 根本无法解析。这里无条件写出。
+8. **`NEWTABLE` 预分配数组部分** —— 上游写 `{}`，`#{1,nil,3,4,nil,6}` 从 6 变成 6/4 不定的错值。这里按 `fb2int(B)` 预分配（先填非 nil 再清空，让 `sizearray` 落在正确位置）。
+9. **`SETLIST` 写回顺序** —— 上游用 `table.insert` 追加，既忽略 `C` 里的块号又把空洞吞掉；这里按 Lua 语义倒序写入 `T[(C-1)*50 + i]`。
+10. **`OpClosure` 伪指令** —— `CLOSURE` 后面的 upvalue 伪指令（`MOVE`/`GETUPVAL`）不参与变异，否则闭包捕获会被误判成 upvalue 读取。
+11. **`PreserveLineInfo`** —— 上游 `VMP2_LI`/`VMP3_LI` 读 `Chunk[7]`（表里只有 4 项）且引用未定义的 `Const`，本来就不可能工作。这里实现了自己的一版。
+
+## 例子
+
+`examples/` 里有两个可直接对比的例子（原程序 + 混淆结果，都用 `--seed 7` 生成）：
+
+| 文件 | 说明 |
+|---|---|
+| `demo.lua` → `demo.obfuscated.lua` | 闭包计数器、变长参数、方法链、带洞的表；747 B → 19,760 B |
+| `demo_cflow.lua` → `demo_cflow.obfuscated.lua` | 同一个程序包在 `IB_MAX_CFLOW_START/END` 之间，触发 TestSpam + Bounce；961 B → 20,141 B |
+
+两个都能直接用 `lua examples/demo.obfuscated.lua` 跑，输出与未混淆版本逐字一致。
 
 ## 验证
 
@@ -83,7 +95,7 @@ cargo test --release
 - `compress`：`pack7` 全部长度、256 值循环、高熵数据、指令流往返
 - `rng`：对齐 real .NET `Random` 的 knockout 序列
 - `lua`：Lua 字面量转义的前缀无关性
-- `tests/end_to_end.rs`：14 组程序（闭包/多级 upvalue/变长参数/比较/带洞的表/数值 for/泛型 for/方法调用/多返回值/字符串/repeat+while）逐个编译→混淆→在 Lua 5.1 下比对 stdout，另有确定性与可解析性测试
+- `tests/end_to_end.rs`：14 组程序（闭包/多级 upvalue/变长参数/比较/带洞的表/数值 for/泛型 for/方法调用/多返回值/字符串/repeat+while）逐个编译→混淆→在 Lua 5.1 下比对 stdout；另有确定性、可解析性、以及控制流标记的专项回归（4 个种子，验证 TestSpam 不会把程序改坏）
 
 `tools/compare-tests.sh <dir>` 对整目录做同样的比对。在 IronBrew 自带的 `Tests/` 上（排除文档里说明过的 6 个非有效 oracle 用例）：
 

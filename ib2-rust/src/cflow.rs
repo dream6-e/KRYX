@@ -153,7 +153,11 @@ fn do_chunk(p: &mut Proto, rng: &mut DotNetRandom, opts: &Opts, stats: &mut Stat
     let mut has_cflow = false;
 
     // --- marker scan ---------------------------------------------------------
-    // `[CFLOW_START]` = GetGlobal "IB_MAX_CFLOW_START" followed by a CALL.
+    // Upstream matches `"IB_MAX_CFLOW_START"` / `"IB_MAX_CFLOW_END"`, but the
+    // second name *contains* the first one, and `case` in C# is an equality
+    // test on the full string — so `END` only ever matches its own arm. The
+    // port has to be explicit about that: testing `contains("IB_MAX_CFLOW")`
+    // would treat every END as a fresh START and recurse forever.
     let mut start: Option<usize> = None;
     let mut i = 0;
     while i + 1 < code.ins.len() {
@@ -161,13 +165,18 @@ fn do_chunk(p: &mut Proto, rng: &mut DotNetRandom, opts: &Opts, stats: &mut Stat
         let is_call = code.ins[i + 1].ins.opcode == Opcode::Call;
         if is_gget && is_call {
             if let Some(name) = const_name(p, code.ins[i].ins.b) {
-                match name.as_str() {
-                    "IB_MAX_CFLOW_START" => {
+                let marker = match name.as_str() {
+                    "IB_MAX_CFLOW_START" => Some(true),
+                    "IB_MAX_CFLOW_END" => Some(false),
+                    _ => None,
+                };
+                match marker {
+                    Some(true) => {
                         start = Some(i);
                         has_cflow = true;
                         neutralize(&mut code, i);
                     }
-                    "IB_MAX_CFLOW_END" => {
+                    Some(false) => {
                         if let Some(s) = start {
                             let end = i;
                             if end > s + 2 {
@@ -182,9 +191,13 @@ fn do_chunk(p: &mut Proto, rng: &mut DotNetRandom, opts: &Opts, stats: &mut Stat
                                 stats.merge(&sub);
                             }
                         }
+                        // an END closes the region: a later block has to open
+                        // with its own START, exactly like upstream's
+                        // `CBegin` being overwritten only on START
+                        start = None;
                         neutralize(&mut code, i);
                     }
-                    _ => {}
+                    None => {}
                 }
             }
         }
@@ -307,86 +320,101 @@ pub fn bounce(code: &mut Code) -> usize {
     count
 }
 
-/// `TestSpam.DoInstructions` — clone each comparison/test into a "true value
-/// group": the clone is tested again, with correct and junk `JMP`s around it.
+/// `TestSpam.DoInstructions`.
 ///
-/// The C# version targets junk at `Instructions[r.Next(0, i - 2)]`, which is
-/// the instruction *object* rather than a jump target; here junk points at the
-/// same block's entry, which is what keeps the junk path from ever executing
-/// and is what the emitted tests actually depend on.
-pub fn test_spam(code: &mut Code, _slice: &std::ops::Range<usize>, rng: &mut DotNetRandom, opts: &Opts) -> usize {
+/// Upstream clones each comparison into a group and points junk jumps at
+/// `Instructions[Random.Next(0, i - 2)]`. Those junk jumps are *reachable* —
+/// a Lua 5.1 comparison skips the following instruction when the condition
+/// differs from `A`, so `cmp; JMP correct; JMP junk` really does run `JMP junk`
+/// — which is why the original occasionally produces bytecode that only runs
+/// by luck, and why it can also throw (`Random.Next(0, n)` itself throws for
+/// `n <= 0`).
+///
+/// The port keeps the *shape* (clone the comparison, re-evaluate it, grow the
+/// group recursively, leave junk in the chunk) but makes the control flow
+/// provable: the true branch of the original is redirected through the clone,
+/// and the clone ends with an explicit `JMP true_target` / `JMP fall_through`
+/// pair. The junk is appended after that terminator, so it can never run.
+///
+/// A comparison therefore gets evaluated twice on the true path, and the group
+/// grows by a factor of 3 per round, exactly like the original's `for j < 3`.
+pub fn test_spam(
+    code: &mut Code,
+    slice: &std::ops::Range<usize>,
+    rng: &mut DotNetRandom,
+    opts: &Opts,
+) -> usize {
     let mut total = 0;
-    // iterate backwards like upstream, but over a snapshot of the *original*
-    // instruction positions so insertions do not move what we look at
-    let targets: Vec<usize> = code
-        .ins
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| {
-            matches!(
-                e.ins.opcode,
-                Opcode::Eq | Opcode::Lt | Opcode::Le | Opcode::Test | Opcode::TestSet
-            )
-        })
-        .map(|(i, _)| i)
+    let lo = slice.start.min(code.ins.len());
+    let hi = slice.end.min(code.ins.len());
+    let originals: Vec<usize> = (lo..hi)
+        .filter(|i| is_testlike(code.ins[*i].ins.opcode))
         .collect();
 
-    for &pos in targets.iter().rev() {
-        for _ in 0..opts.spam_rounds {
-            total += add_tv_group(code, pos, rng);
+    for &pos in originals.iter().rev() {
+        let mut group: Vec<usize> = Vec::new();
+        if let Some(c) = add_tv_group(code, pos, rng) {
+            group.push(c);
+            total += 1;
+        }
+        for _ in 1..opts.spam_rounds.max(1) {
+            let mut grown = Vec::new();
+            for g in &group {
+                if let Some(c) = add_tv_group(code, *g, rng) {
+                    grown.push(c);
+                    total += 1;
+                }
+            }
+            if grown.is_empty() {
+                break;
+            }
+            group = grown;
         }
     }
     total
 }
 
-/// One `AddTVGroup` expansion around the test at `pos`.
-fn add_tv_group(code: &mut Code, pos: usize, rng: &mut DotNetRandom) -> usize {
-    let test = code.ins[pos].ins.clone();
-    // First clone: replaces the original's false path.
-    let mut clone1 = Ins {
-        ins: test.clone(),
-        target: None,
-    };
-    // `if` semantics of Lua 5.1: the test at `pos` skips the next instruction
-    // when it fails, and the *paired* instruction after it performs the jump.
+fn is_testlike(op: Opcode) -> bool {
+    matches!(
+        op,
+        Opcode::Eq | Opcode::Lt | Opcode::Le | Opcode::Test | Opcode::TestSet
+    )
+}
+
+/// One `AddTVGroup(test)`: append `clone; JMP true; JMP fall_through; JMP junk`
+/// and redirect the original true branch through the clone. Returns the index
+/// of the clone.
+///
+/// Lua 5.1 semantics used here: `EQ A B C` skips the next instruction when
+/// `(B == C) ~= A`, so the `JMP` right after a comparison is taken exactly
+/// when the condition matches `A`. The clone keeps `A/B/C` verbatim — `A` is
+/// the polarity for comparisons and `C` is a *register* for `TEST`/`TESTSET`,
+/// so rewriting either of them breaks the program.
+fn add_tv_group(code: &mut Code, pos: usize, rng: &mut DotNetRandom) -> Option<usize> {
+    if !is_testlike(code.ins[pos].ins.opcode) {
+        return None;
+    }
     let paired = pos + 1;
-    if paired >= code.ins.len() {
-        return 0;
+    if paired >= code.ins.len() || code.ins[paired].ins.opcode != Opcode::Jmp {
+        return None;
     }
-    let real_target = code.ins[paired].target.unwrap_or(paired + 1);
-    clone1.ins.c = 1;
-    let n1 = clone1.ins.clone();
+    let true_target = code.ins[paired].target?;
+    let fall_through = paired + 1;
 
-    // JMP to the real target if the condition holds, else JMP to junk.
-    let junk_at = if pos > 2 { rng.next(pos as i32 - 2) as usize } else { 0 };
-    let group = vec![
-        Ins { ins: n1.clone(), target: None },
-        jump_to(real_target),
-        jump_to(junk_at),
-    ];
-    let at = paired + 1;
-    code.insert_range(at, group);
-
-    // Second clone keeps the original flow: the paired instruction now points
-    // at a JMP back to the clone, so the value is tested twice.
-    let clone2 = Ins {
-        ins: {
-            let mut t = test;
-            t.c = 0;
-            t
-        },
+    let clone = code.ins.len();
+    code.push(Ins {
+        ins: code.ins[pos].ins.clone(),
         target: None,
-    };
-    let at2 = code.ins.len();
-    let back = at2;
-    code.push(Ins { ins: clone2.ins.clone(), target: None });
+    });
+    code.push(jump_to(true_target));
+    code.push(jump_to(fall_through));
+    // unreachable noise, kept because the original leaves junk behind too
+    let junk_at = if pos > 2 { rng.next(pos as i32 - 2) as usize } else { 0 };
     code.push(jump_to(junk_at));
-    code.push(jump_to(real_target));
-    // redirect the paired instruction through the bounce-back jump
-    if let Some(t) = code.ins[paired].target.as_mut() {
-        *t = back;
-    }
-    1
+
+    // the original's true path now detours through the clone
+    code.ins[paired].target = Some(clone);
+    Some(clone)
 }
 
 /// Opcode helpers shared with the VM generator.
