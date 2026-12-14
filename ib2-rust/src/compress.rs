@@ -28,83 +28,6 @@
 
 use crate::rng::DotNetRandom;
 
-/// Code points above this are the escape marker.
-pub const ESC: u8 = 126;
-/// Number of bytes that get a direct code.
-pub const ALPHABET_LEN: usize = 126;
-
-#[derive(Debug, Clone)]
-pub struct Alphabet {
-    /// `symbols[code] == byte`, length `ALPHABET_LEN`
-    pub symbols: Vec<u8>,
-}
-
-impl Alphabet {
-    /// The `ALPHABET_LEN` most frequent byte values, ties broken by value so
-    /// the result is reproducible.
-    pub fn train(data: &[u8]) -> Alphabet {
-        let mut freq = [0u64; 256];
-        for b in data {
-            freq[*b as usize] += 1;
-        }
-        let mut order: Vec<usize> = (0..256).collect();
-        order.sort_by(|a, b| freq[*b].cmp(&freq[*a]).then(a.cmp(b)));
-        Alphabet {
-            symbols: order.iter().take(ALPHABET_LEN).map(|v| *v as u8).collect(),
-        }
-    }
-
-    fn reverse(&self) -> [u8; 256] {
-        let mut map = [0xFFu8; 256];
-        for (i, s) in self.symbols.iter().enumerate() {
-            if map[*s as usize] == 0xFF {
-                map[*s as usize] = i as u8;
-            }
-        }
-        map
-    }
-
-    pub fn symbol(&self, code: u8) -> u8 {
-        self.symbols[code as usize]
-    }
-
-    /// Stage A: bytes -> codes (< 128).
-    pub fn to_codes(&self, data: &[u8]) -> Vec<u8> {
-        let rev = self.reverse();
-        let mut out = Vec::with_capacity(data.len() + data.len() / 16);
-        for b in data {
-            let c = rev[*b as usize];
-            if c != 0xFF {
-                out.push(c);
-            } else {
-                out.push(ESC);
-                out.push((b >> 4) & 0x0F);
-                out.push(b & 0x0F);
-            }
-        }
-        out
-    }
-
-    /// Inverse of `to_codes`.
-    pub fn from_codes(&self, codes: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(codes.len());
-        let mut i = 0;
-        while i < codes.len() {
-            let c = codes[i];
-            if c == ESC {
-                let hi = codes.get(i + 1).copied().unwrap_or(0);
-                let lo = codes.get(i + 2).copied().unwrap_or(0);
-                out.push((hi << 4) | (lo & 0x0F));
-                i += 3;
-            } else {
-                out.push(self.symbol(c));
-                i += 1;
-            }
-        }
-        out
-    }
-}
-
 /// The single string an obfuscated file carries.
 ///
 /// An earlier version emitted `unbase86('<payload>', n, '<alphabet>')`: a
@@ -197,83 +120,46 @@ pub fn bytes_for_digits(digits: usize) -> usize {
 /// A compressed stream, ready to be embedded.
 #[derive(Debug, Clone)]
 pub struct Compressed {
-    pub alphabet: Alphabet,
-    /// stage-B packed bytes
-    pub payload: Vec<u8>,
-    /// number of stage-A codes (so the inflater knows when to stop)
-    pub code_len: usize,
-    /// The payload as one opaque blob: the 86-symbol alphabet followed by the
-    /// base-86 digits of the whitened stream. Nothing in the emitted Lua says
-    /// which part is which — the decoder takes the first 86 symbols as the
-    /// alphabet and reads the rest with it. `None` when the base-86 form would
-    /// be longer than the escaped bytes it replaces.
+    /// The packed byte stream as one opaque base-86 blob (see [`encode_blob`]).
     pub base86: Option<Blob>,
 }
 
 /// Compress `data`; `None` if the result would not be smaller than embedding
 /// the stream verbatim (then the caller should store it raw).
+///
+/// "Compress" here is just the base-86 layer: eight-bit bytes become printable
+/// 86-ary digits, which is a 5/4 expansion in the worst case but needs no
+/// escape sequences at all — an escaped byte costs 4 characters, so anything
+/// above 31% non-printable wins. The old IronBrew pipeline fed this a 126-symbol
+/// Huffman-ish dictionary first; that table had to travel with the data and cost
+/// more than it saved (see the README).
 pub fn compress(data: &[u8]) -> Option<Compressed> {
     compress_with(data, None)
 }
 
-/// `base86` is the alphabet for the outer layer. A fresh random one is what
-/// makes every obfuscated file look different; passing an existing one keeps
-/// the encoder usable from tests without an RNG.
+/// `base86` is the alphabet for the base-86 layer. A fresh random one is what
+/// makes every obfuscated file look different; passing `None` falls back to a
+/// fixed order, which only the tests do.
 pub fn compress_with(
     data: &[u8],
     base86: Option<&mut DotNetRandom>,
 ) -> Option<Compressed> {
-    let mut alphabet = Alphabet::train(data);
-    let codes = alphabet.to_codes(data);
-    let payload = pack7(&codes);
-    // What each form costs as a Lua string literal, so small inputs can still
-    // fall back to the raw stream: the base-86 text plus its alphabet and the
-    // inner 126-symbol table (also base-86, see `obfuscator`), versus the raw
-    // bytes escaped one by one.
     let raw_cost: usize = data.iter().map(|b| escape_len(*b)).sum::<usize>();
-    let base86_cost = |packed: &[u8]| -> usize {
-        let full = packed.len() / 4;
-        let rem = packed.len() % 4;
-        let digits = full * 5 + if rem > 0 { digits_for(rem) } else { 0 };
-        // one literal: the alphabet as digits, then the payload digits
-        digits + digits_for(RADIX as usize)
-    };
-    match base86 {
-        Some(rng) => {
-            let al = Base86::random(rng);
-            if base86_cost(&payload) >= raw_cost {
-                return None;
-            }
-            // The codes are indices into the table, so its *order* carries no
-            // information: re-sorting it (and rewriting the codes to match)
-            // costs nothing and stops the table from being a frequency ranking
-            // — `zzzz` in the text used to mean "the most common byte".
-            crate::rng::shuffle(rng, &mut alphabet.symbols);
-            let codes = alphabet.to_codes(data);
-            let payload = pack7(&codes);
-            let text = encode_blob(&al, &payload);
-            Some(Compressed {
-                code_len: codes.len(),
-                alphabet,
-                payload,
-                base86: Some(Blob { alphabet: al, text }),
-            })
-        }
-        None => {
-            // the plain packed form: escaped bytes plus the escaped table
-            let packed_cost = payload.iter().map(|b| escape_len(*b)).sum::<usize>()
-                + ALPHABET_LEN * 4;
-            if packed_cost >= raw_cost {
-                return None;
-            }
-            Some(Compressed {
-                code_len: codes.len(),
-                alphabet,
-                payload,
-                base86: None,
-            })
-        }
+    let full = data.len() / 4;
+    let rem = data.len() % 4;
+    let digits = full * 5 + if rem > 0 { digits_for(rem) } else { 0 };
+    let blob_cost = digits + HEAD_DIGITS;
+    if blob_cost >= raw_cost {
+        return None;
     }
+    let al = match base86 {
+        Some(rng) => Base86::random(rng),
+        None => Base86 { symbols: Base86::pool() },
+    };
+    let text = encode_blob(&al, data);
+    Some(Compressed {
+        base86: Some(Blob { alphabet: al, text }),
+    })
 }
 
 fn escape_len(b: u8) -> usize {
@@ -282,88 +168,6 @@ fn escape_len(b: u8) -> usize {
         32..=126 => 1,
         _ => 4, // \ddd
     }
-}
-
-/// Stage B: eight 7-bit codes per seven bytes.
-pub fn pack7(codes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(codes.len() / 8 * 7 + 8);
-    for chunk in codes.chunks(8) {
-        let mut acc: u64 = 0;
-        for (i, c) in chunk.iter().enumerate() {
-            debug_assert!(*c < 128, "code {c} does not fit in 7 bits");
-            acc |= ((*c & 0x7F) as u64) << (7 * i);
-        }
-        let nbytes = (chunk.len() * 7 + 7) / 8;
-        for i in 0..nbytes {
-            out.push(((acc >> (8 * i)) & 0xFF) as u8);
-        }
-    }
-    out
-}
-
-/// Inverse of `pack7`.
-pub fn unpack7(packed: &[u8], code_len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(code_len);
-    for chunk in packed.chunks(7) {
-        let mut acc: u64 = 0;
-        for (i, b) in chunk.iter().enumerate() {
-            acc |= (*b as u64) << (8 * i);
-        }
-        for i in 0..8 {
-            if out.len() == code_len {
-                break;
-            }
-            out.push(((acc >> (7 * i)) & 0x7F) as u8);
-        }
-    }
-    out
-}
-
-/// Lua source for stage B + A, emitted once per obfuscated file.
-///
-/// `tbl` is the 126-byte alphabet as a Lua literal; `n` is the code count.
-pub fn inflate_lua() -> &'static str {
-    r#"
-local function inflate(s,n,tbl)
-	local Byte, Char, Sub, Concat, Floor = string.byte, string.char, string.sub, table.concat, math.floor
-	local o={};local j=0;local i=1;local L=#s
-	while i<=L and j<n do
-		local a = Byte(s,i)
-		local b = i+1<=L and Byte(s,i+1) or 0
-		local c = i+2<=L and Byte(s,i+2) or 0
-		local d = i+3<=L and Byte(s,i+3) or 0
-		local e = i+4<=L and Byte(s,i+4) or 0
-		local f = i+5<=L and Byte(s,i+5) or 0
-		local g = i+6<=L and Byte(s,i+6) or 0
-		-- codes 0..3 live in bits 0..27 (bytes 0..3)
-		local w = a+b*256+c*65536+d*16777216
-		-- codes 4..7 live in bits 28..55: the top nibble of byte 3 followed by
-		-- bytes 4..6. Keeping it in its own 28-bit word is what makes this
-		-- exact in doubles (2^56 would not be).
-		local y = Floor(d/16)+e*16+f*4096+g*1048576
-		for k=0,7 do
-			if j>=n then break end
-			local v
-			if k<4 then v=Floor(w/2^(7*k))%128 else v=Floor(y/2^(7*(k-4)))%128 end
-			j=j+1
-			o[j]=v
-		end
-		i=i+7
-	end
-	local r={};local p=1
-	while p<=n do
-		local v=o[p]
-		if v==126 then
-			r[#r+1]=Char((o[p+1] or 0)*16+(o[p+2] or 0))
-			p=p+3
-		else
-			r[#r+1]=Sub(tbl,v+1,v+1)
-			p=p+1
-		end
-	end
-	return Concat(r)
-end
-"#
 }
 
 pub fn unpack_lua() -> &'static str {
@@ -418,14 +222,13 @@ local function T(a)
 	local add=sum*7%256
 	local buf,last=grp(raw:sub(109),ix)
 	local prev=0
+	local out={}
 	for k=0,last do
 		local e=buf[k]
-		buf[k]=(inv*(e-add))%256
-		buf[k]=(buf[k]-prev)%256
+		local x=(inv*(e-add))%256
+		out[k+1]=Char((x-prev)%256)
 		prev=e
 	end
-	local out={}
-	for k=0,last do out[k+1]=Char(buf[k]) end
 	return Concat(out)
 end
 "#
@@ -435,30 +238,10 @@ end
 mod tests {
     use super::*;
 
-    fn roundtrip(data: &[u8]) -> Compressed {
-        let alphabet = Alphabet::train(data);
-        let codes = alphabet.to_codes(data);
-        assert!(codes.iter().all(|c| *c < 128), "stage A must yield 7-bit codes");
-        let packed = pack7(&codes);
-        let back_codes = unpack7(&packed, codes.len());
-        assert_eq!(back_codes, codes, "stage B must round-trip");
-        let back = alphabet.from_codes(&back_codes);
-        assert_eq!(back, data, "stage A must round-trip");
-        Compressed {
-            alphabet,
-            payload: packed,
-            code_len: codes.len(),
-            base86: None,
-        }
-    }
-
-    #[test]
-    fn pack7_handles_every_length() {
-        for n in 0..40usize {
-            let data: Vec<u8> = (0..n).map(|i| ((i * 11) % 128) as u8).collect();
-            let p = pack7(&data);
-            assert_eq!(unpack7(&p, data.len()), data, "n={n}");
-        }
+    fn blob_of(data: &[u8], seed: i32) -> Blob {
+        let mut rng = DotNetRandom::new(seed);
+        let c = compress_with(data, Some(&mut rng)).expect("compresses");
+        c.base86.expect("base86 layer")
     }
 
     #[test]
@@ -470,47 +253,63 @@ mod tests {
             data.push(((i * 3) % 128) as u8);
             data.push(0);
         }
-        roundtrip(&data);
+        let blob = blob_of(&data, 7);
+        let (_, got) = blob.decode();
+        assert_eq!(got, data);
     }
 
     #[test]
     fn roundtrips_all_256_values() {
         let data: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
-        roundtrip(&data);
+        let blob = blob_of(&data, 7);
+        let (_, got) = blob.decode();
+        assert_eq!(got, data);
     }
 
     #[test]
-    fn roundtrips_binary_noise_heavy_in_escapes() {
-        // every byte equally likely: no alphabet can help, escalation path must
-        // still be lossless
-        let data: Vec<u8> = (0..8192u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
-        roundtrip(&data);
+    fn roundtrips_noise() {
+        let data: Vec<u8> = (0..8192u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+            .collect();
+        let blob = blob_of(&data, 7);
+        let (_, got) = blob.decode();
+        assert_eq!(got, data);
+    }
+
+    #[test]
+    fn every_length_round_trips() {
+        for n in 0..300usize {
+            let data: Vec<u8> = (0..n).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+            let mut rng = DotNetRandom::new(7);
+            let text = encode_blob(&Base86::random(&mut rng), &data);
+            let (_, got) = decode_blob(&text);
+            assert_eq!(got, data, "n={n}");
+        }
     }
 
     #[test]
     fn compress_beats_raw_on_chunk_like_data() {
+        // the win over raw is Lua's escaping: an escaped byte costs 4 chars
         let mut data = Vec::new();
         for i in 0..100_000u32 {
-            data.push((i % 37) as u8); // opcodes
-            data.push(0); // high byte of a u16
-            data.push((i % 250) as u8); // argument
+            data.push((i % 37) as u8);
+            data.push(0);
+            data.push((i % 250) as u8);
             data.push(0);
         }
-        // 7-bit packing cannot beat the raw size by itself (it is 7/8), the win
-        // comes from Lua's escaping: raw bytes cost up to 4 chars each.
-        // 7-bit packing alone is 7/8 of raw; the remaining gap in the emitted
-        // file comes from Lua escaping (raw bytes often cost 4 chars each).
-        // this stream compresses to 7/8 via packing; the escaping in the real
-        // emitter is where the extra win comes from, so just verify correctness
-        let alphabet = Alphabet::train(&data);
-        let codes = alphabet.to_codes(&data);
-        let payload = pack7(&codes);
-        assert_eq!(alphabet.from_codes(&unpack7(&payload, codes.len())), data);
-        // stage B always yields exactly 7 bytes per 8 stage-A codes
-        assert_eq!(payload.len(), (codes.len() * 7 + 7) / 8);
-        // and on a *high entropy* stream no compression is claimed
-        let noise: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
-        assert!(compress(&noise).is_none() || compress(&noise).unwrap().payload.len() > 0);
+        let mut rng = DotNetRandom::new(7);
+        let c = compress_with(&data, Some(&mut rng)).expect("base86 wins on this stream");
+        let blob = c.base86.unwrap();
+        // 5 digits per 4 bytes plus the 108-digit head
+        assert_eq!(blob.text.len(), data.len() / 4 * 5 + HEAD_DIGITS);
+        assert_eq!(blob.decode().1, data);
+    }
+
+    #[test]
+    fn tiny_inputs_fall_back_to_raw() {
+        // a one-byte input: the head alone is longer than quoting one byte
+        let mut rng = DotNetRandom::new(7);
+        assert!(compress_with(&[65u8], Some(&mut rng)).is_none());
     }
 }
 
@@ -840,21 +639,18 @@ mod base86_tests {
     }
 
     #[test]
-    fn whitening_removes_the_padding_zeros() {
-        // 7-bit packing leaves a padding group in every fourth byte, so real
-        // payloads are ~48% zero (measured on `demo.lua`: 488 of 1019 bytes).
-        // A low-entropy code stream reproduces that: codes below 4 pack into
-        // the top bits and leave whole bytes at zero.
-        // 7-bit codes land in bits 7i..7i+6, so 7 of every 8 codes straddle a
-        // byte boundary and the last byte of each group is mostly padding
-        let codes: Vec<u8> = (0..600u32)
-            .map(|i| match i % 8 {
-                1 | 3 => 0x40,
-                6 => 0x20,
-                _ => 0,
+    fn whitening_removes_the_zeros() {
+        // Instruction streams are full of zero bytes: every u16 argument has a
+        // high byte of zero, which used to be 48% of `demo.lua`'s payload. Left
+        // alone, all of those collapse onto one base-86 symbol and the text
+        // reads as a handful of repeated tokens instead of noise.
+        let packed: Vec<u8> = (0..600u32)
+            .map(|i| match i % 4 {
+                0 => 0,
+                2 => 0,
+                _ => (i % 7) as u8,
             })
             .collect();
-        let packed = pack7(&codes);
         let zeros = packed.iter().filter(|b| **b == 0).count();
         assert!(zeros * 3 > packed.len(), "test input must be mostly zeros");
 
@@ -863,8 +659,7 @@ mod base86_tests {
         let distinct = masked.iter().collect::<std::collections::BTreeSet<_>>().len();
         assert!(
             distinct > 20,
-            "whitening left only {distinct} distinct values ({} zeros before)",
-            zeros
+            "whitening left only {distinct} distinct values ({zeros} zeros before)"
         );
     }
 
@@ -944,7 +739,7 @@ mod base86_tests {
         // and decoding gives back the payload, with no extra arguments
         let (al, got) = blob.decode();
         assert_eq!(al.symbols, blob.alphabet.symbols);
-        assert_eq!(got, c.payload);
+        assert_eq!(got, data);
     }
 
     #[test]

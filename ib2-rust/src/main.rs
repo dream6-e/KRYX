@@ -302,13 +302,12 @@ fn main() {
             if verbose {
                 let s = &res.stats;
                 eprintln!(
-                    "protos={} instrs={} virtuals={} (mutations={}) raw={} packed={} compressed={}",
+                    "protos={} instrs={} virtuals={} (mutations={}) raw={} compressed={}",
                     s.protos,
                     s.instructions,
                     s.virtual_opcodes,
                     s.mutations_used,
                     s.raw_bytes,
-                    s.packed_bytes,
                     s.compressed
                 );
                 if s.base86 {

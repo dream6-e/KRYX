@@ -63,16 +63,12 @@ pub struct Stats {
     pub virtual_opcodes: usize,
     pub mutations_used: usize,
     pub raw_bytes: usize,
-    pub packed_bytes: usize,
     pub compressed: bool,
     /// The outer base-86 layer was used, with a randomly shuffled alphabet.
     pub base86: bool,
     /// Characters of the base-86 string (the payload as it appears in the file).
     pub base86_bytes: usize,
     pub base86_alphabet: String,
-    /// `inflate(T(...),n,T(...))` — the expression the shell evaluates to get
-    /// the bytecode stream. Kept out of `lua` so the decoder appears once.
-    pub bytecode_expr: Option<String>,
     pub cflow: cflow::Stats,
     /// Bytes of generated Lua put into the minifier.
     pub lua_before_minify: usize,
@@ -129,48 +125,26 @@ impl Obfuscator {
             virtual_opcodes: plan.virtuals.len(),
             mutations_used: plan.mutations_used,
             raw_bytes: raw.len(),
-            packed_bytes: raw.len(),
             cflow: cflow_stats,
             ..Default::default()
         };
 
         let bytecode_lua = if self.settings.bytecode_compress {
-            // The payload leaves the process as one printable base-86 string
-            // written with a fresh random alphabet, so the file carries no
-            // escape sequences and no two runs look alike.
+            // The byte stream leaves the process as one printable base-86 blob
+            // written with a fresh random alphabet: no escape sequences, no
+            // dictionary to ship alongside it, and no two runs look alike.
             match compress::compress_with(&raw, Some(&mut rng)) {
                 Some(c) => {
                     stats.compressed = true;
-                    stats.packed_bytes = c.payload.len();
                     match c.base86.as_ref() {
                         Some(blob) => {
                             stats.base86 = true;
                             stats.base86_bytes = blob.text.len();
-                            stats.base86_alphabet = String::from_utf8_lossy(&blob.alphabet.symbols)
-                                .into_owned();
-                            // Both the payload and the 126-symbol table travel
-                            // as the same kind of opaque blob: each carries its
-                            // own alphabet inside its digit stream, so neither
-                            // has a readable prefix.
-                            // A fresh alphabet for the inner blob: if both
-                            // literals shared one, their identical 108-digit
-                            // heads would announce "this is a header".
-                            let inner = compress::encode_blob(
-                                &compress::Base86::random(&mut rng),
-                                &c.alphabet.symbols,
-                            );
-                            format!(
-                                "local ByteString=inflate(T('{}'),{},T('{}'));",
-                                blob.text, c.code_len, inner
-                            )
+                            stats.base86_alphabet =
+                                String::from_utf8_lossy(&blob.alphabet.symbols).into_owned();
+                            format!("local ByteString=T('{}');", blob.text)
                         }
-                        None => format!(
-                            "{}\nlocal ByteString=inflate('{}',{},'{}');",
-                            inflate_runtime(),
-                            crate::lua::escape(&c.payload),
-                            c.code_len,
-                            crate::lua::escape(&c.alphabet.symbols)
-                        ),
+                        None => format!("local ByteString='{}';", crate::lua::escape(&raw)),
                     }
                 }
                 None => format!("local ByteString='{}';", crate::lua::escape(&raw)),
@@ -190,9 +164,8 @@ impl Obfuscator {
         // The decoder lives inside the chunk, ahead of the data it reads, so it
         // resolves the chunk's own aliases instead of needing global copies.
         let bytecode_lua = format!(
-            "{}\n{}\n{}",
+            "{}\n{}",
             compress::unpack_lua().trim(),
-            compress::inflate_lua().trim(),
             bytecode_lua.trim_end()
         );
         let mut lua = vmgen::emit_vm(
@@ -227,9 +200,9 @@ impl Obfuscator {
     }
 }
 
-/// The Lua side of `compress.rs`: 7-bit unpack + 126-symbol alphabet.
-pub fn inflate_runtime() -> String {
-    crate::compress::inflate_lua().to_string()
+/// The Lua side of `compress.rs`: the base-86 decoder.
+pub fn unpack_runtime() -> String {
+    crate::compress::unpack_lua().to_string()
 }
 
 pub const WATERMARK: &str = "\n--[[ IronBrew:tm: obfuscation; Version 2.7.0 ]]\n";
