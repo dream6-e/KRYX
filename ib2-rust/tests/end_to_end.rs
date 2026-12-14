@@ -539,6 +539,38 @@ fn bytecode_payload_is_printable_and_escape_free() {
 }
 
 #[test]
+fn the_result_is_one_table_with_numbered_libraries() {
+    // The program is a single table literal whose first twelve keys are the
+    // library functions it uses, followed by one `[letter]=function(s)` per
+    // section, entered through one method call at the end.
+    let src = "print('hi')\n";
+    let proto = match compile(src) {
+        Some(p) => p,
+        None => return,
+    };
+    let res = Obfuscator::new(ObfuscationSettings::default(), 7)
+        .run_chunk(&proto)
+        .unwrap();
+    assert!(
+        res.lua.starts_with("return({[1]=string.byte"),
+        "not a table: {}",
+        &res.lua[..60.min(res.lua.len())]
+    );
+    assert!(res.lua.ends_with("()end;}):") || res.lua.contains("end;}):"));
+    // the old flat form is gone: no top-level alias declarations
+    for gone in ["local Byte", "local Char", "local Concat", "local Floor"] {
+        assert!(!res.lua.contains(gone), "{gone} survived");
+    }
+    // every library is reachable as a numbered key
+    for key in 1..=12 {
+        assert!(
+            res.lua.contains(&format!("[{key}]=")),
+            "library {key} missing"
+        );
+    }
+}
+
+#[test]
 fn the_decoder_never_raises() {
     // An `error()` inside the decoder is a free oracle for anyone poking at the
     // file: flip a symbol, and the decoder tells you whether you landed on

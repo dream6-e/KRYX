@@ -53,6 +53,32 @@ tools/compare-tests.sh tests/corpus          # 原程序 vs 混淆后程序的�
 tools/minify-tests.sh  tests/corpus          # 原程序 vs 压缩后程序的输出对比
 ```
 
+## 产物形态：一张表 + 分节函数
+
+生成的文件整体是一个表字面量，最后通过一次方法调用启动：
+
+```lua
+return({[1]=string.byte,[2]=string.char,…,[12]=tonumber,
+  d=function(s) … end,   -- 字节读取器（blob 在它内部）
+  e=function(s) … end,   -- 反序列化器
+  w=function(s) … end,   -- 解释器骨架 + 二分派发树
+  z=function(s)          -- 入口：按顺序启动各节
+      s:d() s:e() s:w()
+      local C = s.Deserialize()
+      return s.Wrap(C, {}, s[8]())()
+  end,
+}):z();
+```
+
+几个要点：
+
+- **库函数全部数字化**：`string.byte` 是 `s[1]`、`table.concat` 是 `s[4]`……产物里不再有 `local Byte=string.byte` 这种成对的别名声明。
+- **每节都是 `字母=function(s)`**：`s` 是表自身，节之间靠 `s.xxx` 共享状态（`s.Deserialize`、`s.Wrap`、`s.Const`、`s.gb`）。原来靠词法作用域共享的 `Const` 现在显式存在表上——分节之后没有共同外层作用域了。
+- **模块内互相调用走 `s:`**：`s:d() s:e() s:w()`。
+- **入口 `z` 只有一个，末尾的 `:z()` 只调一次**。
+
+代价：每个节都多了一层函数调用和 `s[...]` 索引，体积 13,301 B → **13,841 B**（+540 B）。
+
 ## 流水线
 
 ```

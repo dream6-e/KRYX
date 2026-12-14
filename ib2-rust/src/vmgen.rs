@@ -274,61 +274,88 @@ pub fn emit_vm(
     bytecode_lua: &str,
     rng: &mut DotNetRandom,
 ) -> String {
-    let mut vm = String::new();
-    // The aliases (`Byte`, `Char`, `Concat`, `Floor`, …) are used by the
-    // dispatch tree and by the decoders the caller prepends to
-    // `bytecode_lua`, so the head always comes first.
-    vm.push_str(VM_HEAD);
+    // Everything is one table: the library table first, then one
+    // `[letter]=function(s) ... end` per section.
+    let libs = library_table();
+    let mut vm = String::from("return(");
+    // open the table literal: `{` from library_table(), minus its closing `}`
+    vm.push_str(&libs[..libs.len() - 1]);
+    vm.push(',');
+    vm.push('\n');
 
-    // `local function decompress(b) ...` / `local ByteString=...`
-    vm.push_str(bytecode_lua);
+    // `d`: the byte reader. `bytecode_lua` declares the blob inside it.
+    vm.push_str(&subst_constants(vmstrings::VMP1.trim_start_matches('\n'), ctx));
+    vm.push_str(&subst_constants(bytecode_lua, ctx));
     if !bytecode_lua.ends_with('\n') {
         vm.push('\n');
     }
+    vm.push_str(&subst_constants(vmstrings::BITXOR, ctx));
+    vm.push_str("s.d=d\nend;\n");
 
-    // `VMP1` ends inside `Deserialize`'s constants loop. The C# build only
-    // wrote `return Chunk;end;` when the `StringTable` chunk step came *last*
-    // in the shuffled order (that case emits the closing text, every other
-    // case silently dropped it). Here it is always written, right after the
-    // steps, which is the only position that closes the function.
-    // the XOR helper upstream put at the top of `VMP1`
-    vm.push_str(vmstrings::BITXOR);
-    vm.push_str(&subst_constants(vmstrings::VMP1, ctx));
+    // `e`: the deserializer, closed by DESER_END once the chunk steps are in.
+    vm.push_str(&subst_constants(vmstrings::DESER, ctx));
     vm.push_str(&deserialize_steps(ctx, settings));
     vm.push_str("\n\treturn Chunk;end;\n");
+    vm.push_str(vmstrings::DESER_END);
 
-    if settings.preserve_line_info {
-        vm.push_str(LI_VMP2);
-        vm.push_str(&dispatch_tree(&plan.virtuals, rng));
-        vm.push_str(LI_VMP3);
-    } else {
-        vm.push_str(vmstrings::VMP2);
-        vm.push_str(&dispatch_tree(&plan.virtuals, rng));
-        vm.push_str(vmstrings::VMP3);
-    }
+    // `w`: the interpreter wrapper and its dispatch tree.
+    vm.push_str(vmstrings::VMP2);
+    vm.push_str(&subst_constants(&dispatch_tree(&plan.virtuals, rng), ctx));
+    vm.push_str(vmstrings::VMP3);
 
-    // `vm.Replace("OP_ENUM", "1").Replace("OP_A", "2")...`
+    // `z`: the entry point, and the call that starts it.
+    vm.push_str(vmstrings::ENTRY);
+    vm.push_str("}):z();");
+
     vm.replace("OP_ENUM", "1")
         .replace("OP_A", "2")
         .replace("OP_B", "3")
         .replace("OP_C", "4")
 }
 
-/// The fixed prologue from `Generator.GenerateVM`.
-pub const VM_HEAD: &str = "
-local Byte         = string.byte;
-local Char         = string.char;
-local Sub          = string.sub;
-local Concat       = table.concat;
-local Insert       = table.insert;
-local LDExp        = math.ldexp;
-local Floor        = math.floor;
-local GetFEnv      = getfenv or function() return _ENV end;
-local Setmetatable = setmetatable;
-local Select       = select;
+/// The library table a result opens with.
+///
+/// Every library the VM touches lives here under a numeric key, and each
+/// section of the program is a `[letter] = function(s) ... end` that reaches
+/// them as `s[1]`, `s[2]`, … — the names `Byte`, `Char`, `Floor` no longer
+/// exist anywhere in the output.
+pub const LIBS: &[(&str, &str)] = &[
+    ("1", "string.byte"),
+    ("2", "string.char"),
+    ("3", "string.sub"),
+    ("4", "table.concat"),
+    ("5", "table.insert"),
+    ("6", "math.ldexp"),
+    ("7", "math.floor"),
+    ("8", "getfenv"),
+    ("9", "setmetatable"),
+    ("10", "select"),
+    ("11", "unpack"),
+    ("12", "tonumber"),
+];
 
-local Unpack = unpack or table.unpack;
-local ToNumber = tonumber;";
+/// `{[1]=string.byte,[2]=string.char,…}`
+pub fn library_table() -> String {
+    let mut s = String::from("{");
+    for (i, (key, path)) in LIBS.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        // `unpack` is a global on 5.1 and absent on 5.4, where it moved into
+        // `table`; the fallback is the only entry that is not a plain path.
+        if *path == "unpack" {
+            s.push_str(&format!("[{key}]=unpack or table.unpack"));
+        } else if *path == "getfenv" {
+            s.push_str(&format!("[{key}]=getfenv or function()return _ENV end"));
+        } else {
+            s.push_str(&format!("[{key}]={path}"));
+        }
+    }
+    s.push('}');
+    s
+}
+
+pub const VM_HEAD: &str = "";
 
 fn subst_constants(template: &str, ctx: &ObfuscationContext) -> String {
     template

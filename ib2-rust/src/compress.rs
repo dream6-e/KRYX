@@ -261,7 +261,7 @@ local function groupat(g)
 	G[g]=grp
 	return grp
 end
-local function gb(j)
+gb=function(j)
 	if not Ready then setup() end
 	while At<=j do
 		local g=Floor(At/4)
