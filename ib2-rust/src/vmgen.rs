@@ -278,7 +278,7 @@ pub fn emit_vm(
     // `[letter]=function(s) ... end` per section.
     let keys = LibKeys::random(rng);
     let nm = Names::random(rng);
-    let libs = library_table(&keys);
+    let libs = library_table(&keys, rng);
     let mut vm = String::from("return(");
     // open the table literal: `{` from library_table(), minus its closing `}`
     vm.push_str(&libs[..libs.len() - 1]);
@@ -510,18 +510,24 @@ fn ident(rng: &mut DotNetRandom) -> String {
     }
 }
 
-/// `{[k]=string.byte,[k]=string.char,…}` with the keys in [`LibKeys`] order.
-pub fn library_table(k: &LibKeys) -> String {
+/// `{[k]=string.byte,[k]=string.char,…}`, with both the keys and the slot order
+/// drawn at random. Shuffling only the keys is not enough: if the entries keep
+/// coming out in `LIBS` order then position one is always `string.byte`, and a
+/// reader can recover the whole map without touching a single key.
+pub fn library_table(k: &LibKeys, rng: &mut DotNetRandom) -> String {
+    let mut order: Vec<usize> = (0..LIBS.len()).collect();
+    crate::rng::shuffle(rng, &mut order);
     let mut s = String::from("{");
-    for (i, (_, path)) in LIBS.iter().enumerate() {
-        if i > 0 {
+    for (slot, i) in order.into_iter().enumerate() {
+        if slot > 0 {
             s.push(',');
         }
+        let path = LIBS[i].1;
         // `unpack` is a global on 5.1 and absent on 5.4, where it moved into
         // `table`; `getfenv` likewise. Those two need a fallback expression.
-        if *path == "unpack" {
+        if path == "unpack" {
             s.push_str(&format!("[{}]=unpack or table.unpack", k.get(i)));
-        } else if *path == "getfenv" {
+        } else if path == "getfenv" {
             s.push_str(&format!("[{}]=getfenv or function()return _ENV end", k.get(i)));
         } else {
             s.push_str(&format!("[{}]={path}", k.get(i)));

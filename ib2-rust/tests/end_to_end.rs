@@ -588,6 +588,46 @@ fn the_result_is_one_table_with_numbered_libraries() {
 }
 
 #[test]
+fn the_library_entries_are_not_in_a_fixed_slot_order() {
+    // Random number keys are not enough on their own: if the twelve entries
+    // still come out in the same order every run, position one is always
+    // `string.byte` and a reader can rebuild the map by counting. Draw several
+    // seeds and require the first entry to vary, and the whole order to differ.
+    let proto = match compile("print('hi')\n") {
+        Some(p) => p,
+        None => return,
+    };
+    let mut orders: Vec<Vec<String>> = Vec::new();
+    for seed in 1..=12 {
+        let res = Obfuscator::new(ObfuscationSettings::default(), seed)
+            .run_chunk(&proto)
+            .unwrap();
+        let head = &res.lua[..res.lua.find("=function(").unwrap_or(res.lua.len())];
+        // each entry is `[<key>]=<expr>`; take the expression, which is the
+        // part that used to be pinned to `LIBS` order
+        let mut order = Vec::new();
+        for entry in head.split('[').skip(1) {
+            if let Some(eq) = entry.find("]=") {
+                let rest = &entry[eq + 2..];
+                let end = rest.find(',').unwrap_or(rest.len());
+                order.push(rest[..end].to_string());
+            }
+        }
+        assert_eq!(order.len(), 12, "seed {seed}: {order:?}");
+        orders.push(order);
+    }
+    let firsts: std::collections::HashSet<&str> =
+        orders.iter().map(|o| o[0].as_str()).collect();
+    assert!(
+        firsts.len() > 1,
+        "the first library slot is the same every seed: {:?}",
+        orders.iter().map(|o| &o[0]).collect::<Vec<_>>()
+    );
+    let distinct: std::collections::HashSet<&Vec<String>> = orders.iter().collect();
+    assert!(distinct.len() > 1, "every seed produced the same slot order");
+}
+
+#[test]
 fn the_decoder_never_raises() {
     // An `error()` inside the decoder is a free oracle for anyone poking at the
     // file: flip a symbol, and the decoder tells you whether you landed on
