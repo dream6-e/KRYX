@@ -494,16 +494,20 @@ const RESERVED: &[&str] = &[
     "true", "until", "while",
 ];
 
+/// Draw one generated identifier: 1 or 2 characters, never 3.
+///
+/// The name is used for section keys and the shared fields on `s`, so it has
+/// to stay short: a reader scanning the output should see `a`, `b`, `gv`, not
+/// a mix of lengths that stands out. Two-letter names are drawn first in the
+/// caller's loop, but the general shape here is "first letter, optional
+/// second letter from the full identifier alphabet".
 fn ident(rng: &mut DotNetRandom) -> String {
     const FIRST: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const REST: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     loop {
-        // start with two letters, so one-letter words (the only way to hit a
-        // keyword by luck at that length) never come up
         let mut s = String::new();
         s.push(FIRST[rng.next(FIRST.len() as i32) as usize] as char);
-        s.push(REST[rng.next(FIRST.len() as i32) as usize] as char);
-        for _ in 0..rng.next(2) {
+        if rng.next(2) == 1 {
             s.push(REST[rng.next(REST.len() as i32) as usize] as char);
         }
         if !RESERVED.contains(&s.as_str()) {

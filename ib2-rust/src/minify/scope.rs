@@ -614,7 +614,12 @@ impl Binder {
                 Kind::Op => match self.sym_at(i) {
                     "(" | "{" => return self.primaryexp(i),
                     "..." => return i + 1,
-                    "-" => {
+                    // unary operators: `-x` and the length operator `#x`. A
+                    // missing `#` here makes `expr` stop before the operand,
+                    // which desynchronises the whole block walk: the enclosing
+                    // function never exits its scope, and names after it bind
+                    // to the wrong local.
+                    "-" | "#" => {
                         i += 1;
                         continue;
                     }

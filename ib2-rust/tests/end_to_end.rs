@@ -332,6 +332,115 @@ fn minified_names_are_one_or_two_letters() {
 }
 
 #[test]
+fn length_operator_does_not_desync_the_renamer() {
+    // `#x` is a unary operator just like `-x`. When `simple_expr` forgot it,
+    // the expression walk stopped before the operand, the enclosing function
+    // never left its scope, and the `:s()` at the end of the program picked up
+    // the function's parameter binding -- renaming the method call and turning
+    // the whole file into a runtime error. The minifier must leave `:s` alone.
+    let cases = [
+        "return({s=function(s)end,Yh=function(s) for q=1,#x do end end}):s();",
+        "return({s=function(s)end,Yh=function(s) local y=#x end}):s();",
+        "local t={1,2,3} local function f(a) return #a, #t end print(f(t))",
+        "local s='abc' print(#s, -#s)",
+    ];
+    for src in cases {
+        let out = ib2::minify::minify(src, &ib2::minify::Options::default()).unwrap();
+        if src.starts_with("return({s=") {
+            assert!(
+                out.text.ends_with("}):s();") || out.text.contains("}):s()"),
+                "the method call was renamed: {}",
+                out.text
+            );
+        }
+    }
+    // and the programs still run to the same answer
+    let plain = run("local t={1,2,3} local function f(a) return #a, #t end print(f(t))")
+        .expect("reference run");
+    let out = ib2::minify::minify(
+        "local t={1,2,3} local function f(a) return #a, #t end print(f(t))",
+        &ib2::minify::Options::default(),
+    )
+    .unwrap();
+    assert_eq!(run(&out.text).expect("minified run"), plain);
+}
+
+#[test]
+fn generated_vm_names_are_one_or_two_characters() {
+    // Section keys and the shared fields on `s` are drawn from `ident()`. A
+    // three-character name stands out in a file where every other identifier
+    // is one or two characters, so the generator must never produce one.
+    let proto = match compile("print('hi')\n") {
+        Some(p) => p,
+        None => return,
+    };
+    for seed in [1, 7, 42, 99] {
+        let mut ob = Obfuscator::new(ObfuscationSettings::default(), seed);
+        ob.minify_output = false;
+        let res = ob.run_chunk(&proto).unwrap();
+        // fields assigned on the shared table: `s.<name> =`
+        // The payload is a long-bracket string full of punctuation, including
+        // `.name=`-looking runs; it holds no identifiers at all, so blank it
+        // out before scanning.
+        let mut text = String::new();
+        let mut rest = res.lua.as_str();
+        while let Some(i) = rest.find("([=[") {
+            text.push_str(&rest[..i]);
+            match rest[i..].find("]=])") {
+                Some(e) => {
+                    text.push_str("[[BLOB]]");
+                    rest = &rest[i + e + 4..];
+                }
+                None => {
+                    text.push_str(&rest[i..]);
+                    rest = "";
+                }
+            }
+        }
+        text.push_str(rest);
+        let mut names: Vec<String> = Vec::new();
+        let mut i = 0;
+        let t = text.as_bytes();
+        while i + 3 < t.len() {
+            if t[i] == b'.' && (t[i - 1].is_ascii_alphanumeric() || t[i - 1] == b'_') {
+                let mut j = i + 1;
+                while j < t.len() && (t[j].is_ascii_alphanumeric() || t[j] == b'_') {
+                    j += 1;
+                }
+                // `s.name =` (the LHS of a field assignment)
+                let mut k = j;
+                while k < t.len() && t[k] == b' ' {
+                    k += 1;
+                }
+                if k < t.len() && t[k] == b'=' && (k + 1 >= t.len() || t[k + 1] != b'=') {
+                    let name = &text[i + 1..j];
+                    // library lookups are `math.ldexp` style paths, skip them
+                    let before = &text[i.saturating_sub(6)..i];
+                    if !before.contains("math") && !before.contains("string") && !before.contains("table") {
+                        names.push(name.to_string());
+                    }
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+        assert!(!names.is_empty(), "no field assignments found");
+        for n in &names {
+            if n == "__index" || n == "__newindex" {
+                continue; // Lua metatable keys, not generated names
+            }
+            assert!(
+                n.len() <= 2,
+                "seed {seed}: generated name {n:?} is {} characters: {}",
+                n.len(),
+                res.lua
+            );
+        }
+    }
+}
+
+#[test]
 fn unused_locals_and_functions_disappear() {
     let src = "local unused = 1 local kept = 2 \
                function never_called(a) return a end \
