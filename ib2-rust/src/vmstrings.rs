@@ -12,7 +12,6 @@
 
 pub const VMP1: &str = r#"
 [S0]=function(s)
-local Byte,Char,Sub,Concat,LDExp,Floor,Select=[KEY0],[KEY1],[KEY2],[KEY3],[KEY5],[KEY6],[KEY9];
 -- Stage 1: bit extraction. A tiny helper of its own so the read path is not
 -- one long function that a reader can follow from top to bottom.
 [F_gBit]=function(Bit, Start, End)
@@ -65,7 +64,7 @@ end;
 	elseif (Exponent == 2047) then
 		return (Mantissa == 0) and (Sign * (1 / 0)) or (Sign * (0 / 0));
 	end;
-	return LDExp(Sign, Exponent - 1023) * (IsNormal + (Mantissa / (2 ^ 52)));
+	return [KEY5](Sign, Exponent - 1023) * (IsNormal + (Mantissa / (2 ^ 52)));
 end;
 [F_gSizet]=function() return [F_gBits32]() end;
 [F_gInt]=function() return [F_gBits32]() end;
@@ -76,16 +75,16 @@ end;
 		if (Len == 0) then return ''; end;
 	end;
 	Str = {}
-	for Idx = 0, Len - 1 do Str[Idx + 1] = Char([F_gb]([F_Pos] + Idx)) end
-	Str = Concat(Str)
+	for Idx = 0, Len - 1 do Str[Idx + 1] = [KEY1]([F_gb]([F_Pos] + Idx)) end
+	Str = [KEY3](Str)
 	[F_Pos] = [F_Pos] + Len;
 	local FStr = {}
 	for Idx = 1, #Str do
-		FStr[Idx] = Char([F_BitXOR](Byte(Sub(Str, Idx, Idx)), XOR_KEY))
+		FStr[Idx] = [KEY1]([F_BitXOR]([KEY0]([KEY2](Str, Idx, Idx)), XOR_KEY))
 	end
-	return Concat(FStr);
+	return [KEY3](FStr);
 end;
-[F__R]=function(...) return {...}, Select('#', ...) end
+[F__R]=function(...) return {...}, [KEY9]('#', ...) end
 "#;
 
 pub const DESER: &str = r#"
@@ -123,8 +122,6 @@ end;
 
 pub const VMP2: &str = r#"
 [S2]=function(s)
-local PCall,Unpack,Select,Setmetatable,GetFEnv,ToNumber =
-      pcall, [KEY10], [KEY9], [KEY8], [KEY7], [KEY11]
 [ARITHMETIC_HELPER]
 -- Stage 1: unpack the chunk. Stage 2 is the anonymous closure it returns, and
 -- stage 3 is the instruction loop inside that closure.
@@ -155,8 +152,8 @@ local function Wrap(Chunk, Upvalues, Env)
 		local Top = -1;
 		-- Stage 3: argument marshalling, split off so the dispatch loop starts
 		-- with its tables already populated.
-		local Vararg, Stk = spread({...}, Select('#', ...) - 1, Params)
-		local PCount = Select('#', ...) - 1;
+		local Vararg, Stk = spread({...}, [KEY9]('#', ...) - 1, Params)
+		local PCount = [KEY9]('#', ...) - 1;
 		local Lupvals = {};
 		local Varargsz = PCount - Params + 1
 		local Inst;
@@ -191,18 +188,18 @@ end;
 "#;
 
 pub const VMP2_LI: &str = r#"
-local PCall = pcall
 local function Wrap(Chunk, Upvalues, Env)
 	local Instr = Chunk[1];
 	local Proto = Chunk[2];
 	local Params = Chunk[3];
+	local Lines = Chunk[4];
 
 	return function(...)
 		local InstrPoint = 1;
 		local Top = -1;
 
 		local Args = {...};
-		local PCount = Select('#', ...) - 1;
+		local PCount = [KEY9]('#', ...) - 1;
 
 		local function Loop()
 			local Instr  = Instr; 
@@ -238,24 +235,24 @@ pub const VMP3_LI: &str = r#"
 			end;
 		end;
 
-		A, B = _R(PCall(Loop))
+		A, B = _R([KEY12](Loop))
 		if not A[1] then
-			local line = Chunk[7][InstrPoint] or '?'
-			error('ERROR IN IRONBREW SCRIPT [LINE ' .. line .. ']:' .. A[2])
+			local line = Lines[InstrPoint] or '?'
+			[KEY15]('ERROR IN IRONBREW SCRIPT [LINE ' .. line .. ']:' .. A[2])
 		else
-			return Unpack(A, 2, B)
+			return [KEY10](A, 2, B)
 		end;
 	end;
 end;	
-return Wrap(Deserialize(), {}, GetFEnv())();
+return Wrap(Deserialize(), {}, [KEY7]())();
 "#;
 
-pub const BITXOR: &str = r#"[F_BitXOR] = bit and bit.bxor or function(a,b)
+pub const BITXOR: &str = r#"[F_BitXOR] = [KEY16] or function(a,b)
     local p,c=1,0
     while a>0 or b>0 do
         local ra,rb=a%2,b%2
         if ra~=rb then c=c+p end
-        a,b,p=Floor((a-ra)/2),Floor((b-rb)/2),p*2
+        a,b,p=[KEY6]((a-ra)/2),[KEY6]((b-rb)/2),p*2
     end
     return c
 end

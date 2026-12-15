@@ -257,51 +257,51 @@ pub static OPS: &[OpDef] = &[
     // 62: OpTestSetC
     OpDef { name: "OpTestSetC", cond: c62, mut_: Mut::M20, obf: "local B=Stk[Inst[OP_C]];if not B then InstrPoint=InstrPoint+1;else Stk[Inst[OP_A]]=B;InstrPoint=Inst[OP_B];end;" },
     // 63: OpCall
-    OpDef { name: "OpCall", cond: c63, mut_: Mut::M8, obf: "\nlocal A = Inst[OP_A]\nlocal Results = { Stk[A](Unpack(Stk, A + 1, Inst[OP_B])) };\nlocal Edx = 0;\nfor Idx = A, Inst[OP_C] do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend\n" },
+    OpDef { name: "OpCall", cond: c63, mut_: Mut::M8, obf: "\nlocal A = Inst[OP_A]\nlocal Results = { Stk[A]([KEY10](Stk, A + 1, Inst[OP_B])) };\nlocal Edx = 0;\nfor Idx = A, Inst[OP_C] do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend\n" },
     // 64: OpCallB2
     OpDef { name: "OpCallB2", cond: c64, mut_: Mut::M18, obf: "\nlocal A = Inst[OP_A]\nlocal Results = { Stk[A](Stk[A + 1]) };\nlocal Edx = 0;\nfor Idx = A, Inst[OP_C] do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend\n" },
     // 65: OpCallB0
-    OpDef { name: "OpCallB0", cond: c65, mut_: Mut::M18, obf: "\nlocal A = Inst[OP_A]\nlocal Results = { Stk[A](Unpack(Stk, A + 1, Top)) };\nlocal Edx = 0;\nfor Idx = A, Inst[OP_C] do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend\n" },
+    OpDef { name: "OpCallB0", cond: c65, mut_: Mut::M18, obf: "\nlocal A = Inst[OP_A]\nlocal Results = { Stk[A]([KEY10](Stk, A + 1, Top)) };\nlocal Edx = 0;\nfor Idx = A, Inst[OP_C] do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend\n" },
     // 66: OpCallB1
     OpDef { name: "OpCallB1", cond: c66, mut_: Mut::M18, obf: "\nlocal A = Inst[OP_A]\nlocal Results = { Stk[A]() };\nlocal Limit = Inst[OP_C];\nlocal Edx = 0;\nfor Idx = A, Limit do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend\n" },
     // 67: OpCallC0
-    OpDef { name: "OpCallC0", cond: c67, mut_: Mut::M7, obf: "\nlocal A = Inst[OP_A]\nlocal Results, Limit = _R(Stk[A](Unpack(Stk, A + 1, Inst[OP_B])))\nTop = Limit + A - 1\nlocal Edx = 0;\nfor Idx = A, Top do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend;\n" },
+    OpDef { name: "OpCallC0", cond: c67, mut_: Mut::M7, obf: "\nlocal A = Inst[OP_A]\nlocal Results, Limit = _R(Stk[A]([KEY10](Stk, A + 1, Inst[OP_B])))\nTop = Limit + A - 1\nlocal Edx = 0;\nfor Idx = A, Top do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend;\n" },
     // 68: OpCallC0B2
     OpDef { name: "OpCallC0B2", cond: c68, mut_: Mut::M7, obf: "\nlocal A = Inst[OP_A]\nlocal Results, Limit = _R(Stk[A](Stk[A + 1]))\nTop = Limit + A - 1\nlocal Edx = 0;\nfor Idx = A, Top do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend;\n" },
     // 69: OpCallC1
-    OpDef { name: "OpCallC1", cond: c69, mut_: Mut::M7, obf: "\nlocal A = Inst[OP_A]\nStk[A](Unpack(Stk, A + 1, Inst[OP_B]))\n" },
+    OpDef { name: "OpCallC1", cond: c69, mut_: Mut::M7, obf: "\nlocal A = Inst[OP_A]\nStk[A]([KEY10](Stk, A + 1, Inst[OP_B]))\n" },
     // 70: OpCallC1B2
     OpDef { name: "OpCallC1B2", cond: c70, mut_: Mut::M0, obf: "\nlocal A = Inst[OP_A]\nStk[A](Stk[A + 1])\n" },
     // 71: OpCallB0C0
-    OpDef { name: "OpCallB0C0", cond: c71, mut_: Mut::M0, obf: "\nlocal A = Inst[OP_A]\nlocal Results, Limit = _R(Stk[A](Unpack(Stk, A + 1, Top)))\nTop = Limit + A - 1\nlocal Edx = 0;\nfor Idx = A, Top do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend;\n" },
+    OpDef { name: "OpCallB0C0", cond: c71, mut_: Mut::M0, obf: "\nlocal A = Inst[OP_A]\nlocal Results, Limit = _R(Stk[A]([KEY10](Stk, A + 1, Top)))\nTop = Limit + A - 1\nlocal Edx = 0;\nfor Idx = A, Top do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend;\n" },
     // 72: OpCallB0C1
-    OpDef { name: "OpCallB0C1", cond: c72, mut_: Mut::M0, obf: "\nlocal A = Inst[OP_A]\nStk[A](Unpack(Stk, A + 1, Top))\n" },
+    OpDef { name: "OpCallB0C1", cond: c72, mut_: Mut::M0, obf: "\nlocal A = Inst[OP_A]\nStk[A]([KEY10](Stk, A + 1, Top))\n" },
     // 73: OpCallB1C0
     OpDef { name: "OpCallB1C0", cond: c73, mut_: Mut::M0, obf: "\nlocal A = Inst[OP_A]\nlocal Results, Limit = _R(Stk[A]())\nTop = Limit + A - 1\nlocal Edx = 0;\nfor Idx = A, Top do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend;\n" },
     // 74: OpCallB1C1
     OpDef { name: "OpCallB1C1", cond: c74, mut_: Mut::M0, obf: "Stk[Inst[OP_A]]();" },
     // 75: OpCallC2
-    OpDef { name: "OpCallC2", cond: c75, mut_: Mut::M7, obf: "\nlocal A = Inst[OP_A]\nStk[A] = Stk[A](Unpack(Stk, A + 1, Inst[OP_B])) \n" },
+    OpDef { name: "OpCallC2", cond: c75, mut_: Mut::M7, obf: "\nlocal A = Inst[OP_A]\nStk[A] = Stk[A]([KEY10](Stk, A + 1, Inst[OP_B])) \n" },
     // 76: OpCallC2B2
     OpDef { name: "OpCallC2B2", cond: c76, mut_: Mut::M0, obf: "\nlocal A = Inst[OP_A]\nStk[A] = Stk[A](Stk[A + 1]) \n" },
     // 77: OpCallB0C2
-    OpDef { name: "OpCallB0C2", cond: c77, mut_: Mut::M0, obf: "\nlocal A = Inst[OP_A]\nStk[A] = Stk[A](Unpack(Stk, A + 1, Top))\n" },
+    OpDef { name: "OpCallB0C2", cond: c77, mut_: Mut::M0, obf: "\nlocal A = Inst[OP_A]\nStk[A] = Stk[A]([KEY10](Stk, A + 1, Top))\n" },
     // 78: OpCallB1C2
     OpDef { name: "OpCallB1C2", cond: c78, mut_: Mut::M0, obf: "\nlocal A = Inst[OP_A]\nStk[A] = Stk[A]()\n" },
     // 79: OpTailCall
-    OpDef { name: "OpTailCall", cond: c79, mut_: Mut::M7, obf: "\nlocal A = Inst[OP_A];\ndo return Stk[A](Unpack(Stk, A + 1, Inst[OP_B])) end;" },
+    OpDef { name: "OpTailCall", cond: c79, mut_: Mut::M7, obf: "\nlocal A = Inst[OP_A];\ndo return Stk[A]([KEY10](Stk, A + 1, Inst[OP_B])) end;" },
     // 80: OpTailCallB0
-    OpDef { name: "OpTailCallB0", cond: c80, mut_: Mut::M0, obf: "\nlocal A = Inst[OP_A];\ndo return Stk[A](Unpack(Stk, A + 1, Top)) end;\n" },
+    OpDef { name: "OpTailCallB0", cond: c80, mut_: Mut::M0, obf: "\nlocal A = Inst[OP_A];\ndo return Stk[A]([KEY10](Stk, A + 1, Top)) end;\n" },
     // 81: OpTailCallB1
     OpDef { name: "OpTailCallB1", cond: c81, mut_: Mut::M0, obf: "do return Stk[Inst[OP_A]](); end;" },
     // 82: OpReturn
-    OpDef { name: "OpReturn", cond: c82, mut_: Mut::M14, obf: "\nlocal A = Inst[OP_A];\ndo return Unpack(Stk, A, A + Inst[OP_B]) end;\n" },
+    OpDef { name: "OpReturn", cond: c82, mut_: Mut::M14, obf: "\nlocal A = Inst[OP_A];\ndo return [KEY10](Stk, A, A + Inst[OP_B]) end;\n" },
     // 83: OpReturnB2
     OpDef { name: "OpReturnB2", cond: c83, mut_: Mut::M0, obf: "\ndo return Stk[Inst[OP_A]] end\n" },
     // 84: OpReturnB3
     OpDef { name: "OpReturnB3", cond: c84, mut_: Mut::M0, obf: "\nlocal A = Inst[OP_A]; \ndo return Stk[A], Stk[A + 1] end\n" },
     // 85: OpReturnB0
-    OpDef { name: "OpReturnB0", cond: c85, mut_: Mut::M0, obf: "\nlocal A = Inst[OP_A]; \ndo return Unpack(Stk, A, Top) end;" },
+    OpDef { name: "OpReturnB0", cond: c85, mut_: Mut::M0, obf: "\nlocal A = Inst[OP_A]; \ndo return [KEY10](Stk, A, Top) end;" },
     // 86: OpReturnB1
     OpDef { name: "OpReturnB1", cond: c86, mut_: Mut::M0, obf: "do return end;" },
     // 87: OpForLoop

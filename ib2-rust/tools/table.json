@@ -76,7 +76,7 @@
     2
    ]
   },
-  "obf": "\nlocal A = Inst[OP_A]\nlocal Results = { Stk[A](Unpack(Stk, A + 1, Inst[OP_B])) };\nlocal Edx = 0;\nfor Idx = A, Inst[OP_C] do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend\n",
+  "obf": "\nlocal A = Inst[OP_A]\nlocal Results = { Stk[A]([KEY10](Stk, A + 1, Inst[OP_B])) };\nlocal Edx = 0;\nfor Idx = A, Inst[OP_C] do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend\n",
   "mut": "instruction.B += instruction.A - 1; instruction.C += instruction.A - 2;"
  },
  {
@@ -108,7 +108,7 @@
     2
    ]
   },
-  "obf": "\nlocal A = Inst[OP_A]\nlocal Results = { Stk[A](Unpack(Stk, A + 1, Top)) };\nlocal Edx = 0;\nfor Idx = A, Inst[OP_C] do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend\n",
+  "obf": "\nlocal A = Inst[OP_A]\nlocal Results = { Stk[A]([KEY10](Stk, A + 1, Top)) };\nlocal Edx = 0;\nfor Idx = A, Inst[OP_C] do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend\n",
   "mut": "instruction.C += instruction.A - 2;"
  },
  {
@@ -140,7 +140,7 @@
     0
    ]
   },
-  "obf": "\nlocal A = Inst[OP_A]\nlocal Results, Limit = _R(Stk[A](Unpack(Stk, A + 1, Inst[OP_B])))\nTop = Limit + A - 1\nlocal Edx = 0;\nfor Idx = A, Top do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend;\n",
+  "obf": "\nlocal A = Inst[OP_A]\nlocal Results, Limit = _R(Stk[A]([KEY10](Stk, A + 1, Inst[OP_B])))\nTop = Limit + A - 1\nlocal Edx = 0;\nfor Idx = A, Top do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend;\n",
   "mut": "instruction.B += instruction.A - 1;"
  },
  {
@@ -172,7 +172,7 @@
     1
    ]
   },
-  "obf": "\nlocal A = Inst[OP_A]\nStk[A](Unpack(Stk, A + 1, Inst[OP_B]))\n",
+  "obf": "\nlocal A = Inst[OP_A]\nStk[A]([KEY10](Stk, A + 1, Inst[OP_B]))\n",
   "mut": "instruction.B += instruction.A - 1;"
  },
  {
@@ -204,7 +204,7 @@
     0
    ]
   },
-  "obf": "\nlocal A = Inst[OP_A]\nlocal Results, Limit = _R(Stk[A](Unpack(Stk, A + 1, Top)))\nTop = Limit + A - 1\nlocal Edx = 0;\nfor Idx = A, Top do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend;\n",
+  "obf": "\nlocal A = Inst[OP_A]\nlocal Results, Limit = _R(Stk[A]([KEY10](Stk, A + 1, Top)))\nTop = Limit + A - 1\nlocal Edx = 0;\nfor Idx = A, Top do \n\tEdx = Edx + 1;\n\tStk[Idx] = Results[Edx];\nend;\n",
   "mut": null
  },
  {
@@ -220,7 +220,7 @@
     1
    ]
   },
-  "obf": "\nlocal A = Inst[OP_A]\nStk[A](Unpack(Stk, A + 1, Top))\n",
+  "obf": "\nlocal A = Inst[OP_A]\nStk[A]([KEY10](Stk, A + 1, Top))\n",
   "mut": null
  },
  {
@@ -268,7 +268,7 @@
     2
    ]
   },
-  "obf": "\nlocal A = Inst[OP_A]\nStk[A] = Stk[A](Unpack(Stk, A + 1, Inst[OP_B])) \n",
+  "obf": "\nlocal A = Inst[OP_A]\nStk[A] = Stk[A]([KEY10](Stk, A + 1, Inst[OP_B])) \n",
   "mut": "instruction.B += instruction.A - 1;"
  },
  {
@@ -300,7 +300,7 @@
     2
    ]
   },
-  "obf": "\nlocal A = Inst[OP_A]\nStk[A] = Stk[A](Unpack(Stk, A + 1, Top))\n",
+  "obf": "\nlocal A = Inst[OP_A]\nStk[A] = Stk[A]([KEY10](Stk, A + 1, Top))\n",
   "mut": null
  },
  {
@@ -1250,7 +1250,7 @@
     3
    ]
   },
-  "obf": "\nlocal A = Inst[OP_A];\ndo return Unpack(Stk, A, A + Inst[OP_B]) end;\n",
+  "obf": "\nlocal A = Inst[OP_A];\ndo return [KEY10](Stk, A, A + Inst[OP_B]) end;\n",
   "mut": "instruction.B -= 2;"
  },
  {
@@ -1286,7 +1286,7 @@
     0
    ]
   },
-  "obf": "\nlocal A = Inst[OP_A]; \ndo return Unpack(Stk, A, Top) end;",
+  "obf": "\nlocal A = Inst[OP_A]; \ndo return [KEY10](Stk, A, Top) end;",
   "mut": null
  },
  {
@@ -1546,7 +1546,7 @@
     1
    ]
   },
-  "obf": "\nlocal A = Inst[OP_A];\ndo return Stk[A](Unpack(Stk, A + 1, Inst[OP_B])) end;",
+  "obf": "\nlocal A = Inst[OP_A];\ndo return Stk[A]([KEY10](Stk, A + 1, Inst[OP_B])) end;",
   "mut": "instruction.B += instruction.A - 1;"
  },
  {
@@ -1558,7 +1558,7 @@
     0
    ]
   },
-  "obf": "\nlocal A = Inst[OP_A];\ndo return Stk[A](Unpack(Stk, A + 1, Top)) end;\n",
+  "obf": "\nlocal A = Inst[OP_A];\ndo return Stk[A]([KEY10](Stk, A + 1, Top)) end;\n",
   "mut": null
  },
  {

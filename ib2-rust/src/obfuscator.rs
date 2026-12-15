@@ -168,7 +168,7 @@ impl Obfuscator {
                 s.push('\\');
                 s.push_str(&b.to_string());
             }
-            s.push_str("';\n[F_gb]=function(j) return Byte(Blob,j+1) or 0 end;\n");
+            s.push_str("';\n[F_gb]=function(j) return [KEY0](Blob,j+1) or 0 end;\n");
             s
         };
 

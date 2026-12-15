@@ -808,8 +808,8 @@ fn bytecode_payload_is_printable_and_escape_free() {
 
 #[test]
 fn the_result_is_one_table_with_numbered_libraries() {
-    // The program is a single table literal: twelve library functions under
-    // random number keys and one `[letter]=function(s)` per section. The two
+    // The program is a single table literal: every library function is stored
+    // under a random number key beside one `[letter]=function(s)` per section. The two
     // kinds of field are shuffled together -- the libraries are not a block at
     // the front -- and one call at the end starts the entry section.
     let src = "print('hi')\n";
@@ -828,20 +828,33 @@ fn the_result_is_one_table_with_numbered_libraries() {
         &res.lua[..60.min(res.lua.len())]
     );
     assert!(res.lua.contains("}):"), "no entry call after the table");
-    // the old flat form is gone: the library names are no longer bound at the
-    // top of the program as `local Byte=string.byte` style aliases
+    // The old flat form is gone: library functions are not copied into local
+    // aliases such as `local Byte=string.byte` or `local Unpack=...`.
     for gone in [
         "local Byte=",
         "local Char=",
+        "local Sub=",
         "local Concat=",
         "local Floor=",
+        "local PCall",
+        "local Unpack",
+        "local Select",
+        "local Setmetatable",
+        "local GetFEnv",
+        "local ToNumber",
+        "Unpack(",
     ] {
         assert!(!res.lua.contains(gone), "{gone} survived");
     }
 
     let lit = res.lua.strip_prefix("return({").unwrap();
     let fields: Vec<&str> = lit.split(",\n").collect();
-    assert_eq!(fields.len(), 16, "expected 12 libraries + 4 sections");
+    let library_count = ib2::vmgen::LIBS.len();
+    assert_eq!(
+        fields.len(),
+        library_count + 4,
+        "expected {library_count} libraries + 4 sections"
+    );
     let mut keys: Vec<u32> = Vec::new();
     let mut kinds: Vec<bool> = Vec::new();
     for f in &fields {
@@ -862,9 +875,16 @@ fn the_result_is_one_table_with_numbered_libraries() {
             kinds.push(false);
         }
     }
-    assert_eq!(keys.len(), 12, "expected 12 library keys, got {keys:?}");
-    let contiguous: Vec<u32> = (1..=12).collect();
-    assert_ne!(keys, contiguous, "library keys are still 1..12 in order");
+    assert_eq!(
+        keys.len(),
+        library_count,
+        "expected {library_count} library keys, got {keys:?}"
+    );
+    let contiguous: Vec<u32> = (1..=library_count as u32).collect();
+    assert_ne!(
+        keys, contiguous,
+        "library keys are still contiguous in order"
+    );
     // the libraries are interleaved with the sections, not parked in a block:
     // at least one section must sit between two library entries, which means
     // the libraries form more than one run of adjacent fields
@@ -880,16 +900,47 @@ fn the_result_is_one_table_with_numbered_libraries() {
         kinds.iter().any(|&is_lib| is_lib) && kinds.iter().any(|&is_lib| !is_lib),
         "expected both libraries and sections: {kinds:?}"
     );
-    // and each one resolves to a real library path
-    for lib in [
-        "string.byte",
-        "table.concat",
-        "math.ldexp",
-        "select",
-        "getfenv",
-        "setmetatable",
-    ] {
+    // Each library path is present in the table literal, while the VM invokes
+    // functions only through numeric slots (never through a local alias).
+    for (_, lib) in ib2::vmgen::LIBS {
         assert!(res.lua.contains(lib), "no {lib} in the library table");
+        for line in res
+            .lua
+            .lines()
+            .filter(|line| line.trim_start().starts_with("local "))
+        {
+            assert!(
+                !line.contains(lib),
+                "library {lib} was copied to a local alias: {line}"
+            );
+        }
+    }
+    for direct_call in [
+        "string.byte(",
+        "string.char(",
+        "string.sub(",
+        "string.gsub(",
+        "table.concat(",
+        "table.insert(",
+        "table.unpack(",
+        "math.floor(",
+        "math.ldexp(",
+        "getfenv(",
+        "setmetatable(",
+        "select(",
+        "unpack(",
+        "tonumber(",
+        "pcall(",
+        "ipairs(",
+        "error(",
+        "bit.bxor(",
+        ":sub(",
+        ":gsub(",
+    ] {
+        assert!(
+            !res.lua.contains(direct_call),
+            "direct library call {direct_call} escaped the numeric table"
+        );
     }
     // no leftover template placeholders
     for bad in ["[KEY", "[F_", "[S0]", "[S1]", "[S2]", "[S3]"] {
@@ -899,7 +950,7 @@ fn the_result_is_one_table_with_numbered_libraries() {
 
 #[test]
 fn the_library_entries_are_not_in_a_fixed_slot_order() {
-    // Random number keys are not enough on their own: if the twelve entries
+    // Random number keys are not enough on their own: if the library entries
     // keep coming out in the same sequence every run, a reader can rebuild the
     // map by counting. Draw several seeds and require both the order of the
     // entry values and the position of the first library field to vary.
@@ -936,7 +987,11 @@ fn the_library_entries_are_not_in_a_fixed_slot_order() {
                 }
             }
         }
-        assert_eq!(order.len(), 12, "seed {seed}: {order:?}");
+        assert_eq!(
+            order.len(),
+            ib2::vmgen::LIBS.len(),
+            "seed {seed}: {order:?}"
+        );
         orders.push(order);
         first_positions.push(first);
     }

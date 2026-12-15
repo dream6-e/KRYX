@@ -62,13 +62,14 @@ tools/minify-tests.sh  tests/corpus          # 基线：PASS=25 FAIL=0 SKIP=1
 
 ```lua
 return({
-  [17]=string.char,          -- 12 个库函数散落在整张表里，每轮位置不同
+  [17]=string.char,          -- 17 个数字键库入口散落在整张表里，每轮位置不同
   CNQ=function(s)            -- ② 反序列化器：常量池 + 递归驱动，2 个 function
       local function pool() … end
       local function Deserialize() … end
   end,
   [4]=string.byte,
   [29]=table.insert,
+  [32]=ipairs,
   pU=function(s)             -- ① blob 读取器：解码 + 位读取器，内部再分 4 个 function
       s.gBit=function(Bit,Start,End) … end
       s.gb=function(j) … end          -- 5 位一组按需解码单个字节
@@ -76,17 +77,27 @@ return({
       s.gFloat=function() … end  s.gString=function(Len) … end
   end,
   [8]=math.ldexp,
+  [6]=math.floor,
   bS=function(s)             -- ③ 解释器：参数编组 + 闭包 + 二分派发树
       local function spread(Args,PCount,Params) … end
       local function Wrap(Chunk,Upvalues,Env) return function(...) … end end
   end,
+  [33]=string.gsub,
   [25]=string.sub,
-  QMg=function(s)            -- ④ 入口：按顺序启动各节
+  [30]=setmetatable,
+  [28]=getfenv,
+  [12]=select,
+  QMg=function(s)             -- ④ 入口：按顺序启动各节
       s:pU() s:CNQ() s:bS()
       local C = s.Deserialize()
       return s.Wrap(C, {}, s[28]())()
   end,
   [10]=table.concat,
+  [13]=unpack,
+  [14]=tonumber,
+  [31]=pcall,
+  [34]=error,
+  [35]=bit and bit.bxor,
 }):QMg();
 ```
 
@@ -94,14 +105,14 @@ return({
 
 几个要点：
 
-- **库函数全部数字化，而且散落在整张表里**：`string.byte` 这一轮是 `s[4]`、下一轮可能是 `s[19]`。12 个库函数从 `[1, 3×12)` 的池里洗牌取 12 个不重复的键，所以开头**不再是一段 `[1]..[12]` 连号**。更关键的是**位置**：库条目不再堆在表头，而是和 4 个 `字母=function(s)` 节**一起洗牌，交错分布**在整个 `return({…})` 里——有的 seed 第一个字段就是节，有的 seed 最后一节后面还挂着两个库条目。攻击者既不能按编号、也不能按位置把映射表一次捞出来，得在几万字的无关代码里一个个捡。`the_result_is_one_table_with_numbered_libraries` 断言库条目分成不止一段（中间夹着节），`the_library_entries_are_not_in_a_fixed_slot_order` 断言 12 个 seed 下首个库条目落在不同的字段位。
+- **库函数全部数字化，而且散落在整张表里**：`string.byte` 这一轮是 `s[4]`、下一轮可能是 `s[19]`。17 个数字键库入口（包括可选的 `bit.bxor`）从 `[1, 3×17)` 的池里洗牌取 17 个不重复的键，所以开头**不再是一段 `[1]..[17]` 连号**。更关键的是**位置**：库条目不再堆在表头，而是和 4 个 `字母=function(s)` 节**一起洗牌，交错分布**在整个 `return({…})` 里——有的 seed 第一个字段就是节，有的 seed 最后一节后面还挂着两个库条目。攻击者既不能按编号、也不能按位置把映射表一次捞出来，得在几万字的无关代码里一个个捡。`the_result_is_one_table_with_numbered_libraries` 断言库条目分成不止一段（中间夹着节），`the_library_entries_are_not_in_a_fixed_slot_order` 断言 12 个 seed 下首个库条目落在不同的字段位。
 - **节名、共享字段名每轮随机**：`pU/CNQ/bS/QMg` 是这一轮的字母，`s.gBit`、`s.Wrap`、`s.Deserialize` 同理。占位符（`[KEY<n>]`、`[F_<name>]`、`[S<n>]`）在 `emit_vm` 末尾一次性替换，模板里保持可读，产物里一个都不剩。
 - **每节都拆成几个小 function**：一个节不再是"从上到下读完就懂"的胖函数，而是 2–4 个具名局部函数（`pool`/`spread`/`gBits32`…），调用关系散布在各节里。
 - **节之间靠 `s.xxx` 显式传态**：分节之后没有共同的外层词法作用域，`Const`/`Wrap`/`Deserialize`/`gb` 都挂到表上。`Wrap` 需要的常量池走 `Chunk[5]`——挂在 `s` 上会被**最后一个**反序列化的嵌套函数覆盖，外层函数的常量就全读错了。
 - **模块内互相调用走 `s:`**：`s:pU() s:CNQ() s:bS()`。
 - **入口只有一个**，末尾的 `:QMg()` 只调一次。
 
-代价：每个节都多了一层函数调用和 `s[...]` 索引。拆函数几乎不增体积（具名局部函数比内联的 `do … end` 只多几个字节）；当前含算术语义 tag 的 `examples/demo.lua`（747 B）→ **14,196 B**、`demo_cflow.lua`（961 B）→ **13,195 B**（均为 `--seed 7`）。
+代价：每个节都多了一层函数调用和 `s[...]` 索引。拆函数几乎不增体积（具名局部函数比内联的 `do … end` 只多几个字节）；当前含算术语义 tag 的 `examples/demo.lua`（747 B）→ **14,142 B**、`demo_cflow.lua`（961 B）→ **13,160 B**（均为 `--seed 7`）。
 
 ### 随机命名必须去重
 
@@ -226,7 +237,7 @@ text = digits(字母表置换) || digits(whiten(payload))
 
 字母表本身仍是**每轮重新洗牌**的（种子决定），两轮产物之间没有共同结构。
 
-`--seed` 不指定时每次运行都会取一个新的随机种子（上游是 `new Random()`）；给了具体数字则逐字节可复现。体积（`demo.lua`，`--seed 7`）：raw 1164 B → blob **1563 字符**（108 位字母表 + 1455 位正文）→ 最终 **14,196 B** 单行；`demo_cflow.lua` 最终为 **13,195 B**。
+`--seed` 不指定时每次运行都会取一个新的随机种子（上游是 `new Random()`）；给了具体数字则逐字节可复现。体积（`demo.lua`，`--seed 7`）：raw 1164 B → blob **1563 字符**（108 位字母表 + 1455 位正文）→ 最终 **14,142 B** 单行；`demo_cflow.lua` 最终为 **13,160 B**。
 
 ## 源码压缩器（`minify`，混淆的最后一步）
 
@@ -318,8 +329,8 @@ base86 之前还有一步零成本的**白化**：`e[i] = m * (x[i] + e[i-1]) + 
 
 | 文件 | 说明 |
 |---|---|
-| `demo.lua` → `demo.obfuscated.lua` | 闭包计数器、变长参数、方法链、带洞的表；747 B → 14,196 B（单行、`[=[…]=]` 长括号、无整体解码出口） |
-| `demo_cflow.lua` → `demo_cflow.obfuscated.lua` | 同一个程序包在 `IB_MAX_CFLOW_START/END` 之间，触发 TestSpam + Bounce；961 B → 13,195 B（单行、零转义、高熵） |
+| `demo.lua` → `demo.obfuscated.lua` | 闭包计数器、变长参数、方法链、带洞的表；747 B → 14,142 B（单行、`[=[…]=]` 长括号、无整体解码出口） |
+| `demo_cflow.lua` → `demo_cflow.obfuscated.lua` | 同一个程序包在 `IB_MAX_CFLOW_START/END` 之间，触发 TestSpam + Bounce；961 B → 13,160 B（单行、零转义、高熵） |
 
 两个都能直接用 `lua examples/demo.obfuscated.lua` 跑，输出与未混淆版本逐字一致。
 

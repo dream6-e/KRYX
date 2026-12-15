@@ -182,26 +182,24 @@ pub fn unpack_lua_with(blob: &str) -> String {
 -- spelling the 86 symbols out would put a sorted alphabet table back in the
 -- file, which is exactly what the data blob is hiding.
 local E={}
-for _,b in ipairs({32,34,39,92,36,64,62,60,96}) do E[b]=true end
-local P=string.char
+for _,b in [KEY13]({32,34,39,92,36,64,62,60,96}) do E[b]=true end
 local Pl=""
-for b=32,126 do if not E[b] then Pl=Pl..P(b) end end
-local Sub,Byte,Floor=string.sub,string.byte,math.floor
+for b=32,126 do if not E[b] then Pl=Pl..[KEY1](b) end end
 local Blob=Blobin
 local Raw,Ix,Mul,Inv,Add
 local Ready=false
 local Done={}
 local At=0
 local function setup()
-	Raw=Blob:gsub("[^%w%p]","")
+	Raw=[KEY14](Blob,"[^%w%p]","")
 	local pm={}
-	for k=1,#Pl do pm[Sub(Pl,k,k)]=k-1 end
+	for k=1,#Pl do pm[([KEY2](Pl,k,k))]=k-1 end
 	local hb={}
 	local n=-1
 	local function group(str)
 		local acc,cnt=0,0
 		for q=1,#str do
-			local c=str:sub(q,q)
+			local c=[KEY2](str,q,q)
 			local d=pm[c]
 			if Ix then d=Ix[c] end
 			-- An unknown symbol contributes 0 rather than raising: a wrong
@@ -212,19 +210,19 @@ local function setup()
 		end
 		for q=cnt-2,0,-1 do
 			n=n+1
-			hb[n]=Floor(acc/2^(8*q))%256
+			hb[n]=[KEY6](acc/2^(8*q))%256
 		end
 	end
-	for k=1,101,5 do group(Sub(Raw,k,k+4)) end
-	group(Sub(Raw,106,108))
+	for k=1,101,5 do group([KEY2](Raw,k,k+4)) end
+	group([KEY2](Raw,106,108))
 	Ix={}
 	local sum=0
 	for k=0,85 do
 		local slot=hb[k] or 0
 		if slot>85 then slot=slot%86 end
-		local c=Sub(Pl,k+1,k+1)
+		local c=[KEY2](Pl,k+1,k+1)
 		Ix[c]=slot
-		sum=sum+Byte(c)
+		sum=sum+[KEY0](c)
 	end
 	Mul=sum%256
 	if Mul%2==0 then Mul=Mul+1 end
@@ -248,13 +246,13 @@ local function groupat(g)
 	local off=109+g*5
 	local acc,cnt=0,0
 	for q=0,4 do
-		local c=Sub(Raw,off+q,off+q)
+		local c=[KEY2](Raw,off+q,off+q)
 		if c=="" then break end
 		acc=acc*86+(Ix[c] or 0)
 		cnt=cnt+1
 	end
 	grp={}
-	for q=0,cnt-2 do grp[q]=Floor(acc/2^(8*(cnt-2-q)))%256 end
+	for q=0,cnt-2 do grp[q]=[KEY6](acc/2^(8*(cnt-2-q)))%256 end
 	Base[g]=Total
 	LastN=cnt-1
 	Total=Total+LastN
@@ -264,7 +262,7 @@ end
 [F_gb]=function(j)
 	if not Ready then setup() end
 	while At<=j do
-		local g=Floor(At/4)
+		local g=[KEY6](At/4)
 		local grp=groupat(g)
 		local e=grp[At-Base[g]]
 		if not e then return 0 end

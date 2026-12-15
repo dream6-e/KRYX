@@ -318,7 +318,7 @@ pub fn emit_vm(
     bytecode_lua: &str,
     rng: &mut DotNetRandom,
 ) -> String {
-    // Everything is one table: twelve `[key]=library` entries and one
+    // Everything is one table: library `[key]=library` entries and one
     // `[letter]=function(s) ... end` per section, shuffled together so the
     // libraries are not a block at the front.
     let keys = LibKeys::random(rng);
@@ -375,7 +375,7 @@ pub fn emit_vm(
 ///
 /// Every library the VM touches lives here under a numeric key, and each
 /// section of the program is a `[letter] = function(s) ... end` that reaches
-/// them as `s[1]`, `s[2]`, … — the names `Byte`, `Char`, `Floor` no longer
+/// them as `s[<random key>]` — the names `Byte`, `Char`, `Floor` no longer
 /// exist anywhere in the output.
 pub const LIBS: &[(&str, &str)] = &[
     ("1", "string.byte"),
@@ -390,15 +390,20 @@ pub const LIBS: &[(&str, &str)] = &[
     ("10", "select"),
     ("11", "unpack"),
     ("12", "tonumber"),
+    ("13", "pcall"),
+    ("14", "ipairs"),
+    ("15", "string.gsub"),
+    ("16", "error"),
+    ("17", "bit.bxor"),
 ];
 
 /// The library keys for one run.
 ///
-/// They are not `1..12` in order: twelve consecutive numbers at the front of a
-/// table literal is a signature ("this is a library table"). Instead a sparse
-/// set of keys is drawn from a random range and shuffled, so neither the
-/// values nor their positions repeat between runs. The mapping is what every
-/// section indexes with, so it is generated once and threaded through.
+/// They are not `1..17` in order: consecutive numbers at the front of a table
+/// literal are a signature ("this is a library table"). Instead a sparse set
+/// of keys is drawn from a random range and shuffled, so neither the values nor
+/// their positions repeat between runs. The mapping is generated once and
+/// threaded through every section and decoder template.
 pub struct LibKeys {
     pub keys: Vec<u64>,
 }
@@ -480,11 +485,11 @@ pub const FIELD_NAMES: &[&str] = &[
 
 /// Turn the template's placeholders into this run's names.
 ///
-/// `[KEY<i>]` becomes the i-th library key, `[F_<name>]` becomes that field's
-/// random name, and the bare section keys `d`/`e`/`w`/`z` become the section
+/// `[KEY<i>]` becomes `s[<key>]`, `[F_<name>]` becomes that field's random
+/// name, and the bare section keys `d`/`e`/`w`/`z` become the section
 /// names. Doing it as one pass keeps `vmstrings.rs` readable.
 pub fn resolve_names(text: &str, k: &LibKeys, nm: &Names) -> String {
-    // Library keys: `[KEY<n>]` -> `[<key>]`, brackets kept.
+    // Library keys: `[KEY<n>]` -> `s[<key>]`.
     let mut s = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find("[KEY") {
@@ -575,24 +580,25 @@ fn ident(rng: &mut DotNetRandom) -> String {
     }
 }
 
-/// One `[<key>]=<library>` entry. `unpack` and `getfenv` need a fallback:
-/// `unpack` is a global on 5.1 and moved into `table` on 5.4, `getfenv`
-/// likewise, and the fallback is the only entry that is not a plain path.
+/// One `[<key>]=<library>` entry. `unpack` and `getfenv` need compatibility
+/// fallbacks; `bit.bxor` is optional on stock Lua 5.1 and is stored as `nil`
+/// when the host does not expose the bit library.
 pub fn library_entry(k: &LibKeys, i: usize) -> String {
     let path = LIBS[i].1;
     match path {
         "unpack" => format!("[{}]=unpack or table.unpack", k.get(i)),
         "getfenv" => format!("[{}]=getfenv or function()return _ENV end", k.get(i)),
+        "bit.bxor" => format!("[{}]=bit and bit.bxor", k.get(i)),
         _ => format!("[{}]={path}", k.get(i)),
     }
 }
 
-/// Order the table fields: twelve library entries and the four section
-/// functions, shuffled together.
+/// Order the table fields: all library entries and the four section functions,
+/// shuffled together.
 ///
 /// The library entries used to sit as one block at the front of the table.
-/// Twelve adjacent `[n]=<library>` fields read as a block and can be lifted
-/// out in one go; mixed in among the section functions they have to be picked
+/// A run of adjacent `[n]=<library>` fields can be lifted out in one go; mixed
+/// in among the section functions they have to be picked
 /// out of unrelated code, and nothing about the file's opening says "the
 /// libraries are here". Every entry keeps its own key, so a library resolves
 /// wherever it lands.
@@ -783,7 +789,6 @@ fn snippet(virtuals: &[VOp], i: usize, move_vindex: Option<i32>) -> String {
 /// message always degraded to `'?'`. Here `Chunk[4]` (`Lines`) is used, and
 /// the serializer emits one line per instruction.
 pub const LI_VMP2: &str = "
-local PCall = pcall
 local function Wrap(Chunk, Upvalues, Env)
 	local Instr = Chunk[1];
 	local Proto = Chunk[2];
@@ -795,7 +800,7 @@ local function Wrap(Chunk, Upvalues, Env)
 		local Top = -1;
 
 		local Args = {...};
-		local PCount = Select('#', ...) - 1;
+		local PCount = [KEY9]('#', ...) - 1;
 
 		local function Loop()
 			local Instr  = Instr;
@@ -830,16 +835,16 @@ pub const LI_VMP3: &str = "
 			end;
 		end;
 
-		A, B = _R(PCall(Loop))
+		A, B = _R([KEY12](Loop))
 		if not A[1] then
 			local line = Lines[InstrPoint] or '?'
-			error('ERROR IN IRONBREW SCRIPT [LINE ' .. line .. ']:' .. A[2])
+			[KEY15]('ERROR IN IRONBREW SCRIPT [LINE ' .. line .. ']:' .. A[2])
 		else
-			return Unpack(A, 2, B)
+			return [KEY10](A, 2, B)
 		end;
 	end;
 end;	
-return Wrap(Deserialize(), {}, GetFEnv())();
+return Wrap(Deserialize(), {}, [KEY7]())();
 ";
 
 #[cfg(test)]
