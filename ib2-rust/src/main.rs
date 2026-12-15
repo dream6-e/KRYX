@@ -207,19 +207,23 @@ fn main() {
             ib2::cflow::run(&mut protos, &mut rng, &opts.cflow);
             let mut module = ir::Module::from_proto(&protos[0]);
             let plan = ib2::vmgen::plan(&module, &opts.settings, &mut rng);
-            for (i, v) in plan.virtuals.iter().enumerate() {
-                println!("{i}\t{}", v.def().name);
+            for (mode, virtuals) in plan.virtuals.iter().enumerate() {
+                println!("mode {mode}:");
+                for (i, v) in virtuals.iter().enumerate() {
+                    println!("{i}\t{}", v.def().name);
+                }
             }
             ib2::vmgen::mutate_all(&mut module, &plan);
             println!("--- mutated ---");
             for pid in 0..module.protos.len() {
-                println!("proto {pid}:");
+                let mode = plan.proto_modes[pid] as usize;
+                println!("proto {pid} (mode {mode}):");
                 for pc in 0..module.protos[pid].code.len() {
                     let iid = module.protos[pid].code[pc];
                     let ins = &module.instrs[iid];
                     let vi = plan.vindex.get(&(pid, pc)).copied().unwrap_or(-1);
                     let name = if vi >= 0 {
-                        plan.virtuals[vi as usize].def().name
+                        plan.virtuals[mode][vi as usize].def().name
                     } else {
                         "-"
                     };

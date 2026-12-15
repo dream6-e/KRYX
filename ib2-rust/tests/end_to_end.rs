@@ -329,6 +329,33 @@ fn control_flow_markers_are_safe() {
 }
 
 #[test]
+fn mode_partitioned_dispatch_preserves_nested_closures_across_seeds() {
+    if !have_tool("lua") {
+        eprintln!("skipping: lua not available");
+        return;
+    }
+    let src = "local function make(x) return function(d) x=x+d if x>5 then return x,x*2 end return x,x-1 end end \
+               local a,b=make(2),make(7) local p,q=a(1) local r,s=a(3) local t,u=b(-2) \
+               print(p,q,r,s,t,u)";
+    let plain = run(src).expect("run reference");
+    let proto = compile_frontend(src).expect("compile mode test source");
+    assert!(ib2::ir::Module::from_proto(&proto).protos.len() > 1);
+
+    for (seed, bytecode_compress) in [(1, true), (7, false), (42, true), (99, false)] {
+        let mut settings = ObfuscationSettings::default();
+        settings.bytecode_compress = bytecode_compress;
+        let obf = Obfuscator::new(settings, seed)
+            .run_chunk(&proto)
+            .expect("obfuscate mode-partitioned chunk");
+        assert_eq!(
+            run(&obf.lua).unwrap(),
+            plain,
+            "mode-partitioned output differs for seed {seed}, compress={bytecode_compress}"
+        );
+    }
+}
+
+#[test]
 fn obfuscation_is_deterministic_for_a_seed() {
     let proto = match compile("local t={1,2,3} print(#t)") {
         Some(p) => p,

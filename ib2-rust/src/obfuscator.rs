@@ -116,13 +116,20 @@ impl Obfuscator {
         vmgen::mutate_all(&mut module, &plan);
 
         // --- serialization (needs the vindex map) ---------------------------
-        let raw = Serializer::new(&module, &self.settings, &ctx, &plan.vindex).serialize();
+        let raw = Serializer::new(
+            &module,
+            &self.settings,
+            &ctx,
+            &plan.vindex,
+            &plan.proto_modes,
+        )
+        .serialize();
 
         // --- bytecode string -------------------------------------------------
         let mut stats = Stats {
             protos: module.protos.len(),
             instructions: module.instrs.len(),
-            virtual_opcodes: plan.virtuals.len(),
+            virtual_opcodes: plan.virtuals.iter().map(Vec::len).sum(),
             mutations_used: plan.mutations_used,
             raw_bytes: raw.len(),
             cflow: cflow_stats,

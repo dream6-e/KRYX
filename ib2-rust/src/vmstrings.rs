@@ -108,7 +108,7 @@ local function Deserialize()
 	-- The constant pool travels with the chunk: a shared `s.Const` would be
 	-- overwritten by the last nested function deserialised, and every outer
 	-- function's constants would then be read from the wrong table.
-	local Chunk = { Instrs, Functions, nil, Lines, Consts };
+	local Chunk = { Instrs, Functions, nil, Lines, Consts, nil };
 "#;
 
 /// The chunk steps, in the shuffled order they are read in. `Instructions` is
@@ -130,6 +130,7 @@ local function Wrap(Chunk, Upvalues, Env)
 	local Proto  = Chunk[2];
 	local Params = Chunk[3];
 	local Const = Chunk[5];
+	local VmMode = Chunk[6];
 	-- Stage 2: split the call arguments into the register file and the vararg
 	-- area. Named so the interpreter closure below stays short.
 	local function spread(Args, PCount, Params)

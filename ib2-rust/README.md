@@ -30,7 +30,7 @@ tools/env/setup.sh              # 装好并打印要 export 的 PATH
 
 ```bash
 export PATH="$PWD/.toolchains/rust/bin:$PWD/.toolchains/bin:$PATH"
-cargo test --release       # 当前 74 个库测试 + 21 个端到端测试
+cargo test --release       # 当前 75 个库测试 + 22 个端到端测试
 ```
 
 ```bash
@@ -51,7 +51,7 @@ target/release/ib2 chunk input.luac output.lua
 # 自检
 target/release/ib2 roundtrip input.luac      # 与 luac 逐字节一致
 target/release/ib2 disasm    input.luac      # Lua 5.1 反汇编
-target/release/ib2 map       input.lua       # vindex 映射 + 变异后的指令
+target/release/ib2 map       input.lua       # 分模式 vindex 映射 + 变异后的指令
 tools/compare-tests.sh tests/corpus 7        # 基线：PASS=16 FAIL=4（error、sha-assert、sha-time-encrypted、sha-time）
 tools/minify-tests.sh  tests/corpus          # 基线：PASS=25 FAIL=0 SKIP=1
 ```
@@ -78,7 +78,7 @@ return({
   end,
   [8]=math.ldexp,
   [6]=math.floor,
-  bS=function(s)             -- ③ 解释器：参数编组 + 闭包 + 二分派发树
+  bS=function(s)             -- ③ 解释器：参数编组 + 闭包 + 双模式分派树
       local function spread(Args,PCount,Params) … end
       local function Wrap(Chunk,Upvalues,Env) return function(...) … end end
   end,
@@ -111,6 +111,7 @@ return({
 - **节之间靠 `s.xxx` 显式传态**：分节之后没有共同的外层词法作用域，`Const`/`Wrap`/`Deserialize`/`gb` 都挂到表上。`Wrap` 需要的常量池走 `Chunk[5]`——挂在 `s` 上会被**最后一个**反序列化的嵌套函数覆盖，外层函数的常量就全读错了。
 - **模块内互相调用走 `s:`**：`s:pU() s:CNQ() s:bS()`。
 - **入口只有一个**，末尾的 `:QMg()` 只调一次。
+- **按 prototype 划分两种 VM 模式**：每个函数原型在参数数目字节后带一个模式字节；两种模式各有独立的虚拟 opcode 顺序与分派树，因此同一个 VIndex 只在该 prototype 的模式内有意义。当前是函数级模式划分，尚未做到基本块内切换。
 
 代价：每个节都多了一层函数调用和 `s[...]` 索引。拆函数几乎不增体积（具名局部函数比内联的 `do … end` 只多几个字节）；当前含算术语义 tag 的 `examples/demo.lua`（747 B）→ **14,142 B**、`demo_cflow.lua`（961 B）→ **13,160 B**（均为 `--seed 7`）。
 
@@ -123,10 +124,10 @@ return({
 ```
 source.lua ──自有 Lua 5.1 前端──▶ 带标签 ISA IR ──lowering──▶ Proto
         ──▶ 控制流 (TestFlip/Bounce/TestSpam)
-        ──▶ 虚拟 opcode 规划 (IsUsed → 变异 → 洗牌 → VIndex)
-        ──▶ 操作数改写 (Mutate) ──▶ IronBrew 字节流
+        ──▶ 虚拟 opcode 规划 (IsUsed → 按 proto 分模式 → 分表变异/洗牌 → VIndex)
+        ──▶ 操作数改写 (Mutate) ──▶ IronBrew 字节流（参数数目后附 VM 模式）
         ──▶ base86 变长编码（字母表藏在位数字里，每轮随机）
-        ──▶ 生成 Lua：VMP1 + 反序列化器 + 二分派发树 + VMP2/VMP3
+        ──▶ 生成 Lua：VMP1 + 反序列化器 + 两棵模式分派树 + VMP2/VMP3
         ──▶ 名字解析（随机库键 / 随机字段名 / 随机节名）
         ──▶ minify（最后一步：死代码/1-2 字母改名/单行）
 ```
@@ -149,9 +150,9 @@ source.lua ──自有 Lua 5.1 前端──▶ 带标签 ISA IR ──lowering�
 | `src/cflow.rs` | `Control Flow/` | TestFlip、Bounce、TestSpam、标记消除 |
 | `src/context.rs` | `ObfuscationContext.cs` | 打乱的 chunk/instruction 步骤、常量类型置换 |
 | `src/rng.rs` | `System.Random` | .NET 兼容随机数（含 knockout 向量测试） |
-| `src/serializer.rs` | `Bytecode Library/Bytecode/Serializer.cs` | IronBrew 字节流；描述字节保留位标记共享算术语义，去掉了 XOR |
+| `src/serializer.rs` | `Bytecode Library/Bytecode/Serializer.cs` | IronBrew 字节流；描述字节保留位标记共享算术语义，参数数目后另写 prototype 模式字节，去掉了 XOR |
 | `src/compress.rs` | （替换 LZW） | base86 变长编码 + 自描述字母表 + 白化，附带 Lua 解码器 |
-| `src/vmgen.rs` | `Generator.cs` | 虚拟 opcode 规划、运行时算术 tag 编码 + VM 文本生成 |
+| `src/vmgen.rs` | `Generator.cs` | 按 prototype 分成两套虚拟 opcode 表、运行时算术 tag 编码 + 双模式 VM 分派生成 |
 | `src/vmstrings.rs` | `VMStrings.cs` | Lua 侧 VM 模板 |
 | `src/minify/` | `luasrcdiet --maximum` | 流水线最后一步：死代码、1-2 字母改名、单行（见下） |
 | `src/obfuscator.rs` | `IB2.cs` | 整条流水线 |

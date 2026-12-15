@@ -1,17 +1,20 @@
-//! `Generator.cs` → virtual opcode table, per-instruction vindex map, and the
-//! Lua VM text.
+//! `Generator.cs` → mode-partitioned virtual opcode tables, per-instruction
+//! vindex map, and the Lua VM text.
 //!
-//! The order of `Generator.GenerateVM` is preserved exactly:
+//! The upstream `Generator.GenerateVM` stages are preserved, with one added
+//! mode partition before opcode planning:
 //!
-//! 1. `IsUsed` — instantiate every opcode class, keep the ones whose
-//!    `IsInstruction` matches at least one instruction (`virtuals`),
-//! 2. `GenerateMutations` (35..50 register permutations per class, shuffled,
-//!    truncated to `MaxMutations`), then `FoldMutations`: walk the chunk in
-//!    order and let the first unclaimed mutation that wraps the instruction's
-//!    class claim it. Only claimed mutations are appended to `virtuals`,
-//! 3. `virtuals.Shuffle()`, then `VIndex = i`,
-//! 4. `VMP1` → bytecode string → `Deserialize` body → `VMP2` → dispatch tree →
-//!    `VMP3`, then the `OP_ENUM`/`OP_A`/`OP_B`/`OP_C` substitution.
+//! 1. Assign each prototype one of two VM modes (guaranteeing both are used
+//!    when the module has multiple prototypes).
+//! 2. `IsUsed` — instantiate every opcode class and keep only classes used by
+//!    instructions in that mode, producing two independent `virtuals` tables.
+//! 3. Generate and fold mutations within the owning mode; shuffle each table
+//!    independently, then assign mode-local `VIndex` values.
+//! 4. `VMP1` → bytecode string → `Deserialize` body → `VMP2` → two mode-specific
+//!    dispatch trees → `VMP3`, then the `OP_ENUM`/`OP_A`/`OP_B`/`OP_C` substitution.
+//!
+//! The mode byte is serialized beside each prototype's parameter count, so a
+//! child closure may enter a different opcode namespace from its parent.
 //!
 //! Deviations, all deliberate and surfaced in the CLI/report:
 //!
@@ -50,14 +53,21 @@ impl VOp {
     }
 }
 
+pub const VM_MODE_COUNT: usize = 2;
+
 pub struct VmPlan {
-    pub virtuals: Vec<VOp>,
+    /// Independent, per-mode opcode tables. A serialized vindex is meaningful
+    /// only together with the owning proto's mode.
+    pub virtuals: [Vec<VOp>; VM_MODE_COUNT],
+    /// One dispatch mode per prototype. This is serialized beside its parameter
+    /// count, so child functions can use a different opcode namespace.
+    pub proto_modes: Vec<u8>,
     /// Per-run encoding for the shared arithmetic handler, in `ARITHMETIC_OPS`
     /// order. Values are non-zero so the high byte of A always carries a tag.
     pub arithmetic_codes: [u8; 6],
     /// how many `OpMutated` entries a real instruction claimed
     pub mutations_used: usize,
-    /// (proto, pc) -> vindex, used by the serializer
+    /// (proto, pc) -> vindex within that proto's mode table, used by the serializer
     pub vindex: std::collections::HashMap<(ProtoId, usize), i32>,
 }
 
@@ -102,7 +112,7 @@ pub fn resolve_op(module: &Module, pid: ProtoId, pc: usize) -> Option<&'static O
     vops::resolve(ins, &ctx)
 }
 
-/// Steps 1–3 of `GenerateVM`.
+/// Steps 1–3 of `GenerateVM`, partitioned into per-prototype VM modes.
 pub fn plan(module: &Module, settings: &ObfuscationSettings, rng: &mut DotNetRandom) -> VmPlan {
     // The operator tag is independent of virtual-opcode ordering, and varies
     // per run so the same arithmetic VIndex never implies the same operator.
@@ -111,11 +121,21 @@ pub fn plan(module: &Module, settings: &ObfuscationSettings, rng: &mut DotNetRan
     let mut arithmetic_codes = [0u8; 6];
     arithmetic_codes.copy_from_slice(&arithmetic_pool[..6]);
 
-    // --- 1. IsUsed ----------------------------------------------------------
+    // Each prototype selects one of two independent opcode namespaces. Force
+    // both modes to appear when the module has multiple prototypes, while
+    // keeping the root mode and normal assignments seed-dependent.
+    let mut proto_modes: Vec<u8> = (0..module.protos.len())
+        .map(|_| rng.next(VM_MODE_COUNT as i32) as u8)
+        .collect();
+    if proto_modes.len() > 1 && proto_modes.iter().all(|mode| *mode == proto_modes[0]) {
+        let last = proto_modes.len() - 1;
+        proto_modes[last] ^= 1;
+    }
+
+    // --- 1. IsUsed, independently for each mode ----------------------------
     // `FoldMutations` skips the upvalue pseudo-instructions that follow a
     // CLOSURE (`OpMove`/`OpGetUpval`, one per child upvalue): the CLOSURE
-    // snippet compares them against the *base* `OpMove` vindex, so giving them
-    // a mutated vindex would make every capture look like an upvalue read.
+    // snippet compares them against the *base* OpMove vindex in its mode.
     let mut pseudo: Vec<Vec<bool>> = module
         .protos
         .iter()
@@ -147,69 +167,80 @@ pub fn plan(module: &Module, settings: &ObfuscationSettings, rng: &mut DotNetRan
         }
     }
 
-    let mut used = vec![false; vops::OPS.len()];
-    // per instruction: the class that claims it
+    let mut used: [Vec<bool>; VM_MODE_COUNT] =
+        std::array::from_fn(|_| vec![false; vops::OPS.len()]);
+    // Per instruction: the base class that claims it. The owning mode comes
+    // from the prototype and determines which table receives that class.
     let mut owner: std::collections::HashMap<(ProtoId, usize), usize> = Default::default();
     for pid in 0..module.protos.len() {
+        let mode = proto_modes[pid] as usize;
         for pc in 0..module.protos[pid].code.len() {
             if let Some(def) = resolve_op(module, pid, pc) {
                 let idx = op_index(def);
-                used[idx] = true;
+                used[mode][idx] = true;
                 owner.insert((pid, pc), idx);
             }
         }
     }
 
-    // `virtuals` is a list of identities, not indices: mutations are appended
-    // later and the whole thing is shuffled.
-    let mut virtuals: Vec<VOp> = used
-        .iter()
-        .enumerate()
-        .filter(|(_, u)| **u)
-        .map(|(i, _)| VOp {
-            base: i,
-            mutated: None,
-        })
-        .collect();
+    let mut virtuals: [Vec<VOp>; VM_MODE_COUNT] = std::array::from_fn(|mode| {
+        used[mode]
+            .iter()
+            .enumerate()
+            .filter(|(_, is_used)| **is_used)
+            .map(|(base, _)| VOp {
+                base,
+                mutated: None,
+            })
+            .collect()
+    });
 
-    // the class each instruction wants, kept across the shuffle
-    let mut wanted: std::collections::HashMap<(ProtoId, usize), VOp> = owner
+    // The desired class and its namespace are kept across each table shuffle.
+    let mut wanted: std::collections::HashMap<(ProtoId, usize), (usize, VOp)> = owner
         .iter()
-        .map(|(k, v)| {
+        .map(|(key, base)| {
+            let mode = proto_modes[key.0] as usize;
             (
-                *k,
-                VOp {
-                    base: *v,
-                    mutated: None,
-                },
+                *key,
+                (
+                    mode,
+                    VOp {
+                        base: *base,
+                        mutated: None,
+                    },
+                ),
             )
         })
         .collect();
 
-    // --- 2. mutations -------------------------------------------------------
+    // --- 2. mutations, with each candidate bound to one mode ---------------
     let mut mutations_used = 0usize;
     if settings.mutate {
-        let mut muts: Vec<VOp> = Vec::new();
-        for v in &virtuals.clone() {
-            let n = rng.next_range(35, 50);
-            for _ in 0..n {
-                let mut regs = [0u8, 1, 2];
-                crate::rng::shuffle(rng, &mut regs);
-                muts.push(VOp {
-                    base: v.base,
-                    mutated: Some(regs),
-                });
+        let mut muts: Vec<(usize, VOp)> = Vec::new();
+        for (mode, table) in virtuals.iter().enumerate() {
+            for v in table {
+                let n = rng.next_range(35, 50);
+                for _ in 0..n {
+                    let mut regs = [0u8, 1, 2];
+                    crate::rng::shuffle(rng, &mut regs);
+                    muts.push((
+                        mode,
+                        VOp {
+                            base: v.base,
+                            mutated: Some(regs),
+                        },
+                    ));
+                }
             }
         }
         crate::rng::shuffle(rng, &mut muts);
         muts.truncate(settings.max_mutations.max(0) as usize);
 
-        // FoldMutations, in chunk order (the C# recursion order is
-        // root-last for children, so only the root matters for determinism).
         let mut claimed = vec![false; muts.len()];
         let mut pids: Vec<ProtoId> = (0..module.protos.len()).collect();
         pids.sort_unstable();
         for pid in pids {
+            let mode = proto_modes[pid] as usize;
             for pc in 0..module.protos[pid].code.len() {
                 if pseudo[pid][pc] {
                     continue;
@@ -217,35 +248,38 @@ pub fn plan(module: &Module, settings: &ObfuscationSettings, rng: &mut DotNetRan
                 let Some(&base) = owner.get(&(pid, pc)) else {
                     continue;
                 };
-                if let Some(real) = (0..muts.len()).find(|i| !claimed[*i] && muts[*i].base == base)
+                if let Some(real) = (0..muts.len())
+                    .find(|i| !claimed[*i] && muts[*i].0 == mode && muts[*i].1.base == base)
                 {
                     claimed[real] = true;
-                    wanted.insert((pid, pc), muts[real]);
+                    wanted.insert((pid, pc), (mode, muts[real].1));
                 }
             }
         }
-        let folded: Vec<VOp> = muts
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| claimed[*i])
-            .map(|(_, v)| *v)
-            .collect();
-        mutations_used = folded.len();
-        virtuals.extend(folded);
+        for (i, (mode, v)) in muts.iter().enumerate() {
+            if claimed[i] {
+                virtuals[*mode].push(*v);
+            }
+        }
+        mutations_used = claimed.iter().filter(|used| **used).count();
     }
 
-    // --- 3. shuffle + VIndex ------------------------------------------------
-    crate::rng::shuffle(rng, &mut virtuals);
+    // --- 3. independent shuffle + mode-local VIndex ------------------------
+    for table in &mut virtuals {
+        crate::rng::shuffle(rng, table);
+    }
     let mut vindex: std::collections::HashMap<(ProtoId, usize), i32> = Default::default();
-    for (key, want) in &wanted {
-        // first match wins: base entries precede appended mutations
-        if let Some(i) = virtuals.iter().position(|v| v == want) {
+    for (key, (mode, want)) in &wanted {
+        // First match wins: base entries precede any appended mutation before
+        // the per-mode shuffle, matching the upstream selection rule.
+        if let Some(i) = virtuals[*mode].iter().position(|v| v == want) {
             vindex.insert(*key, i as i32);
         }
     }
 
     VmPlan {
         virtuals,
+        proto_modes,
         arithmetic_codes,
         mutations_used,
         vindex,
@@ -268,7 +302,8 @@ pub fn mutate_all(module: &mut Module, plan: &VmPlan) {
             let Some(&vi) = plan.vindex.get(&(pid, pc)) else {
                 continue;
             };
-            let base = plan.virtuals[vi as usize].base;
+            let mode = plan.proto_modes[pid] as usize;
+            let base = plan.virtuals[mode][vi as usize].base;
             let def = &vops::OPS[base];
             let next_b = module.protos[pid]
                 .code
@@ -343,15 +378,24 @@ pub fn emit_vm(
     sec1.push_str(&deserialize_driver(ctx, settings));
     sec1.push_str(vmstrings::DESER_STEP_END);
 
-    // `w`: the interpreter wrapper and its dispatch tree. Arithmetic opcode
-    // variants all route to one helper; the per-run tag map lives in its body.
+    // `w`: the interpreter wrapper with a separate dispatch tree for each
+    // prototype mode. Arithmetic opcode variants still share the per-run
+    // helper, but their vindex is independently shuffled in each mode.
     let mut sec2 = String::new();
     let vmp2 = vmstrings::VMP2.replace(
         "[ARITHMETIC_HELPER]",
         &vops::arithmetic_helper(&plan.arithmetic_codes),
     );
     sec2.push_str(&vmp2);
-    sec2.push_str(&subst_constants(&dispatch_tree(&plan.virtuals, rng), ctx));
+    for (mode, virtuals) in plan.virtuals.iter().enumerate() {
+        if mode == 0 {
+            sec2.push_str(&format!("if VmMode=={mode} then "));
+        } else {
+            sec2.push_str(&format!("elseif VmMode=={mode} then "));
+        }
+        sec2.push_str(&subst_constants(&dispatch_tree(virtuals, rng), ctx));
+    }
+    sec2.push_str("else [KEY15]('invalid VM mode') end;\n");
     sec2.push_str(vmstrings::VMP3);
 
     // `z`: the entry point.
@@ -651,7 +695,7 @@ fn deserialize_driver(ctx: &ObfuscationContext, settings: &ObfuscationSettings) 
     for step in &ctx.chunk_steps {
         use crate::context::ChunkStep::*;
         match step {
-            ParameterCount => out.push_str("\tChunk[3] = [F_gBits8]();\n"),
+            ParameterCount => out.push_str("\tChunk[3] = [F_gBits8](); Chunk[6] = [F_gBits8]();\n"),
             StringTable => {}
             Instructions => {
                 out.push_str("\tfor Idx=1,[F_gBits32]() do ");
@@ -888,5 +932,45 @@ mod tests {
         let mut codes = plan.arithmetic_codes;
         codes.sort_unstable();
         assert!(codes.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn prototypes_use_mode_local_opcode_tables() {
+        let program = crate::frontend::compile(
+            b"local function outer(x) local y=x+1 return function(z) if z>0 then return y+z end return y-z end end local f=outer(4) return f(2)",
+            "=vm-modes",
+        )
+        .expect("compile mode test source");
+        let proto = crate::ircompile::lower_program(&program).expect("lower mode test source");
+        let module = Module::from_proto(&proto);
+        assert!(module.protos.len() > 1, "test needs nested prototypes");
+
+        let mut rng = DotNetRandom::new(31415);
+        let plan = plan(&module, &ObfuscationSettings::minimal(), &mut rng);
+        assert_eq!(plan.proto_modes.len(), module.protos.len());
+        let modes: std::collections::HashSet<_> = plan.proto_modes.iter().copied().collect();
+        assert_eq!(
+            modes.len(),
+            VM_MODE_COUNT,
+            "both dispatch modes must be used"
+        );
+
+        for pid in 0..module.protos.len() {
+            let mode = plan.proto_modes[pid] as usize;
+            assert!(mode < VM_MODE_COUNT);
+            assert!(!plan.virtuals[mode].is_empty());
+            for pc in 0..module.protos[pid].code.len() {
+                if let Some(def) = resolve_op(&module, pid, pc) {
+                    let vi = *plan
+                        .vindex
+                        .get(&(pid, pc))
+                        .expect("every executable instruction has a vindex");
+                    let mapped = plan.virtuals[mode]
+                        .get(vi as usize)
+                        .expect("vindex is in this prototype's mode table");
+                    assert_eq!(mapped.def().name, def.name, "proto {pid}, pc {pc}");
+                }
+            }
+        }
     }
 }

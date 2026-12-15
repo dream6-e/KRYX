@@ -5,7 +5,7 @@
 //! ```text
 //! u32  constant count
 //!      per constant: u8 mapped-type, then bool | f64 | string(len:u32 + bytes)
-//!      [ParameterCount] u8
+//!      [ParameterCount] u8 parameter count, u8 prototype VM mode
 //!      [StringTable]   (empty)
 //!      [Instructions]  u32 count, then per instruction:
 //!                        if InstructionType == Data: u8 1
@@ -33,8 +33,10 @@ pub struct Serializer<'a> {
     module: &'a Module,
     settings: &'a crate::settings::ObfuscationSettings,
     ctx: &'a crate::context::ObfuscationContext,
-    /// resolved virtual opcode ids: (proto, pc) -> vindex
+    /// resolved virtual opcode ids: (proto, pc) -> vindex within that proto's mode
     vindex: &'a std::collections::HashMap<(ProtoId, usize), i32>,
+    /// per-prototype dispatch mode, serialized beside the parameter count
+    proto_modes: &'a [u8],
     pub out: Vec<u8>,
 }
 
@@ -44,12 +46,15 @@ impl<'a> Serializer<'a> {
         settings: &'a crate::settings::ObfuscationSettings,
         ctx: &'a crate::context::ObfuscationContext,
         vindex: &'a std::collections::HashMap<(ProtoId, usize), i32>,
+        proto_modes: &'a [u8],
     ) -> Self {
+        debug_assert_eq!(proto_modes.len(), module.protos.len());
         Serializer {
             module,
             settings,
             ctx,
             vindex,
+            proto_modes,
             out: Vec::new(),
         }
     }
@@ -97,7 +102,10 @@ impl<'a> Serializer<'a> {
         let steps = self.ctx.chunk_steps.clone();
         for step in steps {
             match step {
-                ChunkStep::ParameterCount => self.u8(p.param_count),
+                ChunkStep::ParameterCount => {
+                    self.u8(p.param_count);
+                    self.u8(self.proto_modes[pid]);
+                }
                 ChunkStep::StringTable => {}
                 ChunkStep::Instructions => {
                     self.u32(p.code.len() as i32);
