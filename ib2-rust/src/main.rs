@@ -216,9 +216,14 @@ fn main() {
             ib2::vmgen::mutate_all(&mut module, &plan);
             println!("--- mutated ---");
             for pid in 0..module.protos.len() {
-                let mode = plan.proto_modes[pid] as usize;
-                println!("proto {pid} (mode {mode}):");
+                println!("proto {pid}:");
+                let mut transitions = plan.mode_transitions[pid].iter().peekable();
                 for pc in 0..module.protos[pid].code.len() {
+                    let mode = plan.mode_at_pc[pid][pc] as usize;
+                    if transitions.peek().is_some_and(|(start, _)| *start == pc) {
+                        let (_, block_mode) = transitions.next().expect("peeked transition");
+                        println!("  block @pc {pc} (mode {block_mode}):");
+                    }
                     let iid = module.protos[pid].code[pc];
                     let ins = &module.instrs[iid];
                     let vi = plan.vindex.get(&(pid, pc)).copied().unwrap_or(-1);

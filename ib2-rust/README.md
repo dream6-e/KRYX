@@ -30,7 +30,7 @@ tools/env/setup.sh              # 装好并打印要 export 的 PATH
 
 ```bash
 export PATH="$PWD/.toolchains/rust/bin:$PWD/.toolchains/bin:$PATH"
-cargo test --release       # 当前 75 个库测试 + 22 个端到端测试
+cargo test --release       # 当前 75 个库测试 + 23 个端到端测试
 ```
 
 ```bash
@@ -51,7 +51,7 @@ target/release/ib2 chunk input.luac output.lua
 # 自检
 target/release/ib2 roundtrip input.luac      # 与 luac 逐字节一致
 target/release/ib2 disasm    input.luac      # Lua 5.1 反汇编
-target/release/ib2 map       input.lua       # 分模式 vindex 映射 + 变异后的指令
+target/release/ib2 map       input.lua       # 块级模式/vindex 映射 + 变异后的指令
 tools/compare-tests.sh tests/corpus 7        # 基线：PASS=16 FAIL=4（error、sha-assert、sha-time-encrypted、sha-time）
 tools/minify-tests.sh  tests/corpus          # 基线：PASS=25 FAIL=0 SKIP=1
 ```
@@ -111,9 +111,9 @@ return({
 - **节之间靠 `s.xxx` 显式传态**：分节之后没有共同的外层词法作用域，`Const`/`Wrap`/`Deserialize`/`gb` 都挂到表上。`Wrap` 需要的常量池走 `Chunk[5]`——挂在 `s` 上会被**最后一个**反序列化的嵌套函数覆盖，外层函数的常量就全读错了。
 - **模块内互相调用走 `s:`**：`s:pU() s:CNQ() s:bS()`。
 - **入口只有一个**，末尾的 `:QMg()` 只调一次。
-- **按 prototype 划分两种 VM 模式**：每个函数原型在参数数目字节后带一个模式字节；两种模式各有独立的虚拟 opcode 顺序与分派树，因此同一个 VIndex 只在该 prototype 的模式内有意义。当前是函数级模式划分，尚未做到基本块内切换。
+- **按基本块切换两种 VM 模式**：每个 prototype 在参数数目字节后带初始模式及稀疏的“块入口 PC → 模式”映射；执行流进入不同基本块时切换分派树。两种模式各有独立的虚拟 opcode 顺序，因此 VIndex 按 `(prototype, 当前模式)` 解释。闭包及其 upvalue 捕获字保持同一模式。
 
-代价：每个节都多了一层函数调用和 `s[...]` 索引。拆函数几乎不增体积（具名局部函数比内联的 `do … end` 只多几个字节）；当前含算术语义 tag 的 `examples/demo.lua`（747 B）→ **14,142 B**、`demo_cflow.lua`（961 B）→ **13,160 B**（均为 `--seed 7`）。
+代价：每个节都多了一层函数调用和 `s[...]` 索引。拆函数几乎不增体积（具名局部函数比内联的 `do … end` 只多几个字节）；当前含算术语义 tag 的 `examples/demo.lua`（747 B）→ **14,401 B**、`demo_cflow.lua`（961 B）→ **15,305 B**（均为 `--seed 7`，含基本块模式表）。
 
 ### 随机命名必须去重
 
@@ -124,8 +124,8 @@ return({
 ```
 source.lua ──自有 Lua 5.1 前端──▶ 带标签 ISA IR ──lowering──▶ Proto
         ──▶ 控制流 (TestFlip/Bounce/TestSpam)
-        ──▶ 虚拟 opcode 规划 (IsUsed → 按 proto 分模式 → 分表变异/洗牌 → VIndex)
-        ──▶ 操作数改写 (Mutate) ──▶ IronBrew 字节流（参数数目后附 VM 模式）
+        ──▶ 虚拟 opcode 规划 (IsUsed → 按基本块分模式 → 分表变异/洗牌 → VIndex)
+        ──▶ 操作数改写 (Mutate) ──▶ IronBrew 字节流（prototype 初始模式 + 块入口模式表）
         ──▶ base86 变长编码（字母表藏在位数字里，每轮随机）
         ──▶ 生成 Lua：VMP1 + 反序列化器 + 两棵模式分派树 + VMP2/VMP3
         ──▶ 名字解析（随机库键 / 随机字段名 / 随机节名）
@@ -150,9 +150,9 @@ source.lua ──自有 Lua 5.1 前端──▶ 带标签 ISA IR ──lowering�
 | `src/cflow.rs` | `Control Flow/` | TestFlip、Bounce、TestSpam、标记消除 |
 | `src/context.rs` | `ObfuscationContext.cs` | 打乱的 chunk/instruction 步骤、常量类型置换 |
 | `src/rng.rs` | `System.Random` | .NET 兼容随机数（含 knockout 向量测试） |
-| `src/serializer.rs` | `Bytecode Library/Bytecode/Serializer.cs` | IronBrew 字节流；描述字节保留位标记共享算术语义，参数数目后另写 prototype 模式字节，去掉了 XOR |
+| `src/serializer.rs` | `Bytecode Library/Bytecode/Serializer.cs` | IronBrew 字节流；描述字节保留位标记共享算术语义，参数数目后写 prototype 初始模式与块入口模式表，去掉了 XOR |
 | `src/compress.rs` | （替换 LZW） | base86 变长编码 + 自描述字母表 + 白化，附带 Lua 解码器 |
-| `src/vmgen.rs` | `Generator.cs` | 按 prototype 分成两套虚拟 opcode 表、运行时算术 tag 编码 + 双模式 VM 分派生成 |
+| `src/vmgen.rs` | `Generator.cs` | 按基本块分成两套虚拟 opcode 表，生成块入口模式切换、运行时算术 tag 编码与双模式分派 |
 | `src/vmstrings.rs` | `VMStrings.cs` | Lua 侧 VM 模板 |
 | `src/minify/` | `luasrcdiet --maximum` | 流水线最后一步：死代码、1-2 字母改名、单行（见下） |
 | `src/obfuscator.rs` | `IB2.cs` | 整条流水线 |
@@ -238,7 +238,7 @@ text = digits(字母表置换) || digits(whiten(payload))
 
 字母表本身仍是**每轮重新洗牌**的（种子决定），两轮产物之间没有共同结构。
 
-`--seed` 不指定时每次运行都会取一个新的随机种子（上游是 `new Random()`）；给了具体数字则逐字节可复现。体积（`demo.lua`，`--seed 7`）：raw 1164 B → blob **1563 字符**（108 位字母表 + 1455 位正文）→ 最终 **14,142 B** 单行；`demo_cflow.lua` 最终为 **13,160 B**。
+`--seed` 不指定时每次运行都会取一个新的随机种子（上游是 `new Random()`）；给了具体数字则逐字节可复现。体积（`--seed 7`）：`demo.lua` raw 1299 B → blob 1732 字符 → 最终 **14,401 B** 单行；`demo_cflow.lua` raw 2240 B → blob 2908 字符 → 最终 **15,305 B**。
 
 ## 源码压缩器（`minify`，混淆的最后一步）
 
@@ -330,21 +330,21 @@ base86 之前还有一步零成本的**白化**：`e[i] = m * (x[i] + e[i-1]) + 
 
 | 文件 | 说明 |
 |---|---|
-| `demo.lua` → `demo.obfuscated.lua` | 闭包计数器、变长参数、方法链、带洞的表；747 B → 14,142 B（单行、`[=[…]=]` 长括号、无整体解码出口） |
-| `demo_cflow.lua` → `demo_cflow.obfuscated.lua` | 同一个程序包在 `IB_MAX_CFLOW_START/END` 之间，触发 TestSpam + Bounce；961 B → 13,160 B（单行、零转义、高熵） |
+| `demo.lua` → `demo.obfuscated.lua` | 闭包计数器、变长参数、方法链、带洞的表；747 B → 14,401 B（单行、`[=[…]=]` 长括号、块级双模式分派） |
+| `demo_cflow.lua` → `demo_cflow.obfuscated.lua` | 同一个程序包在 `IB_MAX_CFLOW_START/END` 之间，触发 TestSpam + Bounce；961 B → 15,305 B（单行、零转义、块级双模式分派） |
 
 两个都能直接用 `lua examples/demo.obfuscated.lua` 跑，输出与未混淆版本逐字一致。
 
 ## 验证
 
 ```
-cargo test --release   # 55 个库测试 + 13 个端到端
+cargo test --release   # 75 个库测试 + 23 个端到端测试
 ```
 
 - `compress`：全部长度往返、256 值循环、高熵数据、指令流往返、极小输入回退；`base86` 13 个单元测试（字符集可打印且互异、0..300 字节全长度往返、字母表随种子变化、digit 计数、白化对全部 128 个奇数乘法器可逆、白化确实消灭补位零、表顺序随种子重排、密钥由字母表派生、字节数可从符号数反推）
 - `rng`：对齐 real .NET `Random` 的 knockout 序列
 - `lua`：Lua 字面量转义的前缀无关性
-- `tests/end_to_end.rs`：17 组程序（闭包/多级 upvalue/变长参数/比较/带洞的表/数值 for/泛型 for/方法调用/多返回值/字符串/repeat+while）逐个编译→混淆→在 Lua 5.1 下比对 stdout；另有确定性、可解析性、控制流标记（4 个种子）、以及“混淆输出必须是单行、无注释且仍能跑”的专项回归（`obfuscated_output_is_always_minified`）、“输出纯 ASCII 零转义、字母表 86 个且不重复”（`bytecode_payload_is_printable_and_escape_free`）和“换种子必然换字母表”（`base86_alphabet_changes_with_the_seed`）
+- `tests/end_to_end.rs`：17 组程序（闭包/多级 upvalue/变长参数/比较/带洞的表/数值 for/泛型 for/方法调用/多返回值/字符串/repeat+while）逐个编译→混淆→在 Lua 5.1 下比对 stdout；另有确定性、可解析性、控制流标记（4 个种子）、块级 VM 模式跨分支/循环/嵌套闭包（多 seed、压缩开关）、以及“混淆输出必须是单行、无注释且仍能跑”的专项回归（`obfuscated_output_is_always_minified`）、“输出纯 ASCII 零转义、字母表 86 个且不重复”（`bytecode_payload_is_printable_and_escape_free`）和“换种子必然换字母表”（`base86_alphabet_changes_with_the_seed`）
 - `minify`：41 个单元测试（含名字池洗牌后仍是同一集合、长度档内不乱序）（词法/作用域/死存储/排版）+ 5 个端到端测试（逐例比对 stdout，名字必须是 1-2 字母，压缩后的 chunk 仍可运行）
 
 `tools/compare-tests.sh <dir>` 对整目录做同样的比对。在 IronBrew 自带的 `Tests/` 上（排除文档里说明过的 6 个非有效 oracle 用例）：

@@ -108,7 +108,8 @@ local function Deserialize()
 	-- The constant pool travels with the chunk: a shared `s.Const` would be
 	-- overwritten by the last nested function deserialised, and every outer
 	-- function's constants would then be read from the wrong table.
-	local Chunk = { Instrs, Functions, nil, Lines, Consts, nil };
+	-- Chunk[6] is the initial VM mode; Chunk[7] maps block-entry PCs to modes.
+	local Chunk = { Instrs, Functions, nil, Lines, Consts, nil, nil };
 "#;
 
 /// The chunk steps, in the shuffled order they are read in. `Instructions` is
@@ -131,6 +132,7 @@ local function Wrap(Chunk, Upvalues, Env)
 	local Params = Chunk[3];
 	local Const = Chunk[5];
 	local VmMode = Chunk[6];
+	local ModeTransitions = Chunk[7];
 	-- Stage 2: split the call arguments into the register file and the vararg
 	-- area. Named so the interpreter closure below stays short.
 	local function spread(Args, PCount, Params)
@@ -160,6 +162,8 @@ local function Wrap(Chunk, Upvalues, Env)
 		local Inst;
 		local Enum;
 		while true do
+			local NextMode = ModeTransitions[InstrPoint];
+			if (NextMode ~= nil) then VmMode = NextMode; end;
 			Inst		= Instr[InstrPoint];
 			Enum		= Inst[OP_ENUM];
 "#;

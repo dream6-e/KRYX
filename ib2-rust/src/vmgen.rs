@@ -4,17 +4,18 @@
 //! The upstream `Generator.GenerateVM` stages are preserved, with one added
 //! mode partition before opcode planning:
 //!
-//! 1. Assign each prototype one of two VM modes (guaranteeing both are used
-//!    when the module has multiple prototypes).
+//! 1. Split each post-control-flow prototype into basic blocks and assign each
+//!    block one of two VM modes; guarantee both modes where multiple blocks exist.
 //! 2. `IsUsed` — instantiate every opcode class and keep only classes used by
 //!    instructions in that mode, producing two independent `virtuals` tables.
 //! 3. Generate and fold mutations within the owning mode; shuffle each table
 //!    independently, then assign mode-local `VIndex` values.
-//! 4. `VMP1` → bytecode string → `Deserialize` body → `VMP2` → two mode-specific
-//!    dispatch trees → `VMP3`, then the `OP_ENUM`/`OP_A`/`OP_B`/`OP_C` substitution.
+//! 4. Serialize sparse block-entry mode tags; the interpreter updates its active
+//!    mode when control flow enters a tagged block, then selects one of two
+//!    dispatch trees.
 //!
-//! The mode byte is serialized beside each prototype's parameter count, so a
-//! child closure may enter a different opcode namespace from its parent.
+//! The initial mode and block-entry map are stored beside each prototype's
+//! parameter count, so child closures can use independent block-mode layouts.
 //!
 //! Deviations, all deliberate and surfaced in the CLI/report:
 //!
@@ -34,7 +35,7 @@
 
 use crate::context::ObfuscationContext;
 use crate::ir::{InstrId, Module, ProtoId};
-use crate::opcodes::InstructionType;
+use crate::opcodes::{InstructionType, Opcode};
 use crate::rng::DotNetRandom;
 use crate::settings::ObfuscationSettings;
 use crate::vmstrings;
@@ -57,11 +58,18 @@ pub const VM_MODE_COUNT: usize = 2;
 
 pub struct VmPlan {
     /// Independent, per-mode opcode tables. A serialized vindex is meaningful
-    /// only together with the owning proto's mode.
+    /// only together with the mode active at that instruction.
     pub virtuals: [Vec<VOp>; VM_MODE_COUNT],
-    /// One dispatch mode per prototype. This is serialized beside its parameter
+    /// Initial dispatch mode per prototype, serialized beside its parameter
     /// count, so child functions can use a different opcode namespace.
     pub proto_modes: Vec<u8>,
+    /// Active mode for every instruction PC (including closure captures and
+    /// data words, which inherit the containing block's mode).
+    pub mode_at_pc: Vec<Vec<u8>>,
+    /// Sparse `(zero-based block-entry PC, mode)` pairs, serialized per proto.
+    /// Every block entry is present, even when its mode matches its predecessor,
+    /// so arbitrary branches can restore the correct mode on entry.
+    pub mode_transitions: Vec<Vec<(usize, u8)>>,
     /// Per-run encoding for the shared arithmetic handler, in `ARITHMETIC_OPS`
     /// order. Values are non-zero so the high byte of A always carries a tag.
     pub arithmetic_codes: [u8; 6],
@@ -112,7 +120,211 @@ pub fn resolve_op(module: &Module, pid: ProtoId, pc: usize) -> Option<&'static O
     vops::resolve(ins, &ctx)
 }
 
-/// Steps 1–3 of `GenerateVM`, partitioned into per-prototype VM modes.
+fn closure_capture_count(module: &Module, pid: ProtoId, pc: usize) -> usize {
+    let p = &module.protos[pid];
+    let ins = &module.instrs[p.code[pc]];
+    if ins.opcode != Opcode::Closure {
+        return 0;
+    }
+    p.children
+        .get(if ins.b < 0 {
+            usize::MAX
+        } else {
+            ins.b as usize
+        })
+        .map(|child| module.protos[*child].upvalue_count as usize)
+        .unwrap_or(0)
+}
+
+/// Mark the MOVE/GETUPVAL words consumed inside each CLOSURE handler.
+fn closure_pseudo_map(module: &Module) -> Vec<Vec<bool>> {
+    let mut pseudo: Vec<Vec<bool>> = module
+        .protos
+        .iter()
+        .map(|p| vec![false; p.code.len()])
+        .collect();
+    for pid in 0..module.protos.len() {
+        let mut pc = 0;
+        while pc < module.protos[pid].code.len() {
+            let captures = closure_capture_count(module, pid, pc);
+            if captures > 0 {
+                for k in 1..=captures {
+                    if pc + k < pseudo[pid].len() {
+                        pseudo[pid][pc + k] = true;
+                    }
+                }
+                pc += captures;
+            }
+            pc += 1;
+        }
+    }
+    pseudo
+}
+
+/// Find conservative basic-block entries in the final post-control-flow IR.
+/// Branch targets and fallthroughs after control-flow instructions are entries;
+/// closure capture words and SETLIST continuation data are kept in the block
+/// that consumes them, because the VM reads/skips them without dispatching.
+fn block_starts(module: &Module, pid: ProtoId, pseudo: &[bool]) -> Vec<usize> {
+    let p = &module.protos[pid];
+    let n = p.code.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    let mut positions = std::collections::HashMap::with_capacity(n);
+    for (pc, iid) in p.code.iter().enumerate() {
+        positions.insert(*iid, pc);
+    }
+
+    let mut raw = std::collections::BTreeSet::new();
+    raw.insert(0usize);
+    for (pc, iid) in p.code.iter().enumerate() {
+        let ins = &module.instrs[*iid];
+        if let Some(target) = ins
+            .target
+            .and_then(|label| module.resolve(label))
+            .and_then(|iid| positions.get(&iid).copied())
+        {
+            raw.insert(target);
+        }
+
+        let mut add = |offset: usize| {
+            if pc + offset < n {
+                raw.insert(pc + offset);
+            }
+        };
+        match ins.opcode {
+            Opcode::Jmp | Opcode::ForLoop | Opcode::ForPrep | Opcode::Return | Opcode::TailCall => {
+                add(1);
+            }
+            Opcode::Eq
+            | Opcode::Lt
+            | Opcode::Le
+            | Opcode::Test
+            | Opcode::TestSet
+            | Opcode::TForLoop => {
+                // These instructions branch around or through a paired JMP.
+                add(1);
+                add(2);
+            }
+            Opcode::LoadBool if ins.c != 0 => {
+                add(1);
+                add(2);
+            }
+            Opcode::SetList if ins.c == 0 => {
+                // The next word is data consumed by SETLIST, not a dispatch PC.
+                add(2);
+            }
+            Opcode::Closure => {
+                // CLOSURE consumes one capture word per child upvalue inline.
+                add(closure_capture_count(module, pid, pc).saturating_add(1));
+            }
+            _ => {}
+        }
+    }
+
+    // A malformed branch into an inline capture/data word cannot create a
+    // dispatch boundary there. Normalize it to the next real instruction.
+    let mut starts = std::collections::BTreeSet::new();
+    for mut pc in raw {
+        while pc < n {
+            let ins = &module.instrs[p.code[pc]];
+            if !pseudo.get(pc).copied().unwrap_or(false) && ins.itype != InstructionType::Data {
+                break;
+            }
+            pc += 1;
+        }
+        if pc < n {
+            starts.insert(pc);
+        }
+    }
+    let starts: Vec<_> = starts.into_iter().collect();
+    debug_assert_eq!(starts.first().copied(), Some(0));
+    starts
+}
+
+/// Build CFG edges between the conservative block starts above.
+fn block_edges(
+    module: &Module,
+    pid: ProtoId,
+    starts: &[usize],
+    pseudo: &[bool],
+) -> Vec<(usize, usize)> {
+    let p = &module.protos[pid];
+    let n = p.code.len();
+    let positions: std::collections::HashMap<InstrId, usize> = p
+        .code
+        .iter()
+        .enumerate()
+        .map(|(pc, iid)| (*iid, pc))
+        .collect();
+    let mut edges = std::collections::BTreeSet::new();
+
+    for pc in 0..n {
+        let iid = p.code[pc];
+        let ins = &module.instrs[iid];
+        if pseudo.get(pc).copied().unwrap_or(false) || ins.itype == InstructionType::Data {
+            continue;
+        }
+        let Some(from) = starts.iter().rposition(|start| *start <= pc) else {
+            continue;
+        };
+        let mut add_pc = |target_pc: usize| {
+            if target_pc < n {
+                if let Some(to) = starts.iter().rposition(|start| *start <= target_pc) {
+                    edges.insert((from, to));
+                }
+            }
+        };
+        match ins.opcode {
+            Opcode::Jmp => {
+                if let Some(target) = ins
+                    .target
+                    .and_then(|label| module.resolve(label))
+                    .and_then(|target| positions.get(&target).copied())
+                {
+                    add_pc(target);
+                }
+            }
+            Opcode::ForLoop | Opcode::ForPrep => {
+                if let Some(target) = ins
+                    .target
+                    .and_then(|label| module.resolve(label))
+                    .and_then(|target| positions.get(&target).copied())
+                {
+                    add_pc(target);
+                }
+                add_pc(pc + 1);
+            }
+            Opcode::Eq
+            | Opcode::Lt
+            | Opcode::Le
+            | Opcode::Test
+            | Opcode::TestSet
+            | Opcode::TForLoop => {
+                if let Some(target) = p
+                    .code
+                    .get(pc + 1)
+                    .and_then(|paired| module.instrs[*paired].target)
+                    .and_then(|label| module.resolve(label))
+                    .and_then(|target| positions.get(&target).copied())
+                {
+                    add_pc(target);
+                }
+                add_pc(pc + 2);
+            }
+            Opcode::LoadBool if ins.c != 0 => add_pc(pc + 2),
+            Opcode::SetList if ins.c == 0 => add_pc(pc + 2),
+            Opcode::Return | Opcode::TailCall => {}
+            Opcode::Closure => add_pc(pc + closure_capture_count(module, pid, pc) + 1),
+            _ => add_pc(pc + 1),
+        }
+    }
+    edges.into_iter().collect()
+}
+
+/// Steps 1–3 of `GenerateVM`, partitioned into per-basic-block VM modes.
 pub fn plan(module: &Module, settings: &ObfuscationSettings, rng: &mut DotNetRandom) -> VmPlan {
     // The operator tag is independent of virtual-opcode ordering, and varies
     // per run so the same arithmetic VIndex never implies the same operator.
@@ -121,63 +333,104 @@ pub fn plan(module: &Module, settings: &ObfuscationSettings, rng: &mut DotNetRan
     let mut arithmetic_codes = [0u8; 6];
     arithmetic_codes.copy_from_slice(&arithmetic_pool[..6]);
 
-    // Each prototype selects one of two independent opcode namespaces. Force
-    // both modes to appear when the module has multiple prototypes, while
-    // keeping the root mode and normal assignments seed-dependent.
-    let mut proto_modes: Vec<u8> = (0..module.protos.len())
-        .map(|_| rng.next(VM_MODE_COUNT as i32) as u8)
+    // Partition the final post-control-flow instruction stream into blocks.
+    // Each block gets its own one of the two opcode namespaces. Ensure both
+    // modes appear in every multi-block proto and, when possible, in the module
+    // as a whole (including modules made only of single-block prototypes).
+    let pseudo = closure_pseudo_map(module);
+    let block_starts: Vec<Vec<usize>> = (0..module.protos.len())
+        .map(|pid| block_starts(module, pid, &pseudo[pid]))
         .collect();
-    if proto_modes.len() > 1 && proto_modes.iter().all(|mode| *mode == proto_modes[0]) {
-        let last = proto_modes.len() - 1;
-        proto_modes[last] ^= 1;
+    let mut block_modes: Vec<Vec<u8>> = block_starts
+        .iter()
+        .map(|starts| {
+            starts
+                .iter()
+                .map(|_| rng.next(VM_MODE_COUNT as i32) as u8)
+                .collect()
+        })
+        .collect();
+    for modes in &mut block_modes {
+        if modes.len() > 1 && modes.iter().all(|mode| *mode == modes[0]) {
+            let last = modes.len() - 1;
+            modes[last] ^= 1;
+        }
+    }
+    // When a proto has a real edge between distinct blocks, guarantee at least
+    // one such edge crosses modes so block-level dispatch is exercised rather
+    // than merely assigning two tables to unreachable code.
+    for pid in 0..module.protos.len() {
+        let edges = block_edges(module, pid, &block_starts[pid], &pseudo[pid]);
+        if !edges
+            .iter()
+            .any(|(from, to)| from != to && block_modes[pid][*from] != block_modes[pid][*to])
+        {
+            let candidates: Vec<_> = edges
+                .iter()
+                .copied()
+                .filter(|(from, to)| from != to)
+                .collect();
+            if !candidates.is_empty() {
+                let (from, to) = candidates[rng.next(candidates.len() as i32) as usize];
+                block_modes[pid][to] = block_modes[pid][from] ^ 1;
+            }
+        }
+    }
+    let total_blocks: usize = block_modes.iter().map(Vec::len).sum();
+    if total_blocks > 1 {
+        let first_mode = block_modes.iter().flatten().next().copied().unwrap_or(0);
+        let all_same = block_modes.iter().flatten().all(|mode| *mode == first_mode);
+        if all_same {
+            let pid = (0..block_modes.len())
+                .rev()
+                .find(|pid| !block_modes[*pid].is_empty())
+                .expect("multiple blocks imply a non-empty proto");
+            let last = block_modes[pid].len() - 1;
+            block_modes[pid][last] ^= 1;
+        }
+    }
+
+    let mut proto_modes = vec![0; module.protos.len()];
+    let mut mode_at_pc = Vec::with_capacity(module.protos.len());
+    let mut mode_transitions = Vec::with_capacity(module.protos.len());
+    for pid in 0..module.protos.len() {
+        let code_len = module.protos[pid].code.len();
+        let initial = block_modes[pid]
+            .first()
+            .copied()
+            .unwrap_or_else(|| rng.next(VM_MODE_COUNT as i32) as u8);
+        proto_modes[pid] = initial;
+        let mut per_pc = vec![initial; code_len];
+        let mut transitions = Vec::with_capacity(block_starts[pid].len());
+        for (block_index, &start) in block_starts[pid].iter().enumerate() {
+            let end = block_starts[pid]
+                .get(block_index + 1)
+                .copied()
+                .unwrap_or(code_len);
+            let mode = block_modes[pid][block_index];
+            for pc_mode in &mut per_pc[start..end] {
+                *pc_mode = mode;
+            }
+            transitions.push((start, mode));
+        }
+        mode_at_pc.push(per_pc);
+        mode_transitions.push(transitions);
     }
 
     // --- 1. IsUsed, independently for each mode ----------------------------
     // `FoldMutations` skips the upvalue pseudo-instructions that follow a
     // CLOSURE (`OpMove`/`OpGetUpval`, one per child upvalue): the CLOSURE
     // snippet compares them against the *base* OpMove vindex in its mode.
-    let mut pseudo: Vec<Vec<bool>> = module
-        .protos
-        .iter()
-        .map(|p| vec![false; p.code.len()])
-        .collect();
-    for pid in 0..module.protos.len() {
-        let p = &module.protos[pid];
-        let mut pc = 0;
-        while pc < p.code.len() {
-            if module.instrs[p.code[pc]].opcode == crate::opcodes::Opcode::Closure {
-                let child = module.instrs[p.code[pc]].b;
-                let nups = p
-                    .children
-                    .get(if child < 0 {
-                        usize::MAX
-                    } else {
-                        child as usize
-                    })
-                    .map(|c| module.protos[*c].upvalue_count as usize)
-                    .unwrap_or(0);
-                for k in 1..=nups {
-                    if pc + k < p.code.len() {
-                        pseudo[pid][pc + k] = true;
-                    }
-                }
-                pc += nups;
-            }
-            pc += 1;
-        }
-    }
-
     let mut used: [Vec<bool>; VM_MODE_COUNT] =
         std::array::from_fn(|_| vec![false; vops::OPS.len()]);
-    // Per instruction: the base class that claims it. The owning mode comes
-    // from the prototype and determines which table receives that class.
+    // Per instruction: the base class that claims it. The instruction's block
+    // mode determines which table receives that class.
     let mut owner: std::collections::HashMap<(ProtoId, usize), usize> = Default::default();
     for pid in 0..module.protos.len() {
-        let mode = proto_modes[pid] as usize;
         for pc in 0..module.protos[pid].code.len() {
             if let Some(def) = resolve_op(module, pid, pc) {
                 let idx = op_index(def);
-                used[mode][idx] = true;
+                used[mode_at_pc[pid][pc] as usize][idx] = true;
                 owner.insert((pid, pc), idx);
             }
         }
@@ -199,7 +452,7 @@ pub fn plan(module: &Module, settings: &ObfuscationSettings, rng: &mut DotNetRan
     let mut wanted: std::collections::HashMap<(ProtoId, usize), (usize, VOp)> = owner
         .iter()
         .map(|(key, base)| {
-            let mode = proto_modes[key.0] as usize;
+            let mode = mode_at_pc[key.0][key.1] as usize;
             (
                 *key,
                 (
@@ -240,8 +493,8 @@ pub fn plan(module: &Module, settings: &ObfuscationSettings, rng: &mut DotNetRan
         let mut pids: Vec<ProtoId> = (0..module.protos.len()).collect();
         pids.sort_unstable();
         for pid in pids {
-            let mode = proto_modes[pid] as usize;
             for pc in 0..module.protos[pid].code.len() {
+                let mode = mode_at_pc[pid][pc] as usize;
                 if pseudo[pid][pc] {
                     continue;
                 }
@@ -280,6 +533,8 @@ pub fn plan(module: &Module, settings: &ObfuscationSettings, rng: &mut DotNetRan
     VmPlan {
         virtuals,
         proto_modes,
+        mode_at_pc,
+        mode_transitions,
         arithmetic_codes,
         mutations_used,
         vindex,
@@ -302,7 +557,7 @@ pub fn mutate_all(module: &mut Module, plan: &VmPlan) {
             let Some(&vi) = plan.vindex.get(&(pid, pc)) else {
                 continue;
             };
-            let mode = plan.proto_modes[pid] as usize;
+            let mode = plan.mode_at_pc[pid][pc] as usize;
             let base = plan.virtuals[mode][vi as usize].base;
             let def = &vops::OPS[base];
             let next_b = module.protos[pid]
@@ -695,7 +950,10 @@ fn deserialize_driver(ctx: &ObfuscationContext, settings: &ObfuscationSettings) 
     for step in &ctx.chunk_steps {
         use crate::context::ChunkStep::*;
         match step {
-            ParameterCount => out.push_str("\tChunk[3] = [F_gBits8](); Chunk[6] = [F_gBits8]();\n"),
+            ParameterCount => out.push_str(
+                "\tChunk[3] = [F_gBits8](); Chunk[6] = [F_gBits8]();\n\
+                 \tChunk[7] = {}; for Idx=1,[F_gBits32]() do local Pc=[F_gBits32]()+1; Chunk[7][Pc]=[F_gBits8](); end;\n",
+            ),
             StringTable => {}
             Instructions => {
                 out.push_str("\tfor Idx=1,[F_gBits32]() do ");
@@ -828,10 +1086,10 @@ fn snippet(virtuals: &[VOp], i: usize, move_vindex: Option<i32>) -> String {
 
 // --- PreserveLineInfo ------------------------------------------------------
 
-/// `VMP2_LI` fixed: upstream reads `Chunk[7][InstrPoint]` while the chunk
-/// table only has 4 slots and the instructions carry no line numbers, so the
-/// message always degraded to `'?'`. Here `Chunk[4]` (`Lines`) is used, and
-/// the serializer emits one line per instruction.
+/// `VMP2_LI` fixed: upstream reads `Chunk[7][InstrPoint]` while its chunk
+/// layout never fills that slot, so the message always degraded to `'?'`.
+/// Here `Chunk[4]` (`Lines`) carries line info; this port uses `Chunk[7]` for
+/// sparse block-mode transitions.
 pub const LI_VMP2: &str = "
 local function Wrap(Chunk, Upvalues, Env)
 	local Instr = Chunk[1];
@@ -935,31 +1193,88 @@ mod tests {
     }
 
     #[test]
-    fn prototypes_use_mode_local_opcode_tables() {
+    fn basic_blocks_use_mode_local_opcode_tables() {
         let program = crate::frontend::compile(
-            b"local function outer(x) local y=x+1 return function(z) if z>0 then return y+z end return y-z end end local f=outer(4) return f(2)",
-            "=vm-modes",
+            b"local function outer(x) local y=x+1 for i=1,3 do if i%2==0 then y=y+i else y=y-i end end return function(z) if z>0 then return y+z end return y-z end end local f=outer(4) return f(2)",
+            "=vm-block-modes",
         )
         .expect("compile mode test source");
         let proto = crate::ircompile::lower_program(&program).expect("lower mode test source");
-        let module = Module::from_proto(&proto);
+        let mut protos = vec![proto];
+        let mut cflow_rng = DotNetRandom::new(31414);
+        crate::cflow::run(&mut protos, &mut cflow_rng, &Default::default());
+        let module = Module::from_proto(&protos[0]);
         assert!(module.protos.len() > 1, "test needs nested prototypes");
 
         let mut rng = DotNetRandom::new(31415);
         let plan = plan(&module, &ObfuscationSettings::minimal(), &mut rng);
         assert_eq!(plan.proto_modes.len(), module.protos.len());
-        let modes: std::collections::HashSet<_> = plan.proto_modes.iter().copied().collect();
+        assert_eq!(plan.mode_at_pc.len(), module.protos.len());
+        assert_eq!(plan.mode_transitions.len(), module.protos.len());
+
+        let modes: std::collections::HashSet<_> = plan
+            .mode_transitions
+            .iter()
+            .flat_map(|blocks| blocks.iter().map(|(_, mode)| *mode))
+            .collect();
         assert_eq!(
             modes.len(),
             VM_MODE_COUNT,
             "both dispatch modes must be used"
         );
 
+        let pseudo = closure_pseudo_map(&module);
         for pid in 0..module.protos.len() {
-            let mode = plan.proto_modes[pid] as usize;
-            assert!(mode < VM_MODE_COUNT);
-            assert!(!plan.virtuals[mode].is_empty());
-            for pc in 0..module.protos[pid].code.len() {
+            let code_len = module.protos[pid].code.len();
+            assert_eq!(plan.mode_at_pc[pid].len(), code_len);
+            let expected_starts = block_starts(&module, pid, &pseudo[pid]);
+            let actual_starts: Vec<_> = plan.mode_transitions[pid]
+                .iter()
+                .map(|(pc, _)| *pc)
+                .collect();
+            assert_eq!(actual_starts, expected_starts, "proto {pid}");
+            let edges = block_edges(&module, pid, &expected_starts, &pseudo[pid]);
+            if edges.iter().any(|(from, to)| from != to) {
+                assert!(
+                    edges.iter().any(|(from, to)| {
+                        from != to
+                            && plan.mode_transitions[pid][*from].1
+                                != plan.mode_transitions[pid][*to].1
+                    }),
+                    "proto {pid} has CFG edges but none cross VM modes"
+                );
+            }
+
+            if expected_starts.len() > 1 {
+                let modes: std::collections::HashSet<_> = plan.mode_transitions[pid]
+                    .iter()
+                    .map(|(_, mode)| *mode)
+                    .collect();
+                assert_eq!(modes.len(), VM_MODE_COUNT, "proto {pid} should split modes");
+            }
+
+            for (block_index, &(start, mode)) in plan.mode_transitions[pid].iter().enumerate() {
+                assert!(mode < VM_MODE_COUNT as u8);
+                let end = plan.mode_transitions[pid]
+                    .get(block_index + 1)
+                    .map(|(pc, _)| *pc)
+                    .unwrap_or(code_len);
+                assert!(plan.mode_at_pc[pid][start..end]
+                    .iter()
+                    .all(|active| *active == mode));
+                assert!(!plan.virtuals[mode as usize].is_empty());
+            }
+
+            for pc in 0..code_len {
+                let mode = plan.mode_at_pc[pid][pc] as usize;
+                assert!(mode < VM_MODE_COUNT);
+                if pseudo[pid][pc] {
+                    assert_eq!(
+                        mode,
+                        plan.mode_at_pc[pid][pc - 1] as usize,
+                        "closure capture word must retain its closure's mode"
+                    );
+                }
                 if let Some(def) = resolve_op(&module, pid, pc) {
                     let vi = *plan
                         .vindex
@@ -967,7 +1282,7 @@ mod tests {
                         .expect("every executable instruction has a vindex");
                     let mapped = plan.virtuals[mode]
                         .get(vi as usize)
-                        .expect("vindex is in this prototype's mode table");
+                        .expect("vindex is in this instruction's mode table");
                     assert_eq!(mapped.def().name, def.name, "proto {pid}, pc {pc}");
                 }
             }

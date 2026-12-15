@@ -5,7 +5,8 @@
 //! ```text
 //! u32  constant count
 //!      per constant: u8 mapped-type, then bool | f64 | string(len:u32 + bytes)
-//!      [ParameterCount] u8 parameter count, u8 prototype VM mode
+//!      [ParameterCount] u8 parameter count, u8 initial VM mode,
+//!                       u32 block-mode entry count, then (u32 PC, u8 mode) pairs
 //!      [StringTable]   (empty)
 //!      [Instructions]  u32 count, then per instruction:
 //!                        if InstructionType == Data: u8 1
@@ -33,10 +34,12 @@ pub struct Serializer<'a> {
     module: &'a Module,
     settings: &'a crate::settings::ObfuscationSettings,
     ctx: &'a crate::context::ObfuscationContext,
-    /// resolved virtual opcode ids: (proto, pc) -> vindex within that proto's mode
+    /// resolved virtual opcode ids: (proto, pc) -> vindex within that PC's mode
     vindex: &'a std::collections::HashMap<(ProtoId, usize), i32>,
-    /// per-prototype dispatch mode, serialized beside the parameter count
+    /// initial per-prototype mode, serialized beside the parameter count
     proto_modes: &'a [u8],
+    /// sparse block-entry mode tags, serialized with the prototype metadata
+    mode_transitions: &'a [Vec<(usize, u8)>],
     pub out: Vec<u8>,
 }
 
@@ -47,14 +50,17 @@ impl<'a> Serializer<'a> {
         ctx: &'a crate::context::ObfuscationContext,
         vindex: &'a std::collections::HashMap<(ProtoId, usize), i32>,
         proto_modes: &'a [u8],
+        mode_transitions: &'a [Vec<(usize, u8)>],
     ) -> Self {
         debug_assert_eq!(proto_modes.len(), module.protos.len());
+        debug_assert_eq!(mode_transitions.len(), module.protos.len());
         Serializer {
             module,
             settings,
             ctx,
             vindex,
             proto_modes,
+            mode_transitions,
             out: Vec::new(),
         }
     }
@@ -105,6 +111,13 @@ impl<'a> Serializer<'a> {
                 ChunkStep::ParameterCount => {
                     self.u8(p.param_count);
                     self.u8(self.proto_modes[pid]);
+                    let transition_count = self.mode_transitions[pid].len();
+                    self.u32(transition_count as i32);
+                    for index in 0..transition_count {
+                        let (pc, mode) = self.mode_transitions[pid][index];
+                        self.u32(pc as i32);
+                        self.u8(mode);
+                    }
                 }
                 ChunkStep::StringTable => {}
                 ChunkStep::Instructions => {

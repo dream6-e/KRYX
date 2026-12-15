@@ -356,6 +356,33 @@ fn mode_partitioned_dispatch_preserves_nested_closures_across_seeds() {
 }
 
 #[test]
+fn block_mode_dispatch_handles_branches_and_loops_across_seeds() {
+    if !have_tool("lua") {
+        eprintln!("skipping: lua not available");
+        return;
+    }
+    let src = "local total=0 \
+               for i=1,8 do if i%2==0 then total=total+i*3 else total=total-i end end \
+               local n=0 while n<4 do if n==2 then total=total+7 else total=total+1 end n=n+1 end \
+               print(total)";
+    let plain = run(src).expect("run reference");
+    let proto = compile_frontend(src).expect("compile block-mode test source");
+
+    for (seed, bytecode_compress) in [(3, true), (13, false), (37, true), (88, false)] {
+        let mut settings = ObfuscationSettings::default();
+        settings.bytecode_compress = bytecode_compress;
+        let obf = Obfuscator::new(settings, seed)
+            .run_chunk(&proto)
+            .expect("obfuscate block-mode control flow");
+        assert_eq!(
+            run(&obf.lua).unwrap(),
+            plain,
+            "block-mode output differs for seed {seed}, compress={bytecode_compress}"
+        );
+    }
+}
+
+#[test]
 fn obfuscation_is_deterministic_for_a_seed() {
     let proto = match compile("local t={1,2,3} print(#t)") {
         Some(p) => p,

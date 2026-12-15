@@ -122,6 +122,7 @@ impl Obfuscator {
             &ctx,
             &plan.vindex,
             &plan.proto_modes,
+            &plan.mode_transitions,
         )
         .serialize();
 
