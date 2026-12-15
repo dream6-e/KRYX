@@ -1,0 +1,20 @@
+[package]
+name = "ib2"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust port of IronBrew 2 (VM-based Lua 5.1 obfuscator)"
+license = "MIT"
+
+[[bin]]
+name = "ib2"
+path = "src/main.rs"
+
+[lib]
+name = "ib2"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

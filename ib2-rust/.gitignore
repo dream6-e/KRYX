@@ -1,0 +1,8 @@
+# build artefacts
+/target
+
+# scratch output from the CLI / test scripts
+*.obf.lua
+
+# toolchain that tools/env/setup.sh installs (rustc/cargo/lua binaries)
+/.toolchains
