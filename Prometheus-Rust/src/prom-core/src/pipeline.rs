@@ -89,7 +89,7 @@ impl Default for Config {
             source_map_include_sources: true,
             seed: 0,
             var_name_prefix: String::new(),
-            name_generator: GenKind::MangledShuffled,
+            name_generator: GenKind::Letters,
             steps: Vec::new(),
             allow_classes: false,
             allow_declarations: false,

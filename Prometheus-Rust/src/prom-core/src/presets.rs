@@ -24,7 +24,7 @@ fn base(steps: Vec<StepSpec>) -> Config {
         source_map_include_sources: true,
         seed: 0,
         var_name_prefix: String::new(),
-        name_generator: GenKind::MangledShuffled,
+        name_generator: GenKind::Letters,
         steps,
         allow_classes: false,
         allow_declarations: false,

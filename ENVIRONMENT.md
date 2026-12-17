@@ -234,3 +234,44 @@ return ({[<key>] = function(...) <整段代码> end})[<key>](...)
 
 `Prometheus-Rust/scripts/verify.sh` 仍然 **48/48 通过**（Lua 5.1 与 Luau 都实测，
 `luau` 同样有 `newproxy`）；`examples/medium/` 的产物已按新包装重新生成。
+
+---
+
+## 9. 变量名生成器：1–2 个随机大小写字母（默认 `Letters`）
+
+新增 `NameGenerator = "Letters"` 并设为预设/默认值（`names.rs`、`presets.rs`、`pipeline.rs`）：
+
+* 名字只由字母组成，**不可能出现数字**：先是 52 个单字母（`a`…`Z`，大小写混合、顺序由 seed 打乱），
+  然后是 52×52 个双字母；只有在同一作用域超过 2756 个局部变量时才会退化到 3 个字母（实测远达不到）。
+* `do`/`if`/`in`/`or` 这类 1–2 字母关键字会被关键词表挡掉。
+* 原有的 `Mangled` / `MangledShuffled` / `Number` / `Il` / `Confuse` 仍在，可用 `--config` 的
+  `"NameGenerator"` 选回。
+
+顺带修掉两处"漏网"的带数字/长名字（都是上游就有的）：
+
+| 位置 | 问题 | 处理 |
+|---|---|---|
+| `steps/anti_tamper.rs` 的反篡改模板 | `l1, l2 = l2, l1` 里的 `l1`/`l2` 从没声明，是**全局变量**，不会被重命名（所以产物里能看到 `l1`/`l2`） | 模板里补 `local l1, l2;`，现在会跟着重命名成单字母 |
+| `vm/runtime.rs` | `__Prometheus0x5b_map_error` 引用了**在它后面才声明的** `local chunkSource`，所以实际引用的是全局 `nil`（错误提示里拼字符串会炸），名字也不会被重命名 | 把 `local chunkSource = …` 提到 `map_error` 之前：现在是正常的局部变量/upvalue，会被重命名成单字母，错误路径也顺带修好了 |
+
+**全局名遮蔽保护**：短名字更容易和脚本里用到的全局变量撞名（`p`、`v`、`i` 之类），
+所以重命名时会把整棵树里出现的 `Kind::Global` / `AssignGlobal` 名字收集起来当禁名表，
+保证不会用同名局部变量把某个全局引用"捕获"掉。
+
+**变量复用**：本来就是按作用域分配、每个作用域从头开始取名字，只有"被内层闭包真正捕获的外层变量"
+才加入禁名表，所以兄弟/嵌套作用域会复用同一批短名。实测（`closures.lua`，Medium）：
+305 处 `local`/参数只用了 45 个不同名字，复用比 **6.78×**。
+
+实测（`examples/medium/input.lua`，seed 42，Lua51）：
+
+| 预设 | 改前 | 改后 |
+|---|---:|---:|
+| Minify | 321 B | 321 B |
+| Cff / Vmify | 18,363 B | 18,353 B |
+| Weak | 22,469 B | 22,460 B |
+| Medium | 79,069 B | 77,714 B |
+| Strong | 99,698 B | 104,686 B |
+
+产物里现在**没有任何带数字的标识符**（除了有意保留的水印名 `__Prometheus0x5b_*`），
+剩下长度 >2 的标识符只有 Lua 关键字、标准库全局名和 `s:sub` / `table.concat` 这种字段名。
+`Prometheus-Rust/scripts/verify.sh` 仍然 **48/48 通过**（Lua 5.1 + Luau），同 seed 仍逐字节可复现。

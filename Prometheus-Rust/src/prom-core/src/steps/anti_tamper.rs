@@ -212,6 +212,7 @@ const BASE_TEMPLATE: &str = r#"
     valid = valid and acc1 == acc2;
 
     if valid then else
+        local l1, l2;
         repeat
             return (function()
                 while true do

@@ -6,8 +6,8 @@
 | 文件 | 说明 | 大小 |
 |---|---|---|
 | `input.lua` | 原始脚本（来自上游 `Prometheus-Rust/out/script.lua`） | 246 B |
-| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 79,069 B（32,142% 源体积） |
-| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 79,607 B |
+| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 77,714 B（31,591% 源体积） |
+| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 78,833 B |
 
 ## 复现命令
 
@@ -25,8 +25,8 @@ $BIN --preset Medium --seed 42 --nocolors --LuaU \
 同一条命令、同样的输入路径和 seed，输出逐字节一致：
 
 ```
-e80b26b46869170ecf9bb6a22cf6052c5a7d9e43e2ee812a99636d5d6d33f672  script.medium.lua
-ccd1249175e25a8075f984cc69e5a1e4417f62a0ceea6f12dd20d848daa2235a  script.medium.luau
+5bd867eab878df70484b004f4aaab2a4cc4ffb32e01beba838f3c191dc6c5b12  script.medium.lua
+473b4d587fe0762a526d4da1f11fc1d3852523b922fa44d87e204cc92b55fb71  script.medium.luau
 ```
 
 > 产物第一行是固定的品牌头 `-- obfuscated by Prometheus0x5b`（已把上游的 LeakD 水印改成 Prometheus0x5b，见 `ENVIRONMENT.md` 第 7 节）。
@@ -70,10 +70,13 @@ Generating Code ...
 
 ```lua
 -- obfuscated by Prometheus0x5b
-local v=newproxy()return({[v]=function(...)local v local function I(I)local P=2736638961%(141001+12298267)
-while true do if P==275956598%16232741 then return v[I-247750942%15483917]end if P==0 then break end end end
+local L=newproxy()return({[L]=function(...)local L local function f(f)local J=(141001+47397495)%444285
+while true do if J==275956598%16232741 then return L[f+248101159%15504518]end if J==0 then break end end end
 ...
 ```
+
+> 变量名现在是 **1–2 个随机大小写字母**（`L`、`f`、`J`、`D`…），不会再出现 `b6`、`D6` 这种带数字的名字；
+> 不同作用域之间会复用同名变量（同一份产物里 305 处 `local` 只用了 45 个不同名字）。
 
 > 最外层包装是 `local <key> = newproxy() return ({[<key>] = function(...) … end})[<key>](...)`：
 > 整段代码被塞进一张"以 newproxy userdata 为键"的单元素表里，再按同一个键取出来调用。
@@ -86,7 +89,7 @@ while true do if P==275956598%16232741 then return v[I-247750942%15483917]end if
 | 预设 | `input.lua` 产物（Lua51） | 说明 |
 |---|---:|---|
 | `Minify` | 321 B | 只压行/改名 |
-| `Cff` / `Vmify` | 18,363 B | 控制流平坦化 / 虚拟机化 |
-| `Weak` | 22,469 B | 基础混淆 |
-| **`Medium`** | **79,069 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
-| `Strong` | 99,698 B | 最强 |
+| `Cff` / `Vmify` | 18,353 B | 控制流平坦化 / 虚拟机化 |
+| `Weak` | 22,460 B | 基础混淆 |
+| **`Medium`** | **77,714 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
+| `Strong` | 104,686 B | 最强 |

@@ -13,6 +13,8 @@ pub enum GenKind {
     Number,
     Il,
     Confuse,
+    /// one or two random letters, mixed case, never digits (the default).
+    Letters,
 }
 
 impl GenKind {
@@ -23,6 +25,7 @@ impl GenKind {
             "Number" => Some(GenKind::Number),
             "Il" => Some(GenKind::Il),
             "Confuse" => Some(GenKind::Confuse),
+            "Letters" | "letters" => Some(GenKind::Letters),
             _ => None,
         }
     }
@@ -197,6 +200,11 @@ impl NameGen {
                 rng.shuffle(&mut self.digits);
                 rng.shuffle(&mut self.starts);
             }
+            GenKind::Letters => {
+                // only the (mixed case) letter alphabet is used, so a shuffle is
+                // all the randomness the generator needs
+                rng.shuffle(&mut self.starts);
+            }
             GenKind::Il => {
                 rng.shuffle(&mut self.digits[..3]);
                 rng.shuffle(&mut self.starts);
@@ -236,6 +244,30 @@ impl NameGen {
                     let e = id % self.digits.len() as i64;
                     id = (id - e) / self.digits.len() as i64;
                     out.push(self.digits[e as usize] as char);
+                }
+                out
+            }
+            GenKind::Letters => {
+                // a, Z, q, aB, xY, ... -- letters only, never digits.
+                // 52 one-letter names, then 52*52 two-letter names, and only a
+                // scope with more than 2756 locals would ever reach 3 letters.
+                let n = self.starts.len() as i64;
+                let mut id = id as i64;
+                let mut len = 1i64;
+                let mut cap = n;
+                while id >= cap {
+                    id -= cap;
+                    cap *= n;
+                    len += 1;
+                }
+                let mut out = String::new();
+                let mut div = n.pow((len - 1) as u32);
+                let mut rem = id;
+                while div > 0 {
+                    let d = (rem / div) as usize;
+                    rem %= div;
+                    div /= n;
+                    out.push(self.starts[d] as char);
                 }
                 out
             }
@@ -284,8 +316,21 @@ pub fn rename(ast: &mut Ast, gen: &NameGen, prefix: &str, keywords: &[&str]) -> 
             }
         }
     }
+    // A renamed local must never shadow a global the chunk actually uses:
+    // short generated names like `p` or `v` would otherwise capture the
+    // reference and silently change behaviour.
+    let mut globals: HashSet<String> = HashSet::new();
+    for n in ast.collect(ast.root) {
+        match &ast.node(n).kind {
+            Kind::Global { name } | Kind::AssignGlobal { name } => {
+                globals.insert(name.clone());
+            }
+            _ => {}
+        }
+    }
+
     let g = ast.global_scope;
-    rename_scope(ast, g, gen, prefix, keywords, &protected);
+    rename_scope(ast, g, gen, prefix, keywords, &protected, &globals);
     Ok(())
 }
 
@@ -296,9 +341,11 @@ fn rename_scope(
     prefix: &str,
     keywords: &[&str],
     protected: &HashSet<SymId>,
+    globals: &HashSet<String>,
 ) {
     if !ast.scopes[scope as usize].is_global {
         let mut forbidden: HashSet<String> = keywords.iter().map(|s| s.to_string()).collect();
+        forbidden.extend(globals.iter().cloned());
         let higher = ast.scopes[scope as usize].higher.clone();
         for (outer, id, count) in higher {
             if count > 0 {
@@ -348,7 +395,7 @@ fn rename_scope(
     }
     let children = ast.scopes[scope as usize].children.clone();
     for c in children {
-        rename_scope(ast, c, gen, prefix, keywords, protected);
+        rename_scope(ast, c, gen, prefix, keywords, protected, globals);
     }
 }
 

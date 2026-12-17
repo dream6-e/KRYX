@@ -32,6 +32,7 @@ local bindParams
 local mainStack = { n = 0, argc = 0 }
 local stacks = setmetatable({}, { __mode = "k" })
 local rootEnv = nativeGetfenv and nativeGetfenv(1) or _ENV or _G
+local chunkSource = (nativeDebugInfo and nativeDebugInfo(1, "s")) or "__CHUNK_SOURCE__"
 __Prometheus0x5b_line_state = { line = 1 }
 __Prometheus0x5b_map_error = function(e)
     if type(e) ~= "string" then
@@ -43,7 +44,6 @@ __Prometheus0x5b_map_error = function(e)
     end
     return chunkSource .. ":" .. __Prometheus0x5b_line_state.line .. "(" .. tostring(__Prometheus0x5b_line_state.dbg) .. "): " .. text
 end
-local chunkSource = (nativeDebugInfo and nativeDebugInfo(1, "s")) or "__CHUNK_SOURCE__"
 
 local function badop(v)
     nativeError("unknown VM opcode: " .. nativeTostring(v), 0)
