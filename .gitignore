@@ -1,0 +1,7 @@
+# 部署工具链（约 560MB，用 环境/tools/bootstrap-rust.sh 安装）
+环境/.toolchains/
+环境/.cargo-home/
+
+# cargo 构建产物
+Prometheus-Rust/src/target/
+target/

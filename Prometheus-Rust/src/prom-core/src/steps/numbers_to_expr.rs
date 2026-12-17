@@ -1,0 +1,271 @@
+// Numbers To Expressions step
+
+use crate::ast::*;
+use crate::num;
+use crate::pipeline::StepSpec;
+use crate::rng::Rng;
+use crate::steps::{Setting, Settings, Step, StepCtx};
+use crate::visit::{walk, VData, Visitor};
+use crate::Error;
+
+pub struct NumbersToExpressions {
+    threshold: f64,
+    internal_threshold: f64,
+    mutation: bool,
+    formats: Vec<String>,
+}
+
+impl NumbersToExpressions {
+    pub fn new(spec: &StepSpec) -> Result<NumbersToExpressions, Error> {
+        let d = [
+            Setting::num("Threshold", 1.0).min(0.0).max(1.0),
+            Setting::num("InternalThreshold", 0.2).min(0.0).max(0.8),
+            Setting::boolean("NumberRepresentationMutation", false)
+                .alias("NumberRepresentationMutaton"),
+            Setting::strings(
+                "AllowedNumberRepresentations",
+                &["hex", "scientific", "normal"],
+            ),
+        ];
+        let s = Settings::parse(spec, "Numbers To Expressions", &d)?;
+        Ok(NumbersToExpressions {
+            threshold: s.num("Threshold"),
+            internal_threshold: s.num("InternalThreshold"),
+            mutation: s.boolean("NumberRepresentationMutation"),
+            formats: s.str_list("AllowedNumberRepresentations"),
+        })
+    }
+}
+
+// lua's % on numbers, used by the modulo round-trip guard
+fn lua_mod(a: f64, b: f64) -> f64 {
+    if b == 0.0 {
+        return f64::NAN;
+    }
+    a - (a / b).floor() * b
+}
+
+// value after lua's tostring -> tonumber round trip
+fn round_trip(v: f64) -> f64 {
+    num::tonumber(num::tostring_num(v).as_bytes()).unwrap_or(f64::NAN)
+}
+
+struct Gen<'a> {
+    rng: &'a mut Rng,
+    formats: &'a [String],
+    mutation: bool,
+    internal: f64,
+}
+
+impl<'a> Gen<'a> {
+    fn create(&mut self, ast: &mut Ast, val: f64, depth: usize) -> NodeId {
+        if val.is_nan() || val.is_infinite() || val == 0.0 {
+            return ast.num(val);
+        }
+        let mut rand = false;
+        if depth > 0 {
+            rand = self.rng.f() >= self.internal;
+        }
+        if rand || depth > 15 {
+            if self.formats.is_empty() {
+                return ast.num(val);
+            }
+            let fi = self.rng.below(self.formats.len());
+            let format = self.formats[fi].clone();
+            if !self.mutation {
+                return ast.num(val);
+            }
+            match format.as_str() {
+                "hex" => {
+                    if val.fract() != 0.0 || val < 0.0 || val > u32::MAX as f64 {
+                        return ast.num(val);
+                    }
+                    let text = format!("0x{:X}", val as u64);
+                    let mut out = Vec::with_capacity(text.len());
+                    for c in text.bytes() {
+                        if self.rng.f() > 0.5 {
+                            out.push(c.to_ascii_uppercase());
+                        } else {
+                            out.push(c.to_ascii_lowercase());
+                        }
+                    }
+                    return ast.num_raw(out);
+                }
+                "binary" => {
+                    if val.fract() != 0.0 || val < 0.0 {
+                        return ast.num(val);
+                    }
+                    let mut bits = Vec::new();
+                    let mut n = val;
+                    if n == 0.0 {
+                        bits.push(b'0');
+                    } else {
+                        while n > 0.0 {
+                            bits.insert(0, b'0' + (n % 2.0) as u8);
+                            n = (n / 2.0).floor();
+                        }
+                    }
+                    let mut out = b"0b".to_vec();
+                    out.extend_from_slice(&bits);
+                    return ast.num_raw(out);
+                }
+                "scientific" => {
+                    if val == 0.0 {
+                        return ast.num(val);
+                    }
+                    let exp = val.abs().log10().floor();
+                    let mantissa = val / 10f64.powf(exp);
+                    let text = format!("{}e{}", num::format_g(mantissa, 17), exp as i64);
+                    if num::tonumber(text.as_bytes()) != Some(val) {
+                        return ast.num(val);
+                    }
+                    return ast.num_raw(text.into_bytes());
+                }
+                "normal" => return ast.num(val),
+                _ => {}
+            }
+        }
+
+        let mut order = [0usize, 1, 2];
+        self.rng.shuffle(&mut order);
+        for g in order {
+            let node = match g {
+                0 => self.gen_add(ast, val, depth),
+                1 => self.gen_sub(ast, val, depth),
+                _ => self.gen_mod(ast, val, depth),
+            };
+            if let Some(n) = node {
+                return n;
+            }
+        }
+        ast.num(val)
+    }
+
+    fn gen_add(&mut self, ast: &mut Ast, val: f64, depth: usize) -> Option<NodeId> {
+        let val2 = self.rng.range(-(1 << 20), 1 << 20) as f64;
+        let diff = val - val2;
+        if round_trip(diff) + round_trip(val2) != val {
+            return None;
+        }
+        let a = self.create(ast, val2, depth + 1);
+        let b = self.create(ast, diff, depth + 1);
+        Some(ast.add(Kind::Add { lhs: a, rhs: b }))
+    }
+
+    fn gen_sub(&mut self, ast: &mut Ast, val: f64, depth: usize) -> Option<NodeId> {
+        let val2 = self.rng.range(-(1 << 20), 1 << 20) as f64;
+        let diff = val + val2;
+        if round_trip(diff) - round_trip(val2) != val {
+            return None;
+        }
+        let a = self.create(ast, diff, depth + 1);
+        let b = self.create(ast, val2, depth + 1);
+        Some(ast.add(Kind::Sub { lhs: a, rhs: b }))
+    }
+
+    fn gen_mod(&mut self, ast: &mut Ast, val: f64, depth: usize) -> Option<NodeId> {
+        let rhs = val + self.rng.range(1, 1 << 24) as f64;
+        let mult = self.rng.range(1, 1 << 8) as f64;
+        let lhs = val + mult * rhs;
+        if lua_mod(round_trip(lhs), round_trip(rhs)) != val {
+            return None;
+        }
+        let a = self.create(ast, lhs, depth + 1);
+        let b = self.create(ast, rhs, depth + 1);
+        Some(ast.add(Kind::Mod { lhs: a, rhs: b }))
+    }
+}
+
+struct V<'a> {
+    gen: Gen<'a>,
+    threshold: f64,
+}
+
+impl Visitor for V<'_> {
+    fn post(&mut self, ast: &mut Ast, id: NodeId, _d: &mut VData) -> Option<Vec<NodeId>> {
+        if let Kind::Number { value: Num::F(v) } = ast.node(id).kind.clone() {
+            if self.gen.rng.f() <= self.threshold {
+                let new = self.gen.create(ast, v, 0);
+                ast.inherit(new, id);
+                let kind = ast.node(new).kind.clone();
+                ast.node_mut(id).kind = kind;
+            }
+        }
+        None
+    }
+}
+
+impl Step for NumbersToExpressions {
+    fn name(&self) -> &'static str {
+        "NumbersToExpressions"
+    }
+
+    fn apply(&mut self, ast: &mut Ast, ctx: &mut StepCtx) -> Result<Option<Ast>, Error> {
+        if self.formats.iter().any(|f| f == "binary") {
+            ast.warnings.push(
+                "Warning: Binary representation is only supported in Lua 5.2 and above!".into(),
+            );
+        }
+        let mut v = V {
+            gen: Gen {
+                rng: ctx.rng,
+                formats: &self.formats,
+                mutation: self.mutation,
+                internal: self.internal_threshold,
+            },
+            threshold: self.threshold,
+        };
+        walk(ast, &mut v);
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw_of(node: NodeId, ast: &Ast) -> Vec<u8> {
+        match &ast.node(node).kind {
+            Kind::Number { value: Num::Raw(r) } => r.clone(),
+            other => panic!("not a raw number: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn representations_round_trip() {
+        let cases: [(f64, &str, &str); 3] = [
+            (255.0, "hex", "0x"),
+            (5.0, "binary", "0b"),
+            (1500.0, "scientific", "1.5e3"),
+        ];
+        for (val, format, prefix) in cases {
+            let mut ast = Ast::new();
+            let mut rng = Rng::new(7);
+            let formats = vec![format.to_string()];
+            let mut g = Gen {
+                rng: &mut rng,
+                formats: &formats,
+                mutation: true,
+                internal: 0.2,
+            };
+            let node = g.create(&mut ast, val, 16);
+            let raw = raw_of(node, &ast);
+            let text = String::from_utf8(raw).unwrap();
+            let lower = text.to_ascii_lowercase();
+            assert!(lower.starts_with(prefix), "{}", text);
+            if format == "binary" {
+                let parsed = i64::from_str_radix(&lower[2..], 2).unwrap() as f64;
+                assert_eq!(parsed, val, "{}", text);
+            } else {
+                assert_eq!(num::tonumber(text.as_bytes()), Some(val), "{}", text);
+            }
+        }
+    }
+
+    #[test]
+    fn modulo_guard_matches_lua() {
+        assert_eq!(lua_mod(-1.0, 3.0), 2.0);
+        assert_eq!(lua_mod(7.0, 3.0), 1.0);
+        assert!(lua_mod(1.0, 0.0).is_nan());
+    }
+}

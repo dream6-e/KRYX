@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = ["prom-core", "prom-cli"]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+rand = { version = "0.8", default-features = false }
+rand_chacha = { version = "0.3", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = true
+
+# ---------------------------------------------------------------------------
+# Offline build support (see ../vendor/README.md)
+#
+# This checkout is built inside a sandbox where crates.io is unreachable, so the
+# four registry crates that prom-core needs are vendored as sibling path crates
+# and patched in here.  Versions match the original Cargo.lock (`rand` 0.8,
+# `rand_chacha` 0.3, `rand_core` 0.6, `stacker` 0.1) so the source is unchanged.
+# ---------------------------------------------------------------------------
+[patch.crates-io]
+rand = { path = "../vendor/rand" }
+rand_core = { path = "../vendor/rand_core" }
+rand_chacha = { path = "../vendor/rand_chacha" }
+ppv-lite86 = { path = "../vendor/ppv-lite86" }
+stacker = { path = "../vendor/stacker" }

@@ -1,0 +1,156 @@
+# 环境部署说明（Prom-Rust / Lua 5.1 / Luau / Rust）
+
+本仓库里已经完成两件事：
+
+1. 把 <https://github.com/prostone4/Prometheus-Rust> 的**全部内容**复制进 `Prometheus-Rust/`
+   （源码 `src/`、示例 `out/`、素材 `assets/`、预编译 Windows 程序 `leakD-rs.exe`、README）。
+2. 用仓库自带 `环境.zip` 里的 Lua 5.1 / Luau 运行时 + 通过 npm 安装的 Rust 1.88.0，
+   把这份 Rust 源码**在本沙箱里编译成功并跑通**（6 个预设 × 2 个目标 × 4 个测试脚本，48/48 通过）。
+
+---
+
+## 1. 目录结构
+
+```
+KRYX/
+├── 环境/                                  # 由 环境.zip 解压（脚本 + 运行时 + 源码）
+│   ├── toolchains/bin/
+│   │   ├── lua5.1        Lua 5.1.5        (204KB, 可执行)
+│   │   ├── luac5.1       Lua 5.1.5 编译器
+│   │   ├── luau          Luau 0.735 运行器（带 --obf-runtime-version）
+│   │   └── luau-compile  Luau 0.735 编译器
+│   ├── tools/
+│   │   ├── bootstrap-rust.sh            # 用 npm 装固定版 Rust 1.88.0
+│   │   ├── build-reference-tools.sh     # 从 vendor 源码重编 lua5.1 / luau
+│   │   └── luau_runner_main.cpp
+│   ├── vendor/{lua-5.1.5, luau-0.735}   # 上面两个运行时对应的源码
+│   └── .toolchains/rust-1.88.0/         # ← 部署时生成的 Rust 工具链（已 gitignore）
+├── Prometheus-Rust/                       # 复制进来的 Prom-Rust 项目
+│   ├── src/                               # cargo workspace: prom-core + prom-cli
+│   │   ├── Cargo.toml                     # 仅在文件末尾追加了 [patch.crates-io]
+│   │   ├── Cargo.lock / Cargo.lock.upstream
+│   │   └── target/release/leakD-rs        # ← 编译产物（已 gitignore）
+│   ├── vendor/                            # 离线依赖（见 vendor/README.md）
+│   ├── tests/fixtures/                    # primes / closures / matrix / state_machine
+│   ├── scripts/env.sh                     # source 它即可拿到工具链
+│   └── scripts/verify.sh                  # 一键：编译 + 48 项对比测试
+└── ENVIRONMENT.md                         # 本文件
+```
+
+> 说明：`leakD-rs.exe` 是 Windows PE 程序（`MZ` 开头），在 Linux 沙箱里无法直接运行，
+> 所以这里是从源码重新编译出 Linux 版 `src/target/release/leakD-rs`。
+
+---
+
+## 2. 怎么用
+
+```bash
+source Prometheus-Rust/scripts/env.sh      # 把 rustc/cargo/lua5.1/luau 加进 PATH
+
+# 混淆（和上游 CLI 完全一致）
+Prometheus-Rust/src/target/release/leakD-rs \
+    --preset Strong --seed 42 --Lua51 \
+    --out out.lua input.lua
+
+# 运行结果
+lua5.1 out.lua        # Lua 5.1 目标
+luau   out.luau       # Luau 目标（--LuaU）
+```
+
+`--preset` 可选：`Minify` `Weak` `Cff` `Vmify` `Medium` `Strong`。
+CLI 其它参数：`--Lua51/--LuaU`、`--pretty`、`--source-map`、`--nocolors`、`--seed`、
+`--config`、`--version`、`--help`。
+
+---
+
+## 3. 环境版本（已验证）
+
+| 组件 | 版本 | 来源 |
+|---|---|---|
+| rustc / cargo | 1.88.0 (6b00bc388 / 873a06493) | npm `@rustbin/{rustc,rust-std,cargo,rustfmt}-1.88.0-x86_64-unknown-linux-gnu` |
+| Lua | 5.1.5（PUC-Rio） | `环境/toolchains/bin/lua5.1`（`环境/vendor/lua-5.1.5`） |
+| Luau | 0.735 | `环境/toolchains/bin/luau`、`luau-compile` |
+| 系统 | Debian 12, x86_64, gcc 12.2, glibc 2.36 | 沙箱自带 |
+
+---
+
+## 4. 部署步骤（可复现）
+
+```bash
+# 1) 解压环境包（zip 里文件名是 UTF-8，用 python 解压可避免乱码/丢失权限位）
+python3 - <<'EOF'
+import zipfile, os
+z = zipfile.ZipFile('环境.zip')
+for i in z.infolist():
+    n = i.filename
+    if not i.flag_bits & 0x800:
+        n = n.encode('cp437').decode('utf-8')
+    p = os.path.join('.', n)
+    if n.endswith('/'):
+        os.makedirs(p, exist_ok=True); continue
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    open(p, 'wb').write(z.read(i))
+    os.chmod(p, (i.external_attr >> 16) & 0o777 or 0o644)
+EOF
+chmod +x 环境/toolchains/bin/*        # zip 没存权限位，需要补
+
+# 2) 安装固定版 Rust 1.88.0（走 npm，不需要 crates.io / static.rust-lang.org）
+bash 环境/tools/bootstrap-rust.sh     # 默认装到 环境/.toolchains/rust-1.88.0
+
+# 3) 编译 Prom-Rust（离线）
+source Prometheus-Rust/scripts/env.sh
+cd Prometheus-Rust/src && cargo build --release --offline
+```
+
+第 3 步之所以能离线成功，是因为 `Prometheus-Rust/vendor/` 里放了 `rand` /
+`rand_core` / `rand_chacha` / `ppv-lite86` 的上游源码和一个 std 版 `stacker` 替代，
+并在 `src/Cargo.toml` 末尾用 `[patch.crates-io]` 接上。详见
+`Prometheus-Rust/vendor/README.md`。
+
+> 本沙箱的出网白名单只有 github / npm / pypi，`crates.io` 与 `static.crates.io` 不可达
+> （`curl https://static.crates.io/...` 直接 TLS 断连），所以不能走常规 `cargo build`。
+> 被替换的只有 `stacker`（原版依赖 `psm` 的汇编 + `cc` 构建链，离线拿不到）；
+> 它只是"用更大的栈执行闭包"，替代实现用 `std::thread::scope` + `stack_size` 完成同样的事。
+> RNG 部分用的是**原封不动的上游源码**，所以同一个 `--seed` 结果完全可复现（已逐字节验证）。
+
+---
+
+## 5. 验证结果
+
+```bash
+$ bash Prometheus-Rust/scripts/verify.sh
+fixture          preset   target    result detail
+---------------------------------------------------------------
+closures         Strong   Lua51     ok    212753 bytes
+closures         Strong   LuaU      ok    219804 bytes
+matrix           Strong   Lua51     ok    237618 bytes
+primes           Strong   LuaU      ok    178588 bytes
+state_machine    Medium   Lua51     ok    143692 bytes
+...
+---------------------------------------------------------------
+passed=48 failed=0
+```
+
+即：4 个测试脚本（筛法+递归、闭包/上值/可变参数、矩阵、状态机）× 6 个预设
+（Minify / Weak / Cff / Vmify / Medium / Strong）× 2 个目标（Lua51 / LuaU）
+= 48 组，全部"混淆后的输出与原始脚本输出一致"，并在对应运行时上无报错跑完。
+
+额外检查：
+
+* `--seed 42` 连跑两次输出逐字节相同（可复现）。
+* 上游示例 `out/script.lua` 用 `--preset Strong --seed 42` 混淆后，
+  `lua5.1` 与 `luau` 都输出 `deobf baby ez `（与上游 README 一致）。
+* 与上游仓库对比：`src/` 里的 `.rs` 源码、`out/`、`assets/`、README 均**未改动**，
+  唯一改动是 `src/Cargo.toml` 末尾新增的 `[patch.crates-io]` 段（外加新增的
+  `vendor/`、`tests/`、`scripts/`）。
+
+---
+
+## 6. 备注
+
+* `环境/.toolchains/rust-1.88.0` 约 560 MB（`libLLVM.so` + `librustc_driver` 占大头），
+  已加入 `.gitignore`，不进版本库；需要时用 `环境/tools/bootstrap-rust.sh` 一条命令重装（约 16 秒）。
+* `环境/vendor/`（Lua / Luau 源码，6 MB）保留，方便用
+  `环境/tools/build-reference-tools.sh` 就地重编运行时。
+* Luau 的 `luau-compile --binary` 输出的是 Luau 字节码，`luau` 解释器只吃源码，
+  所以验证脚本直接用 `luau file.lua`。

@@ -1,0 +1,13 @@
+[package]
+name = "prom-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "LeakD Lua obfuscator CLI"
+
+[[bin]]
+name = "leakD-rs"
+path = "src/main.rs"
+
+[dependencies]
+prom-core = { path = "../prom-core" }
