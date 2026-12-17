@@ -193,3 +193,44 @@ deobf baby ez
   （改了会连带影响 `scripts/*.sh` 和文档里的路径）。需要的话可以一并改名。
 * **源码里的历史注释**（如 `ported from src/leakD/tokenizer.lua`）：只是出处说明，不会出现在产物里。
 * **上游样例** `Prometheus-Rust/out/script.strong.luau`：那是上游仓库自带的旧产物，保留原样以便对照。
+
+---
+
+## 8. 最外层包装改成 newproxy 表调用（原版风格 + 新形态）
+
+`WrapInFunction` 以前只会生成 `return(function(...) … end)(...)`，而且一旦树里出现
+`pcall`+`coroutine`（VM 运行时必然有）就直接退化成 `flatten_dispatch`、压根不包装。
+现在改成：
+
+```lua
+local <key> = newproxy()
+return ({[<key>] = function(...) <整段代码> end})[<key>](...)
+```
+
+* `<key>` 是一个生成的局部符号，和别的局部变量一起被重命名成 `b` / `v` / `H` 这类短名。
+* 语义完全等价于 `return (function(...) … end)(...)`：把整段代码包进函数、用原 `...` 调用。
+  区别是入口函数不再是顶格的函数字面量，而是"表 + userdata 键"里的一项，
+  静态匹配 `return\s*\(function` 或 `(function(...)…end)()` 都抓不到。
+* 你给的写法是 `…end}):b(...)`，`:b` 在 Lua 里等价于 `t.b(t, ...)`，是**字符串键**，
+  取不到 userdata 键那一项（会报 `attempt to call a nil value`），所以这里落地成等价的
+  `({[b]=…})[b](...)`；其余形态（`newproxy`、单元素表、`(...)` 透传）与要求一致。
+
+顺带的两处调整（否则这个包装在 Medium/Strong 里看不到）：
+
+1. **Medium 预设**里把 `WrapInFunction` 从中间挪到**最后一步**（Strong 本来就是最后），
+   包装才是"最外层"；否则后面的 `Cff` 会把它编进状态机。
+2. `WrapInFunction` 的"跳过包装"守卫收窄为：**只有在树还没被 Vmify/Cff 编译过**、
+   且用户脚本自己用了 `pcall/xpcall` + `coroutine` 时才跳过。VM 运行时里的
+   `pcall`/`coroutine` 属于生成代码，不再触发跳过。
+
+实测（`examples/medium/input.lua`，seed 42）：
+
+| 预设 | 改前 | 改后 | 产物开头 |
+|---|---:|---:|---|
+| Weak | 32,054 B | 22,469 B | `local Z=newproxy()return({[Z]=function(...)` |
+| Medium | 79,012 B | 79,069 B | `local v=newproxy()return({[v]=function(...)` |
+| Strong | 99,641 B | 99,698 B | `local H=newproxy()return({[H]=function(...)` |
+| Minify / Cff / Vmify | — | 不变 | 这几个预设本来就没有 `WrapInFunction` |
+
+`Prometheus-Rust/scripts/verify.sh` 仍然 **48/48 通过**（Lua 5.1 与 Luau 都实测，
+`luau` 同样有 `newproxy`）；`examples/medium/` 的产物已按新包装重新生成。

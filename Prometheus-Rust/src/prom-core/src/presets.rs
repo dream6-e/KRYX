@@ -70,9 +70,10 @@ pub fn get(name: &str) -> Option<Config> {
                 "LocalWrapperThreshold",
                 ConfVal::Num(0.0),
             ),
-            sp("WrapInFunction"),
             with(sp("Cff"), "ExcludeVm", ConfVal::Bool(true)),
             sp("NumbersToExpressions"),
+            // the wrapper is the outermost layer, like the reference presets
+            sp("WrapInFunction"),
         ]),
         "Strong" => base(vec![
             sp("Vmify"),
