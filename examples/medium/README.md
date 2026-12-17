@@ -6,8 +6,8 @@
 | 文件 | 说明 | 大小 |
 |---|---|---|
 | `input.lua` | 原始脚本（来自上游 `Prometheus-Rust/out/script.lua`） | 246 B |
-| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 78,067 B（31,734% 源体积） |
-| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 79,188 B |
+| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 41,357 B（16,812% 源体积） |
+| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 41,883 B |
 
 ## 复现命令
 
@@ -25,8 +25,8 @@ $BIN --preset Medium --seed 42 --nocolors --LuaU \
 同一条命令、同样的输入路径和 seed，输出逐字节一致：
 
 ```
-b6441f87b6938005e5edda81667185c55b090444d95bd6afa0425bab48720e51  script.medium.lua
-ec66871990211bd53e63177ebbf55be96a50d37a2b9cdd6acd68ad5cc3e24cb7  script.medium.luau
+c97879fda116768e19b498087803af7ad2a4778e8e86029525aebc3d1b71694c  script.medium.lua
+a44e623a429df421d1e7880f5e904b73f4ab0166f5942b2e0f463f8516131b77  script.medium.luau
 ```
 
 > 产物第一行是固定的品牌头 `-- obfuscated by Prometheus0x5b`（已把上游的 LeakD 水印改成 Prometheus0x5b，见 `ENVIRONMENT.md` 第 7 节）。
@@ -61,7 +61,7 @@ Applying Step "AntiTamper"         -- 反篡改/完整性检查
 Applying Step "ConstantArray"      -- 常量抽取进数组并按索引取值
 Applying Step "Wrap in Function"   -- 整体包进函数：newproxy 表键 + setfenv 环境注入
 Applying Step "Cff"                -- 控制流平坦化：while + 状态机分发
-Applying Step "NumbersToExpressions"-- 数字常量改写成等价算术表达式
+Applying Step "NumbersToExpressions"-- 数字常量改写成 hex / 科学计数位移（方案 A）
 Renaming Variables ...             -- 变量重命名为无意义短名
 Generating Code ...
 ```
@@ -70,8 +70,8 @@ Generating Code ...
 
 ```lua
 -- obfuscated by Prometheus0x5b
-local p=newproxy();return((({[p]=function(...)local p;local function f(f)local g=(141001+47397495)%444285;
-while true do if g==275956598%16232741 then return p[f+248101159%15504518]end;if g==0 then break end end end
+local p=newproxy();return((({[p]=function(...)local p;local function f(f)local g=0x1;
+while true do if g==0x1 then return p[f+0x70c7]end;if g==0 then break end end end
 ...
 end,a=function(f)return function(g)setfenv(f[p],setmetatable(g,{__index=_G}))
 return function(...)return f[p](...)end end end}):a())({L=_G,J=assert,D=coroutine;T=debug,...}))(...)
@@ -93,6 +93,10 @@ return function(...)return f[p](...)end end end}):a())({L=_G,J=assert,D=coroutin
 > 脚本自己**赋值**的全局（`counter = 0`、`function f() end`）保持原名、也不进表，
 > 行为和未混淆时一致（可以被重新赋值、按名读取）。
 
+> 数字常量现在写成 **hex（字母大小写随机）** 或 **科学计数位移**：`1` → `0x1`、`42` → `0x2A`/`0x2a`、
+> `3.14` → `314e-2`、`11953363` → `0xB664d3`、`-42` → `-0x2a`。十进制原文不再出现在产物里，
+> 每个候选都过 `tonumber` 往返校验，体积还比上一版小了一半（见 `ENVIRONMENT.md` 第 11 节）。
+
 > 语句之间现在统一用 `;` 分隔（`local a=1;local b=2;print(a,b)`），不再靠空格 / 换行区分：
 > 每条语句（除块内最后一条外）都补一个 `;`，所以 `(...)` 打头的语句也不会被读成上一条的调用。
 > 想回到旧格式：配置里加 `"Semicolons": false`。
@@ -105,5 +109,5 @@ return function(...)return f[p](...)end end end}):a())({L=_G,J=assert,D=coroutin
 | `Minify` | 321 B | 只压行/改名 |
 | `Cff` / `Vmify` | 18,353 B | 控制流平坦化 / 虚拟机化 |
 | `Weak` | 22,902 B | 基础混淆 |
-| **`Medium`** | **78,067 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
-| `Strong` | 105,122 B | 最强 |
+| **`Medium`** | **41,357 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
+| `Strong` | 55,654 B | 最强 |

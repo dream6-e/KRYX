@@ -13,6 +13,12 @@ pub struct NumbersToExpressions {
     internal_threshold: f64,
     mutation: bool,
     formats: Vec<String>,
+    /// `compact`: rewrite a constant into the shortest literal that still hides
+    /// its value (`0x1F3A`, `314e-2`). `expression`: the old behaviour, split the
+    /// constant into an arithmetic expression (`(a-b)+c`, `lhs%rhs`).
+    compact: bool,
+    /// compact mode: leave numbers with fewer decimal digits alone
+    min_digits: usize,
 }
 
 impl NumbersToExpressions {
@@ -20,6 +26,12 @@ impl NumbersToExpressions {
         let d = [
             Setting::num("Threshold", 1.0).min(0.0).max(1.0),
             Setting::num("InternalThreshold", 0.2).min(0.0).max(0.8),
+            Setting::enumeration(
+                "Mode",
+                "compact",
+                &["compact", "expression"],
+            ),
+            Setting::num("MinDigits", 0.0).min(0.0).max(20.0),
             Setting::boolean("NumberRepresentationMutation", false)
                 .alias("NumberRepresentationMutaton"),
             Setting::strings(
@@ -33,6 +45,8 @@ impl NumbersToExpressions {
             internal_threshold: s.num("InternalThreshold"),
             mutation: s.boolean("NumberRepresentationMutation"),
             formats: s.str_list("AllowedNumberRepresentations"),
+            compact: s.string("Mode") != "expression",
+            min_digits: s.num("MinDigits") as usize,
         })
     }
 }
@@ -55,9 +69,125 @@ struct Gen<'a> {
     formats: &'a [String],
     mutation: bool,
     internal: f64,
+    min_digits: usize,
+}
+
+const TWO_POW_53: f64 = 9007199254740992.0;
+
+/// `0x1A3f` with the case of every hex letter picked at random.
+/// Negative values come out as `-0x…` (unary minus on a hex literal, which both
+/// Lua 5.1 and Luau accept). Returns `None` when the text does not read back as
+/// the very same double.
+fn hex_text(rng: &mut Rng, val: f64) -> Option<Vec<u8>> {
+    if val != val.floor() || val.abs() > TWO_POW_53 {
+        return None;
+    }
+    let mut text = String::new();
+    if val < 0.0 {
+        text.push('-');
+    }
+    text.push_str("0x");
+    for c in format!("{:X}", val.abs() as u64).into_bytes() {
+        if c.is_ascii_alphabetic() && rng.below(2) == 0 {
+            text.push((c as char).to_ascii_lowercase());
+        } else {
+            text.push(c as char);
+        }
+    }
+    let bytes = text.into_bytes();
+    if num::tonumber(&bytes) == Some(val) {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+/// `314e-2` for `3.14`: shift the decimal point by a random exponent and keep
+/// every candidate that reads back exactly (`tonumber` round trip).
+fn sci_text(rng: &mut Rng, val: f64, mutation: bool) -> Option<Vec<u8>> {
+    let mut cands: Vec<String> = Vec::new();
+    for e in -6i32..=6 {
+        if e == 0 {
+            continue;
+        }
+        let m = val / 10f64.powi(e);
+        if !m.is_finite() {
+            continue;
+        }
+        let mantissa = if m == m.floor() && m.abs() < TWO_POW_53 {
+            format!("{}", m as i64)
+        } else {
+            num::format_g(m, 17)
+        };
+        let text = format!("{}e{}", mantissa, e);
+        if num::tonumber(text.as_bytes()) == Some(val) {
+            cands.push(text);
+        }
+    }
+    if cands.is_empty() {
+        return None;
+    }
+    let pick = if mutation {
+        rng.below(cands.len())
+    } else {
+        let mut best = 0;
+        for (i, c) in cands.iter().enumerate() {
+            if c.len() < cands[best].len() {
+                best = i;
+            }
+        }
+        best
+    };
+    Some(cands[pick].clone().into_bytes())
 }
 
 impl<'a> Gen<'a> {
+    /// compact mode: pick the shortest literal that no longer spells out the
+    /// value -- hex for integers, decimal-point shifted scientific otherwise.
+    fn compact(&mut self, ast: &mut Ast, val: f64) -> NodeId {
+        if val.is_nan() || val.is_infinite() || val == 0.0 {
+            return ast.num(val);
+        }
+        let digits = num::tostring_num(val)
+            .bytes()
+            .filter(|c| c.is_ascii_digit())
+            .count();
+        if digits < self.min_digits {
+            return ast.num(val);
+        }
+        let mut cands: Vec<Vec<u8>> = Vec::new();
+        for f in self.formats.iter() {
+            match f.as_str() {
+                "hex" => {
+                    if let Some(t) = hex_text(self.rng, val) {
+                        cands.push(t);
+                    }
+                }
+                "scientific" => {
+                    if let Some(t) = sci_text(self.rng, val, self.mutation) {
+                        cands.push(t);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if cands.is_empty() {
+            return ast.num(val);
+        }
+        let pick = if self.mutation {
+            self.rng.below(cands.len())
+        } else {
+            let mut best = 0;
+            for (i, c) in cands.iter().enumerate() {
+                if c.len() < cands[best].len() {
+                    best = i;
+                }
+            }
+            best
+        };
+        ast.num_raw(cands[pick].clone())
+    }
+
     fn create(&mut self, ast: &mut Ast, val: f64, depth: usize) -> NodeId {
         if val.is_nan() || val.is_infinite() || val == 0.0 {
             return ast.num(val);
@@ -179,13 +309,18 @@ impl<'a> Gen<'a> {
 struct V<'a> {
     gen: Gen<'a>,
     threshold: f64,
+    compact: bool,
 }
 
 impl Visitor for V<'_> {
     fn post(&mut self, ast: &mut Ast, id: NodeId, _d: &mut VData) -> Option<Vec<NodeId>> {
         if let Kind::Number { value: Num::F(v) } = ast.node(id).kind.clone() {
             if self.gen.rng.f() <= self.threshold {
-                let new = self.gen.create(ast, v, 0);
+                let new = if self.compact {
+                    self.gen.compact(ast, v)
+                } else {
+                    self.gen.create(ast, v, 0)
+                };
                 ast.inherit(new, id);
                 let kind = ast.node(new).kind.clone();
                 ast.node_mut(id).kind = kind;
@@ -212,8 +347,10 @@ impl Step for NumbersToExpressions {
                 formats: &self.formats,
                 mutation: self.mutation,
                 internal: self.internal_threshold,
+                min_digits: self.min_digits,
             },
             threshold: self.threshold,
+            compact: self.compact,
         };
         walk(ast, &mut v);
         Ok(None)
