@@ -719,6 +719,12 @@ impl Pipeline {
                 }
             }
         }
+        if self.cfg.steps.iter().any(|s| s.name == "Pack") {
+            self.info("Packing Chunk ...".to_string());
+            let before = out.len();
+            out = crate::pack::pack_source(&out);
+            self.info(format!("  {} -> {} bytes", before, out.len()));
+        }
         if coordinate_mode
             && code.ends_with(
                 b"

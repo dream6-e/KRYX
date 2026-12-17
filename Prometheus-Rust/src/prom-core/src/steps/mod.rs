@@ -283,6 +283,7 @@ pub mod cff;
 pub mod constant_array;
 pub mod encrypt_strings;
 pub mod numbers_to_expr;
+pub mod pack;
 pub mod proxify_locals;
 pub mod split_strings;
 pub mod vmify;
@@ -513,6 +514,7 @@ pub fn make(spec: &StepSpec) -> Result<Box<dyn Step>, Error> {
         "EncryptStrings" => Box::new(encrypt_strings::EncryptStrings::new(spec)?),
         "NumbersToExpressions" => Box::new(numbers_to_expr::NumbersToExpressions::new(spec)?),
         "WatermarkCheck" => Box::new(watermark_check::WatermarkCheck::new(spec)?),
+        "Pack" => Box::new(pack::Pack::new(spec)?),
         other => {
             return Err(Error::General(format!(
                 "The Step \"{}\" was not found!",

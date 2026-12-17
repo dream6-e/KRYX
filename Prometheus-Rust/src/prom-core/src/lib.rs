@@ -8,6 +8,7 @@ pub mod lua;
 pub mod luaconf;
 pub mod names;
 pub mod num;
+pub mod pack;
 pub mod parse;
 pub mod paths;
 pub mod pipeline;
