@@ -51,7 +51,8 @@ def decoder_block(alpha: str, meta: str, code: str, child: str,
     two level loops per prototype / per group, chained state, mixed radix
     field unpacking.  Only the surface was destroyed: everything is on one
     line, names are reused junk, the alphabet is decimal escapes, the
-    instruction walk became a while/elseif state machine and several dead
+    instruction walk became a while/elseif state machine, every traversal is
+    a hand counted while loop (no numeric for anywhere) and several dead
     branches were left in.
     """
     return (
@@ -64,12 +65,12 @@ def decoder_block(alpha: str, meta: str, code: str, child: str,
         'local function g(x)if x==x then h=(h+1)%7 end;'
         'return((x*0X19660D+0X3C6EF35F))%0X100000000 end;'
         'local function y(t,n,z)local r,s={},(((c*0X9E3779B1)%0X100000000+t*0X9E37+n*0X61+z))%0X100000000;'
-        'for i=1,7,1 do if (i*i-i)%2==0 then s=g(s);r[i]=s else s=g(s);r[i]=s end end;'
+        'do local i=1;while i<=7 do if (i*i-i)%2==0 then s=g(s);r[i]=s else s=g(s);r[i]=s end;i=i+1 end end;'
         'return{((r[1]%0X40000))*2+1,r[2]%0X40000,r[3]%0X10000,((r[4]%0X40000))*2+1,r[5]%0X400;r[6];r[7]}end;'
         'local function m(P,v)local s,i={P},1;'
         'while i<=#s do local e=s[i];i=i+1;local t=e[' + meta + '];'
         'if t then v[1]=v[1]+#e[' + code + '];v[2]=v[2]+t[1];'
-        'local r=e[' + child + '];if r then for n=1,#r,1 do s[#s+1]=r[n]end end end end;'
+        'local r=e[' + child + '];if r then do local n=1;while n<=#r do s[#s+1]=r[n];n=n+1 end end end end end;'
         'if #s<0 then v[1]=-1 end end;'
         'local function L(P,t,w)local s=P[' + meta + '];if not s then return t end;'
         'local x=P[' + code + '];'
@@ -78,17 +79,18 @@ def decoder_block(alpha: str, meta: str, code: str, child: str,
         'local N=((w[6]+t*0X1EEF))%0X100000000;local H=((w[7]+t*0X19919))%0X100000000;'
         'local p,S={},1;local B,z=0,0;'
         'local function Q(u)local t,v,q0={},0,u;'
-        'for R=1,#I,1 do local s=I[R];local L,F=0,1;'
-        'for u=1,s[3],1 do v=v+1;local a,bb=24,4;if u==s[3]then a,bb=s[4],s[5]end;'
-        'local cc=2^a;local n=0;for P=1,bb,1 do n=n*64+b[x:byte(S)];S=S+1 end;'
+        'do local R=1;while R<=#I do local s=I[R];local L,F=0,1;'
+        'do local u=1;while u<=s[3] do v=v+1;local a,bb=24,4;if u==s[3]then a,bb=s[4],s[5]end;'
+        'local cc=2^a;local n=0;do local P=1;while P<=bb do n=n*64+b[x:byte(S)];S=S+1;P=P+1 end end;'
         'local U=((((N*Y+H*J)+q0*mo)+v*o))%0X100000000;'
         'local qq=U%0X4000000;local I=((qq*qq))%0X100000000;'
         'N=(((I+H)+q0))%0X100000000;H=(((U+N)+v))%0X100000000;'
-        'L=L+((((n-((N*E+H))%cc))%cc))*F;F=F*0X1000000 end;'
-        'for P=s[1],s[2],1 do local vv=D[P];local R=L%vv;L=((L-R))/vv;t[P]=R end end;'
+        'L=L+((((n-((N*E+H))%cc))%cc))*F;F=F*0X1000000;u=u+1 end end;'
+        'do local P=s[1];while P<=s[2] do local vv=D[P];local R=L%vv;L=((L-R))/vv;t[P]=R;P=P+1 end end;'
+        'R=R+1 end end;'
         'local s={};s[1]=t[1]+1;local L,F=t[2],t[3];'
-        'for P=1,L,1 do local v=t[3+P];local w=k[P];'
-        'if F%2==1 then s[w]=U[(v-n[P])+1]else s[w]=v+l[P]end;F=((F-F%2))/2 end;'
+        'do local P=1;while P<=L do local v=t[3+P];local w=k[P];'
+        'if F%2==1 then s[w]=U[(v-n[P])+1]else s[w]=v+l[P]end;F=((F-F%2))/2;P=P+1 end end;'
         'local bb=q[u];if bb then s[' + iline + ']=bb end;'
         'return s end;'
         'local st=1;'
@@ -97,14 +99,15 @@ def decoder_block(alpha: str, meta: str, code: str, child: str,
         'elseif st==2 then p[B]=Q(B);z=(z+B*0)%7;st=1;'
         'elseif st==3 then P[' + code + ']=p;P[' + meta + ']=nil;st=4;'
         'elseif st==4 then local r=P[' + child + '];'
-        'if r and #r>0 then for n=1,#r,1 do t=L(r[n],t+1,w)end end;st=0;'
+        'if r and #r>0 then do local n=1;while n<=#r do t=L(r[n],t+1,w);n=n+1 end end end;st=0;'
         'else break end end;'
         'return t end;'
         'local function ' + rebuild + '(P,v,t)local R={};'
-        'for i=1,v,1 do if (i*i)%2==0 or true then R[i]={}end end;'
-        'for i=1,#P,1 do local s=P[i];for j=1,#s,1 do local e=s[j];local w=e[3];'
-        'if e[4]then w=R[w]end;R[e[1]][e[2]]=w end;P[i]=nil end;'
+        'do local i=1;while i<=v do if (i*i)%2==0 or true then R[i]={}end;i=i+1 end end;'
+        'do local i,n=1,#P;while i<=n do local s=P[i];do local j=1;while j<=#s do local e=s[j];local w=e[3];'
+        'if e[4]then w=R[w]end;R[e[1]][e[2]]=w;j=j+1 end end;P[i]=nil;i=i+1 end end;'
         'local w=R[t];local F={0,0};m(w[1],F);L(w[1],1,y(F[1],F[2],w[2]));return w end;\n'
+
     )
 
 
