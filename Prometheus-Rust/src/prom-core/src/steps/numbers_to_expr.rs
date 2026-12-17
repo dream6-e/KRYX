@@ -384,6 +384,8 @@ mod tests {
                 formats: &formats,
                 mutation: true,
                 internal: 0.2,
+                min_digits: 0,
+                hex_chance: 1.0,
             };
             let node = g.create(&mut ast, val, 16);
             let raw = raw_of(node, &ast);

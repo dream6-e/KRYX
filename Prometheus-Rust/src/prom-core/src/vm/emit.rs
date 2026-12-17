@@ -45,7 +45,7 @@ pub fn run(ast: &mut Ast, proto: Proto, rng: &mut Rng, version: LuaVersion) -> R
         &initializer,
         1,
     );
-    let source = format!("{}{}", data::REBUILD, runtime_source);
+    let source = format!("{}{}", data::rebuild(&layout), runtime_source);
     let bytes = source.as_bytes().to_vec();
     let src = ast.source_internal("VM", bytes.clone());
     let top = Parser::parse_fragment(ast, &bytes, src, version)?;

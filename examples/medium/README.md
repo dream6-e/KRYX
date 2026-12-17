@@ -6,8 +6,8 @@
 | 文件 | 说明 | 大小 |
 |---|---|---|
 | `input.lua` | 原始脚本（来自上游 `Prometheus-Rust/out/script.lua`） | 246 B |
-| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 39,758 B（16,162% 源体积） |
-| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 40,316 B |
+| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 41,799 B（16,991% 源体积） |
+| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 42,071 B |
 
 ## 复现命令
 
@@ -25,8 +25,8 @@ $BIN --preset Medium --seed 42 --nocolors --LuaU \
 同一条命令、同样的输入路径和 seed，输出逐字节一致：
 
 ```
-f2b9bc97ae92152059e1aab427187ce9152e4b0b81127043b34a27cfe90e5287  script.medium.lua
-df211f6a415b8ffc38409b855a311999e0226903525d0c858beb76312249bf49  script.medium.luau
+4fa65640b0422af86f9ad53b5f32c4912a33a52b02d9f13896a9d3adeee79491  script.medium.lua
+de935229ff5ff354cff4da906788e40b159a42b38dfacc2a23a3a7dc7ce6aa51  script.medium.luau
 ```
 
 > 产物第一行是固定的品牌头 `-- obfuscated by Prometheus0x5b`（已把上游的 LeakD 水印改成 Prometheus0x5b，见 `ENVIRONMENT.md` 第 7 节）。
@@ -55,7 +55,7 @@ deobf baby ez
 
 ```
 Parsing ...
-Applying Step "Vmify"              -- 寄存器虚拟机化：把 AST 编译成自定义字节码 + 调度器
+Applying Step "Vmify"              -- 寄存器虚拟机化：AST → 加密字节码 + 调度器
 Applying Step "EncryptStrings"     -- 字符串加密（每条字符串独立密钥，运行时解密）
 Applying Step "AntiTamper"         -- 反篡改/完整性检查
 Applying Step "ConstantArray"      -- 常量抽取进数组并按索引取值
@@ -107,8 +107,14 @@ return function(...)return f[p](...)end end end}):a())({L=_G,J=assert,D=coroutin
 
 | 预设 | `input.lua` 产物（Lua51） | 说明 |
 |---|---:|---|
-| `Minify` | 321 B | 只压行/改名 |
-| `Cff` / `Vmify` | 18,353 B | 控制流平坦化 / 虚拟机化 |
-| `Weak` | 22,902 B | 基础混淆 |
-| **`Medium`** | **39,758 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
-| `Strong` | 46,802 B | 最强 |
+| `Minify` | 323 B | 只压行/改名 |
+| `Cff` / `Vmify` | 19,207 B | 控制流平坦化 / 虚拟机化（含指令流加密） |
+| `Weak` | 24,332 B | 基础混淆 |
+| **`Medium`** | **41,799 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
+| `Strong` | 48,917 B | 最强 |
+
+> 体积从旧的 321 / 18,353 / 22,902 / 39,758 / 46,802 B 涨了约 2 KB，全部来自**指令流加密**：
+> 字节码不再是一条条明文表记录，而是一段「打包 + 掩码 + 换表 base64」的定宽字符串，
+> 启动时由 `unseal()` 解回指令数组。这个样例只有 15 条指令，所以解码器本身的 ~2 KB
+> 比省下的记录更大；**真实脚本上体积是大幅下降的**（12.6 KB 输入：Medium 373,543 → 174,248 B，−53%）。
+> 细节见 `ENVIRONMENT.md` 第 13 节。

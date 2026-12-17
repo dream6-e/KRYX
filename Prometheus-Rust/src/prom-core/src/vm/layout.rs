@@ -19,7 +19,11 @@ pub struct Fields {
     pub name: i64,
     pub line: i64,
     pub iline: i64,
+    pub meta: i64,
 }
+
+pub const ALPHABET: &[u8; 64] =
+    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/";
 
 pub struct Layout {
     pub ids: HashMap<Op, i64>,
@@ -27,6 +31,8 @@ pub struct Layout {
     pub operands: [usize; 4],
     pub fields: Fields,
     pub count_key: i64,
+    // keyed digit alphabet for the packed code text
+    pub alpha: String,
 }
 
 impl Layout {
@@ -57,7 +63,12 @@ impl Layout {
             name: key(rng),
             line: key(rng),
             iline: key(rng),
+            meta: key(rng),
         };
+        // keyed digit alphabet: a permutation of the 64 symbols
+        let mut symbols: Vec<u8> = ALPHABET.to_vec();
+        rng.shuffle(&mut symbols);
+        let alpha = String::from_utf8(symbols).unwrap();
         // counted tuples also contain positive array indices, keep metadata negative
         let count_key = -rng.range(1024, 16777215);
         Layout {
@@ -65,7 +76,16 @@ impl Layout {
             operands,
             fields,
             count_key,
+            alpha,
         }
+    }
+
+    // multiplicative changes the packed code stream is masked with
+    pub fn seed_coefficients(&self) -> (i64, i64, i64) {
+        let a1 = (self.fields.code % 512).abs() * 2 + 1;
+        let a2 = (self.fields.meta % 8).abs() + 1;
+        let a3 = (self.fields.iline % 1024).abs() * 2 + 1;
+        (a1, a2, a3)
     }
 
     // returns (slot, operand) pairs, slot 1 is the randomized opcode id
@@ -101,6 +121,7 @@ mod tests {
         slots.sort();
         assert_eq!(slots, vec![2, 3, 4, 5]);
         let field_keys = [
+            a.fields.meta,
             a.fields.code,
             a.fields.constants,
             a.fields.captures,

@@ -7,9 +7,70 @@ use crate::num;
 use crate::rng::Rng;
 
 use super::layout::Layout;
-use super::{Arg, KConst, Proto};
+use super::{Arg, Ins, KConst, Proto};
 
-pub const REBUILD: &str = r#"local function rebuild(shards, count, root)
+// startup reconstruction plus the instruction decoder. placeholders are filled by
+// rebuild() below so the same source works for every layout.
+const REBUILD_TEMPLATE: &str = r#"local ALPHA = "__ALPHA__"
+local DIGIT = {}
+for i = 1, 64 do DIGIT[ALPHA:sub(i, i)] = i - 1 end
+local A1, A2, A3 = __A1__, __A2__, __A3__
+local SLOTS = { __SLOT1__, __SLOT2__, __SLOT3__, __SLOT4__ }
+local function unseal(P)
+    local meta = P[__META__]
+    if not meta then return end
+    local text = P[__CODE__]
+    local n, width = meta[1], meta[2]
+    local radices, biases, ranges, lists, lines, groups =
+        meta[3], meta[4], meta[5], meta[6], meta[7], meta[8]
+    local code, pos, pcsq = {}, 1, 0
+    for pc = 1, n do
+        pcsq = pc * pc
+        local f = {}
+        for gi = 1, #groups do
+            local g = groups[gi]
+            local dg = g[3]
+            local M = 1
+            for k = 1, dg do M = M * 64 end
+            local e = 0
+            for k = 1, dg do
+                e = e * 64 + DIGIT[text:sub(pos, pos)]
+                pos = pos + 1
+            end
+            local seed = gi * 4099 + n * 13 + width * 31 + M % 4096
+            local v = (e - (pc * A1 + (pcsq % M) * A2 + gi * A3 + seed) % M) % M
+            for fi = g[1], g[2] do
+                local r = radices[fi]
+                local dv = v % r
+                v = (v - dv) / r
+                f[fi] = dv
+            end
+        end
+        local I = {}
+        I[1] = f[1] + 1
+        local na, mask = f[2], f[3]
+        for k = 1, na do
+            local dv = f[3 + k]
+            local slot = SLOTS[k]
+            if mask % 2 == 1 then
+                I[slot] = lists[dv - ranges[k] + 1]
+            else
+                I[slot] = dv + biases[k]
+            end
+            mask = (mask - mask % 2) / 2
+        end
+        local ln = lines[pc]
+        if ln then I[__ILINE__] = ln end
+        code[pc] = I
+    end
+    P[__CODE__] = code
+    P[__META__] = nil
+    local ch = P[__CHILDREN__]
+    if ch then
+        for i = 1, #ch do unseal(ch[i]) end
+    end
+end
+local function rebuild(shards, count, root)
     local tables = {}
     for i = 1, count do tables[i] = {} end
     for i = 1, #shards do
@@ -22,9 +83,29 @@ pub const REBUILD: &str = r#"local function rebuild(shards, count, root)
         end
         shards[i] = nil
     end
-    return tables[root]
+    local top = tables[root]
+    unseal(top[1])
+    return top
 end
 "#;
+
+pub fn rebuild(layout: &Layout) -> String {
+    let (a1, a2, a3) = layout.seed_coefficients();
+    let operands = layout.operands;
+    REBUILD_TEMPLATE
+        .replace("__ALPHA__", &crate::lex::escape(layout.alpha.as_bytes()))
+        .replace("__META__", &layout.fields.meta.to_string())
+        .replace("__CODE__", &layout.fields.code.to_string())
+        .replace("__ILINE__", &layout.fields.iline.to_string())
+        .replace("__CHILDREN__", &layout.fields.children.to_string())
+        .replace("__SLOT1__", &operands[0].to_string())
+        .replace("__SLOT2__", &operands[1].to_string())
+        .replace("__SLOT3__", &operands[2].to_string())
+        .replace("__SLOT4__", &operands[3].to_string())
+        .replace("__A1__", &a1.to_string())
+        .replace("__A2__", &a2.to_string())
+        .replace("__A3__", &a3.to_string())
+}
 
 #[derive(Clone)]
 enum Val {
@@ -61,35 +142,224 @@ fn pair_table(tables: &mut Vec<Table>, first: i64, second: Val) -> usize {
     push_table(tables, table)
 }
 
-fn proto_table(tables: &mut Vec<Table>, proto: &Proto, layout: &Layout) -> usize {
-    let mut code_entries: Vec<usize> = Vec::new();
-    let mut last_line = 0u32;
-    for ins in &proto.code {
-        let mut encoded = Table::default();
-        if ins.line != 0 && ins.line != last_line {
-            encoded
-                .entries
-                .insert(layout.fields.iline, num_val(ins.line as i64));
-            last_line = ins.line;
-        }
-        for (slot, arg) in layout.encode(ins) {
-            let value = match arg {
-                Arg::N(v) => num_val(v),
-                Arg::L(regs) => {
-                    let idx = list_table(tables, &regs);
-                    Val::Ref(idx)
+
+// ---- packed + masked instruction text -------------------------------------
+//
+// every instruction becomes seven fields (opcode id, arity, list mask, four
+// operands) packed into base 64 digits, split into groups small enough that the
+// arithmetic stays exact in doubles, then masked with an index dependent stream
+// and written with a permuted digit alphabet.
+
+struct Group {
+    first: usize,
+    last: usize,
+    digits: usize,
+}
+
+struct CodeImage {
+    text: String,
+    n: usize,
+    width: usize,
+    groups: Vec<Group>,
+    radices: Vec<i64>,
+    biases: Vec<i64>,
+    ranges: Vec<i64>,
+    lists: Vec<Vec<i64>>,
+    lines: Vec<(usize, i64)>,
+}
+
+enum SlotVal {
+    Num(i64),
+    List(usize),
+}
+
+fn pow64(digits: usize) -> i64 {
+    let mut m = 1i64;
+    for _ in 0..digits {
+        m *= 64;
+    }
+    m
+}
+
+fn field_bits(radix: i64) -> f64 {
+    if radix <= 1 {
+        0.0
+    } else {
+        (radix as f64).log2().ceil()
+    }
+}
+
+fn code_image(code: &[Ins], layout: &Layout) -> CodeImage {
+    let n = code.len();
+    let mut lists: Vec<Vec<i64>> = Vec::new();
+    let mut list_ids: HashMap<Vec<i64>, usize> = HashMap::new();
+    let mut rows: Vec<Vec<SlotVal>> = Vec::new();
+    let mut mins = [i64::MAX; 4];
+    let mut maxs = [i64::MIN; 4];
+    for ins in code {
+        let mut row = Vec::new();
+        for (k, arg) in ins.args.iter().enumerate().take(4) {
+            match arg {
+                Arg::N(v) => {
+                    mins[k] = mins[k].min(*v);
+                    maxs[k] = maxs[k].max(*v);
+                    row.push(SlotVal::Num(*v));
                 }
-            };
-            encoded.entries.insert(slot as i64, value);
+                Arg::L(regs) => {
+                    let idx = match list_ids.get(regs) {
+                        Some(i) => *i,
+                        None => {
+                            lists.push(regs.clone());
+                            let i = lists.len() - 1;
+                            list_ids.insert(regs.clone(), i);
+                            i
+                        }
+                    };
+                    row.push(SlotVal::List(idx));
+                }
+            }
         }
-        let idx = push_table(tables, encoded);
-        code_entries.push(idx);
+        rows.push(row);
     }
-    let mut code_table = Table::default();
-    for (i, idx) in code_entries.iter().enumerate() {
-        code_table.entries.insert(i as i64 + 1, Val::Ref(*idx));
+    let list_count = lists.len() as i64;
+    let mut radices = vec![62i64, 5, if lists.is_empty() { 1 } else { 16 }, 1, 1, 1, 1];
+    let mut biases = vec![0i64; 4];
+    let mut ranges = vec![0i64; 4];
+    for k in 0..4 {
+        if mins[k] <= maxs[k] {
+            biases[k] = mins[k];
+            ranges[k] = maxs[k] - mins[k] + 1;
+        }
+        radices[3 + k] = (ranges[k] + list_count).max(1);
     }
-    let code = push_table(tables, code_table);
+    let mut groups: Vec<Group> = Vec::new();
+    let mut start = 0usize;
+    while start < 7 {
+        let mut end = start;
+        let mut bits = 0.0f64;
+        while end < 7 {
+            let b = field_bits(radices[end]);
+            if end > start && bits + b > 48.0 {
+                break;
+            }
+            bits += b;
+            end += 1;
+        }
+        let digits = ((bits / 6.0).ceil() as usize).max(1);
+        assert!(digits <= 8, "vm: instruction group is too wide");
+        groups.push(Group {
+            first: start,
+            last: end,
+            digits,
+        });
+        start = end;
+    }
+    let width: usize = groups.iter().map(|g| g.digits).sum();
+    let (a1, a2, a3) = layout.seed_coefficients();
+    let alpha = layout.alpha.as_bytes();
+    let mut text = String::new();
+    for (index, row) in rows.iter().enumerate() {
+        let pc = index as i64 + 1;
+        let mut f = [0i64; 7];
+        f[0] = layout.ids[&code[index].op] - 1;
+        f[1] = row.len() as i64;
+        let mut mask = 0i64;
+        for (k, slot) in row.iter().enumerate() {
+            match slot {
+                SlotVal::Num(v) => f[3 + k] = v - biases[k],
+                SlotVal::List(i) => {
+                    f[3 + k] = ranges[k] + *i as i64;
+                    mask += 1i64 << k;
+                }
+            }
+        }
+        f[2] = mask;
+        for (gi, group) in groups.iter().enumerate() {
+            let mut v = 0i64;
+            for i in (group.first..group.last).rev() {
+                v = f[i] + radices[i] * v;
+            }
+            let m = pow64(group.digits);
+            let seed = (gi as i64 + 1) * 4099 + n as i64 * 13 + width as i64 * 31 + m % 4096;
+            let key = (pc * a1 + (pc * pc % m) * a2 + (gi as i64 + 1) * a3 + seed) % m;
+            let e = (v + key) % m;
+            let mut scale = pow64(group.digits - 1);
+            for _ in 0..group.digits {
+                let d = e / scale % 64;
+                text.push(alpha[d as usize] as char);
+                scale /= 64;
+            }
+        }
+    }
+    let mut lines: Vec<(usize, i64)> = Vec::new();
+    let mut last = 0u32;
+    for (i, ins) in code.iter().enumerate() {
+        if ins.line != 0 && ins.line != last {
+            lines.push((i + 1, ins.line as i64));
+            last = ins.line;
+        }
+    }
+    CodeImage {
+        text,
+        n,
+        width,
+        groups,
+        radices,
+        biases,
+        ranges,
+        lists,
+        lines,
+    }
+}
+
+fn num_table(tables: &mut Vec<Table>, values: &[i64]) -> usize {
+    let mut table = Table::default();
+    for (i, v) in values.iter().enumerate() {
+        table.entries.insert(i as i64 + 1, num_val(*v));
+    }
+    push_table(tables, table)
+}
+
+fn meta_table(tables: &mut Vec<Table>, image: &CodeImage) -> usize {
+    let radices = num_table(tables, &image.radices);
+    let biases = num_table(tables, &image.biases);
+    let ranges = num_table(tables, &image.ranges);
+    let mut lists = Table::default();
+    for (i, list) in image.lists.iter().enumerate() {
+        let idx = list_table(tables, list);
+        lists.entries.insert(i as i64 + 1, Val::Ref(idx));
+    }
+    let lists = push_table(tables, lists);
+    let mut lines = Table::default();
+    for (pc, line) in &image.lines {
+        lines.entries.insert(*pc as i64, num_val(*line));
+    }
+    let lines = push_table(tables, lines);
+    let mut groups = Table::default();
+    for (i, group) in image.groups.iter().enumerate() {
+        let mut g = Table::default();
+        g.entries.insert(1, num_val(group.first as i64 + 1));
+        g.entries.insert(2, num_val(group.last as i64));
+        g.entries.insert(3, num_val(group.digits as i64));
+        let idx = push_table(tables, g);
+        groups.entries.insert(i as i64 + 1, Val::Ref(idx));
+    }
+    let groups = push_table(tables, groups);
+    let mut meta = Table::default();
+    meta.entries.insert(1, num_val(image.n as i64));
+    meta.entries.insert(2, num_val(image.width as i64));
+    meta.entries.insert(3, Val::Ref(radices));
+    meta.entries.insert(4, Val::Ref(biases));
+    meta.entries.insert(5, Val::Ref(ranges));
+    meta.entries.insert(6, Val::Ref(lists));
+    meta.entries.insert(7, Val::Ref(lines));
+    meta.entries.insert(8, Val::Ref(groups));
+    push_table(tables, meta)
+}
+
+fn proto_table(tables: &mut Vec<Table>, proto: &Proto, layout: &Layout) -> usize {
+    let image = code_image(&proto.code, layout);
+    let meta = meta_table(tables, &image);
 
     let mut children_entries: Vec<usize> = Vec::new();
     for child in &proto.children {
@@ -150,7 +420,11 @@ fn proto_table(tables: &mut Vec<Table>, proto: &Proto, layout: &Layout) -> usize
     };
 
     let mut table = Table::default();
-    table.entries.insert(layout.fields.code, Val::Ref(code));
+    table.entries.insert(
+        layout.fields.code,
+        Val::Scalar(KConst::Str(image.text.clone().into_bytes())),
+    );
+    table.entries.insert(layout.fields.meta, Val::Ref(meta));
     if let Some(children) = children {
         table
             .entries
