@@ -639,57 +639,65 @@ LZMA 压缩 + Ascii85 编码，外面套一个纯 Lua loader，运行期解压�
 
 ```
 -- obfuscated by Prometheus0x5b
-local A=[=[ <ascii85> ]=]
-... 纯 Lua 解码器（约 150 行）...
-local chunk,err=(loadstring or load)(src,"Prometheus0x5b")
-if not chunk then error("Prometheus0x5b decompression error: "..tostring(err)) end
-return chunk(...)
+return(function()local U,D,y,f,a,A,E,X,x,m,Q,c,I,L=...;<单行：base85 解码器 + LZMA 解码器 + 载荷>;...;return z end)()(...);
 ```
 
-* 容器 = `4 字节大端未压缩长度` + 裸 LZMA1 流（无 13 字节属性头），整体再走 Ascii85；
+整份产物只有两行：一行品牌注释，其余全部在第二行的**单个表达式**里 —— 这是模仿
+Luraph 版式做的：Ascii85 载荷不是 `local A=[[…]]` 这样的独立变量，而是直接当
+`H(c([==[…]==]))` 的实参内联在解码器表达式中间；解码器里表是 0 基的、
+概率表用 `{[0]=1024,...}` 初始化、语句全用 `;` 分隔、没有换行和缩进。
+外层 `(function() … end)()(...)` 把调用方的不定参透传给 `load` 出来的 chunk。
+
+* 容器 = 裸 LZMA1 流（无 13 字节属性头、无长度前缀），整体再走 Ascii85；
+  解码端不靠长度前缀，而是靠流尾的 LZMA 结束标记（`posSlot=63` + 26 位直接位全 1 + 4 位对齐全 1，
+  合出来的距离正好是 `0xFFFFFFFF`，解码器见到它就停）知道哪里结束；
 * Ascii85：5 字符 → 32 位 → 4 字节大端，字母表 `!`..`u`，连续的 0 组写成 `z`
   （与 PostScript 的 `z` 惯例一致），末尾不足 4 字节补零；
-* 长度前缀用**未压缩**长度（解码器靠它分配输出），流尾仍带 LZMA 结束标记 `0xFFFFFFFF`。
+* 末尾不足 4 字节的组补零成整组（解码端多解最多 3 个字节，但结束标记已经先到，
+  多出来的尾巴不会被读进解压结果）。
 
 ### 15.2 编码器（Rust，`prom-core/src/pack/lzma.rs`）
 
-参数与解码器严格对齐的 **LZMA1**：`lc=3, lp=0, pb=2`、12 状态、长度 2–273、
+参数与解码器严格对齐的 **LZMA1**：`lc=3, lp=0, pb=0`（与 Luraph 样本一致）、12 状态、长度 2–273、
 长度编码 3+3+8 三段、posSlot 6 位 + 低位反序位树 / 高位直接位 + 4 位对齐、
 `rep0..rep3`、结束标记。
 
 匹配器是"够用就好"的贪心哈希链（深度 24，窗口 1 MB）：不追求压缩率，
 追求解码端成本可控（解码器逐 bit 走 Lua，编码器的优化对体积影响远小于解码速度）。
 
-**独立验证**：产物用 `xz --format=raw --lzma1=lc=3,lp=0,pb=2 -d` 能原样解回来 ——
+**独立验证**：产物用 `xz --format=raw --lzma1=lc=3,lp=0,pb=0 -d` 能原样解回来 ——
 说明写出来的是真正的 LZMA1 流，不是"自洽但私有"的格式。
 `pack::fuzz::fuzz_encoder_matches_xz` 覆盖 13 组语料（空串、单字节、随机噪声、
 273 上限长游程、隔空复制的远距离引用、Lua 源码形态文本），逐字节比对 xz 输出。
 
 ### 15.3 解码器（Lua，`pack/template.lua`）
 
+* `pb=0` 意味着位置状态恒为 0，解码器里干脆不存 posState（概率表按 0 基下标取）；
 * 只做算术：`(R-R%2048)/2048` 代替 `>>11`、`%1`/整数除法代替位运算、bit tree 用前缀索引；
   最大中间值 `(R>>11)*p ≤ 2^32·2^11 = 2^43 < 2^53`，**双精度浮点下精确**，
   所以 Lua 5.1 和 Luau 解出的字节完全一致；
 * 双环境兼容：`loadstring or load`、`unpack or table.unpack`、不用 `string.pack`
   也不用 `buffer`（原版 Luraph loader 依赖这两个，只跑 Luau）；
-* 输出按 7997 字节分块 `string.char(unpack(...))` 拼接（Lua 5.1 的 C 栈上限）。
+* 输出按 7997 字节分块 `string.char(unpack(...))` 拼接（Lua 5.1 的 C 栈上限）；
+* 一个容易踩的坑：range coder 的 `code` 每次补字节都要 `% 2^32`（`v=(v*256+b)%4294967296`），
+  否则双精度下多出来的高位会让后面所有 bit 决策错位 —— 这类错误不会报错，只会解出乱码。
 
 ### 15.4 实测（`examples/medium` 与 12.6 KB 大样例，seed 42）
 
 | 产物 | 未压缩 | `Medium` | `Packed` |
 |------|-------|---------|---------|
-| examples/medium（Lua51） | 246 B | 43,213 B | **22,455 B**（-48%） |
-| examples/medium（Luau） | 246 B | 44,115 B | **22,715 B** |
-| 12.6 KB 大样例 | 12,639 B | 177,434 B | **116,080 B**（-35%） |
+| examples/medium（Lua51） | 246 B | 43,213 B | **21,190 B**（-51%） |
+| examples/medium（Luau） | 246 B | 44,115 B | **21,440 B**（-51%） |
+| 12.6 KB 大样例 | 12,556 B | 177,434 B | **114,735 B**（-35%） |
 
 启动耗时（min/7 次，整份执行）：
 
 | 产物 | Medium | Packed |
 |------|--------|--------|
-| examples/medium（lua5.1） | 1.9 ms | 27.6 ms |
-| 12.6 KB 大样例（lua5.1） | 54.6 ms | 210.5 ms |
+| examples/medium（lua5.1） | 5.1 ms | 30.9 ms |
+| 12.6 KB 大样例（lua5.1） | 61.5 ms | 223.0 ms |
 
-也就是说：小产物省一半体积、多 ~26 ms；大产物省三分之一、多 ~156 ms。
+也就是说：小产物省一半体积、多 ~26 ms；大产物省三分之一、多 ~160 ms。
 纯 Lua 解压是逐 bit 的，成本随产物线性增长 —— 这与 §13 的字节码解码（20 ms 量级）是两笔独立开销。
 
 ### 15.5 用法

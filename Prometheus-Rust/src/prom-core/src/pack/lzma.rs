@@ -2,12 +2,12 @@
 //
 // The parameters are the ones the Lua decoder in `template.lua` implements:
 //
-//     lc = 3, lp = 0, pb = 2      (literal context bits / position bits)
+//     lc = 3, lp = 0, pb = 0      (literal context bits / position bits)
 //     12 states, 2..273 match lengths, 5-bit-free 6-bit pos slots,
 //     reverse bit trees for the extra distance bits, end marker 0xFFFFFFFF.
 //
 // The stream is literally LZMA1 ("alone" payload without the 13 byte header),
-// so `xz --format=raw --lzma1=lc=3,lp=0,pb=2 -d` decodes it as an independent
+// so `xz --format=raw --lzma1=lc=3,lp=0,pb=0 -d` decodes it as an independent
 // check (see pack/tests.rs).
 //
 // The matcher is deliberately simple (greedy hash chain, no optimal parse and
@@ -16,7 +16,7 @@
 
 const LC: u32 = 3;
 const _LP: u32 = 0;
-const PB: u32 = 2;
+const PB: u32 = 0;
 const NUM_STATES: usize = 12;
 const POS_STATES: usize = 1 << PB;
 const LEN_TO_POS_STATES: usize = 4;

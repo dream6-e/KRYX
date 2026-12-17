@@ -15,7 +15,7 @@ fn xz_decode(bytes: &[u8]) -> Option<Vec<u8>> {
     let path = dir.join("s.lzma");
     std::fs::File::create(&path).ok()?.write_all(bytes).ok()?;
     let out = Command::new("xz")
-        .args(["-d", "-c", "--format=raw", "--lzma1=lc=3,lp=0,pb=2"])
+        .args(["-d", "-c", "--format=raw", "--lzma1=lc=3,lp=0,pb=0"])
         .arg(&path)
         .output()
         .ok()?;

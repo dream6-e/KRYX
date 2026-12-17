@@ -13,8 +13,5 @@ mod fuzz;
 /// Compress `src` and wrap it into the final artifact text.
 pub fn pack_source(src: &str) -> String {
     let comp = lzma::compress(src.as_bytes());
-    let mut payload = Vec::with_capacity(4 + comp.len());
-    payload.extend_from_slice(&(src.len() as u32).to_be_bytes());
-    payload.extend_from_slice(&comp);
-    loader::render(&base85::encode(&payload))
+    loader::render(&base85::encode(&comp))
 }
