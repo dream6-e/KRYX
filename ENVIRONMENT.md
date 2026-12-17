@@ -694,25 +694,36 @@ Luraph 版式做的：Ascii85 载荷不是 `local A=[[…]]` 这样的独立变�
 
 | 产物 | 未压缩 | `Medium` | `Packed` |
 |------|-------|---------|---------|
-| examples/medium（Lua51） | 246 B | 43,213 B | **22,578 B**（-48%） |
-| examples/medium（Luau） | 246 B | 44,115 B | **22,828 B**（-48%） |
-| 12.6 KB 大样例 | 12,556 B | 177,434 B | **116,123 B**（-35%） |
+| examples/medium（Lua51） | 246 B | 43,213 B | **22,410 B**（-48%） |
+| examples/medium（Luau） | 246 B | 44,115 B | **22,665 B**（-48%） |
+| 12.6 KB 大样例 | 12,556 B | 177,434 B | **115,955 B**（-35%） |
 
 启动耗时（min/7 次，整份执行）：
 
 | 产物 | Medium | Packed |
 |------|--------|--------|
-| examples/medium（lua5.1） | 5.2 ms | 32.0 ms |
-| 12.6 KB 大样例（lua5.1） | 61.5 ms | 220.7 ms |
+| examples/medium（lua5.1） | 5.2 ms | 30.7 ms |
+| 12.6 KB 大样例（lua5.1） | 61.5 ms | 221.0 ms |
 
 也就是说：小产物省一半体积、多 ~27 ms；大产物省三分之一、多 ~159 ms。
 纯 Lua 解压是逐 bit 的，成本随产物线性增长 —— 这与 §13 的字节码解码（20 ms 量级）是两笔独立开销。
 
 ### 15.5 装载器加固：`loadstring` 被 hook 时喂垃圾
 
-`Pack` 的 loader 在真正 `load` 之前会先判断"手上这个 `loadstring` 是不是原装"，判据和处置都在
-一行代码里（没有注释、没有明文库名，常量名用 `string.char` 的字节序列拼出来，
-`strings` 里搜不到 `debug`/`getinfo`/`rawget`/`getfenv`）：
+`Pack` 的 loader 在真正 `load` 之前会先判断"手上这个 `loadstring` 是不是原装"。判据需要的 6 个
+库名（`debug` / `rawget` / `getfenv` / `loadstring` / `dump` / `getinfo`）**不在产物里**，而是
+**装在压缩载荷的头部**：
+
+```
+压缩前的明文 = <名字个数><debug\0rawget\0getfenv\0loadstring\0dump\0getinfo\0><最终源码>
+```
+
+于是产物里既没有明文库名、也没有"一串数字拼字符串"那种一眼就看出在藏东西的常量表
+（实测 `grep -c 'debug\|rawget\|getfenv\|getinfo'` = **0**），loader 只是多了一段很普通的
+"按 NUL 切表头"的代码（约 120 字符），比原来的字节表还省 ~170 字符。`load` 派生出来的
+`info`（`getinfo` 的第 4 位起）也靠 `string.sub` 现切，不额外存。
+
+判据和处置都在一行代码里（没有注释、没有换行）：
 
 * **判据**：`debug.info(f,"s")=="[C]"`（Luau）/ `debug.getinfo(f,"S").what=="C"`（5.1），
   外加（5.1 有 `string.dump` 时）`pcall(string.dump,f)` **必须失败** —— C 函数 dump 不了，
@@ -728,6 +739,8 @@ Luraph 版式做的：Ascii85 载荷不是 `local A=[[…]]` 这样的独立变�
 
 > 局限照旧：判据本身走 `debug`/`string.dump`，这两者被同批替换时判据只会给出"全不可信"→ fail closed；
 > C 层 hook（改解释器/预加载 C 模块）判据全过，这条路检测不到。
+> 另外 `loadstring or load` 这半句是 loader 本体，永远以明文出现 —— 藏得住判据细节，藏不住
+> "这里有个加载器"这件事。
 
 ### 15.6 用法
 
