@@ -6,8 +6,8 @@
 | 文件 | 说明 | 大小 |
 |---|---|---|
 | `input.lua` | 原始脚本（来自上游 `Prometheus-Rust/out/script.lua`） | 246 B |
-| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 41,373 B（16,819% 源体积） |
-| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 41,899 B |
+| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 39,758 B（16,162% 源体积） |
+| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 40,316 B |
 
 ## 复现命令
 
@@ -25,8 +25,8 @@ $BIN --preset Medium --seed 42 --nocolors --LuaU \
 同一条命令、同样的输入路径和 seed，输出逐字节一致：
 
 ```
-e996fe53c4b9807673664746489ba03b2bf9034dafdd3439aabba19fa2c531c9  script.medium.lua
-7de109288f5db8f3af659b2d3402380edcd30dbe593aea92e7bb7374d93cb499  script.medium.luau
+f2b9bc97ae92152059e1aab427187ce9152e4b0b81127043b34a27cfe90e5287  script.medium.lua
+df211f6a415b8ffc38409b855a311999e0226903525d0c858beb76312249bf49  script.medium.luau
 ```
 
 > 产物第一行是固定的品牌头 `-- obfuscated by Prometheus0x5b`（已把上游的 LeakD 水印改成 Prometheus0x5b，见 `ENVIRONMENT.md` 第 7 节）。
@@ -93,9 +93,10 @@ return function(...)return f[p](...)end end end}):a())({L=_G,J=assert,D=coroutin
 > 脚本自己**赋值**的全局（`counter = 0`、`function f() end`）保持原名、也不进表，
 > 行为和未混淆时一致（可以被重新赋值、按名读取）。
 
-> 数字常量现在写成 **hex（字母大小写随机）** 或 **科学计数位移**：`1` → `0x1`、`42` → `0x2A`/`0x2a`、
-> `3.14` → `314e-2`、`11953363` → `0xB664d3`、`-42` → `-0x2a`。十进制原文不再出现在产物里，
-> 每个候选都过 `tonumber` 往返校验，体积还比上一版小了一半（见 `ENVIRONMENT.md` 第 11 节）。
+> 数字常量现在 **约一半**写成 hex、**一半保持十进制**（`0x` / `0X` 与每个 A–F 字母的大小写都随机）：
+> `42` → `0x2A` / `0x2a` / 仍然是 `42`；`3.14` → `314e-2`、`1.5` → `15e-1`、`1000` → `1e3`；
+> 负数是 `-0x2a`。每个候选都过 `tonumber` 往返校验，体积比"全部 hex"那版更小
+> （见 `ENVIRONMENT.md` 第 11 节）。
 
 > 语句之间现在统一用 `;` 分隔（`local a=1;local b=2;print(a,b)`），不再靠空格 / 换行区分：
 > 每条语句（除块内最后一条外）都补一个 `;`，所以 `(...)` 打头的语句也不会被读成上一条的调用。
@@ -109,5 +110,5 @@ return function(...)return f[p](...)end end end}):a())({L=_G,J=assert,D=coroutin
 | `Minify` | 321 B | 只压行/改名 |
 | `Cff` / `Vmify` | 18,353 B | 控制流平坦化 / 虚拟机化 |
 | `Weak` | 22,902 B | 基础混淆 |
-| **`Medium`** | **41,373 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
-| `Strong` | 55,672 B | 最强 |
+| **`Medium`** | **39,758 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
+| `Strong` | 46,802 B | 最强 |

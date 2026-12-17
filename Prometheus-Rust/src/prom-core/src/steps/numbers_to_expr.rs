@@ -19,6 +19,8 @@ pub struct NumbersToExpressions {
     compact: bool,
     /// compact mode: leave numbers with fewer decimal digits alone
     min_digits: usize,
+    /// compact mode: chance that an integer is written as hex instead of decimal
+    hex_chance: f64,
 }
 
 impl NumbersToExpressions {
@@ -32,6 +34,7 @@ impl NumbersToExpressions {
                 &["compact", "expression"],
             ),
             Setting::num("MinDigits", 0.0).min(0.0).max(20.0),
+            Setting::num("HexChance", 0.5).min(0.0).max(1.0),
             Setting::boolean("NumberRepresentationMutation", false)
                 .alias("NumberRepresentationMutaton"),
             Setting::strings(
@@ -47,6 +50,7 @@ impl NumbersToExpressions {
             formats: s.str_list("AllowedNumberRepresentations"),
             compact: s.string("Mode") != "expression",
             min_digits: s.num("MinDigits") as usize,
+            hex_chance: s.num("HexChance"),
         })
     }
 }
@@ -70,6 +74,7 @@ struct Gen<'a> {
     mutation: bool,
     internal: f64,
     min_digits: usize,
+    hex_chance: f64,
 }
 
 const TWO_POW_53: f64 = 9007199254740992.0;
@@ -86,7 +91,8 @@ fn hex_text(rng: &mut Rng, val: f64) -> Option<Vec<u8>> {
     if val < 0.0 {
         text.push('-');
     }
-    text.push_str("0x");
+    text.push('0');
+    text.push(if rng.below(2) == 0 { 'x' } else { 'X' });
     for c in format!("{:X}", val.abs() as u64).into_bytes() {
         if c.is_ascii_alphabetic() && rng.below(2) == 0 {
             text.push((c as char).to_ascii_lowercase());
@@ -155,37 +161,30 @@ impl<'a> Gen<'a> {
         if digits < self.min_digits {
             return ast.num(val);
         }
-        let mut cands: Vec<Vec<u8>> = Vec::new();
-        for f in self.formats.iter() {
-            match f.as_str() {
-                "hex" => {
-                    if let Some(t) = hex_text(self.rng, val) {
-                        cands.push(t);
-                    }
-                }
-                "scientific" => {
-                    if let Some(t) = sci_text(self.rng, val, self.mutation) {
-                        cands.push(t);
-                    }
-                }
-                _ => {}
+        let hexable = val == val.floor() && val.abs() <= TWO_POW_53;
+        let hex_allowed = hexable && self.formats.iter().any(|f| f == "hex");
+        let sci_allowed = self.formats.iter().any(|f| f == "scientific");
+
+        // Only part of the integers become hex, the rest stay decimal: `0x2A`
+        // next to `42` reads less like a machine translation than a file where
+        // every single number is hex.
+        if hex_allowed && self.rng.f() < self.hex_chance {
+            if let Some(t) = hex_text(self.rng, val) {
+                return ast.num_raw(t);
             }
         }
-        if cands.is_empty() {
-            return ast.num(val);
-        }
-        let pick = if self.mutation {
-            self.rng.below(cands.len())
-        } else {
-            let mut best = 0;
-            for (i, c) in cands.iter().enumerate() {
-                if c.len() < cands[best].len() {
-                    best = i;
+        if sci_allowed {
+            if let Some(t) = sci_text(self.rng, val, self.mutation) {
+                let plain = num::tostring_num(val);
+                // integers keep their decimal spelling unless the shifted form
+                // is actually shorter (`1000` -> `1e3`); fractions have no
+                // decimal form that hides the value, so they always shift.
+                if !hexable || t.len() < plain.len() {
+                    return ast.num_raw(t);
                 }
             }
-            best
-        };
-        ast.num_raw(cands[pick].clone())
+        }
+        ast.num(val)
     }
 
     fn create(&mut self, ast: &mut Ast, val: f64, depth: usize) -> NodeId {
@@ -348,6 +347,7 @@ impl Step for NumbersToExpressions {
                 mutation: self.mutation,
                 internal: self.internal_threshold,
                 min_digits: self.min_digits,
+                hex_chance: self.hex_chance,
             },
             threshold: self.threshold,
             compact: self.compact,
