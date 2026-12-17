@@ -285,9 +285,9 @@ pcall(f)                           H(f)                          -- H = pcall
 
 | 预设 | newproxy 单元素表（第 9 项） | setfenv 形态 | 现在的短名形态 |
 |---|---:|---:|---:|
-| Weak | 22,460 B | 22,937 B | 22,733 B |
-| Medium | 77,714 B | 78,191 B | 77,832 B |
-| Strong | 104,686 B | 105,163 B | 104,897 B |
+| Weak | 22,460 B | 22,937 B | 22,902 B |
+| Medium | 77,714 B | 78,191 B | 78,067 B |
+| Strong | 104,686 B | 105,163 B | 105,122 B |
 | Minify / Cff / Vmify | — | 不变 | 这几个预设本来就没有 `WrapInFunction` |
 
 `Prometheus-Rust/scripts/verify.sh` 仍然 **48/48 通过**（Lua 5.1 与 Luau 都实测，
@@ -337,4 +337,40 @@ pcall(f)                           H(f)                          -- H = pcall
 `Prometheus-Rust/scripts/verify.sh` 仍然 **48/48 通过**（Lua 5.1 + Luau），同 seed 仍逐字节可复现。
 
 > 第 11 项又把最外层包装换成了 `newproxy` + `setfenv` 环境注入 + 库函数短名的形态（见第 8 节），
-> 所以 `Weak` / `Medium` / `Strong` 现在是 **22,733 / 77,832 / 104,897 B**。
+> 所以 `Weak` / `Medium` / `Strong` 现在是 **22,902 / 78,067 / 105,122 B**。
+
+---
+
+## 10. 语句分隔符：空格 → `;`
+
+`unparse.rs` 的 `block()` 以前是这样把同一个 block 里的语句拼起来的：能省就省空白，
+省不掉就补一个空格（`local a=1 local b=2`），只有下一条语句以 `(` 开头时才补一个 `;`
+（否则会被读成上一条的调用）。现在改成**每条语句自己用 `;` 收尾**：
+
+```lua
+-- 之前
+local E=1 local o=2 E=E+o local t={}t.x=E print(E,o)
+-- 现在
+local E=1;local o=2;E=E+o;local t={};t.x=E;print(E,o);
+```
+
+规则：
+
+* 非 pretty、非行号模式：每条语句后面补 `;`，**block 里最后一条不补**（后面没有语句），
+  语句之间不再产生任何空白。因为上一条已经以 `;` 结尾，`(` 开头的那条再也不会被误读成调用，
+  原来那个"前置 `;`"的特判也就不需要了。
+* `--pretty`：保持原来的风格（每条语句 `;` 结尾 + 语句之间换行），只是不会再多出空行。
+* 行号模式（`CoordinateMode` / line script）：语句之间仍然换行，同时每条也用 `;` 收尾。
+* 想回到旧格式：配置里加 `"Semicolons": false`（`Config.semicolons`，默认 `true`），
+  会走原来的空白分隔逻辑（含 `(` 前置 `;` 的特判）。
+* `;` 只加在**语句之间**，不会出现在表达式、参数、表构造器里；`return` / `break` 作为
+  最后一条语句时不带 `;`，Lua 5.1 与 Luau 都接受。
+
+代价是体积略增（每条语句 1 字节）：`examples/medium/input.lua`、seed 42、Lua51 下
+Minify 321 → 323 B、Cff/Vmify 18,353 → 18,485 B、Weak 22,733 → 22,902 B、
+Medium 77,832 → 78,067 B、Strong 104,897 → 105,122 B。
+
+`Prometheus-Rust/scripts/verify.sh` 仍然 **48/48 通过**（Lua 5.1 + Luau）；
+另外用一个覆盖 `if/elseif/else`、`while`、`repeat`、`for in`、方法调用、可变参数、
+`..`/一元负号/数字字面量贴邻、`(...)` 打头语句的脚本做了 5 预设 × 2 目标的差分测试，
+输出与未混淆版本完全一致。

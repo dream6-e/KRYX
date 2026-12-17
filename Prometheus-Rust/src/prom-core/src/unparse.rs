@@ -20,6 +20,7 @@ pub struct Unparser {
     pub include_sources: bool,
     pub line_preserve: bool,
     pub line_mode: bool,
+    pub semicolons: bool,
     line_cursor: u32,
     spans: Vec<Span>,
 }
@@ -38,6 +39,7 @@ impl Unparser {
             include_sources,
             line_preserve: false,
             line_mode: false,
+            semicolons: true,
             line_cursor: 1,
             spans: Vec::new(),
         }
@@ -240,8 +242,12 @@ impl Unparser {
             let out = self.space().to_string();
             return Ok(self.tag(out, id, ast));
         }
-        let mut parts: Vec<String> = Vec::new();
-        for (i, s) in stmts.iter().enumerate() {
+        // Statements are closed with an explicit `;` instead of being kept
+        // apart by whitespace: `a=1;b=2` instead of `a=1 b=2`. The last
+        // statement of a block needs nothing after it, and a statement that
+        // starts with `(` is then never read as a call on the one before it.
+        let mut codes: Vec<(String, NodeId)> = Vec::new();
+        for s in stmts.iter() {
             if matches!(ast.node(*s).kind, Kind::Nop) {
                 continue;
             }
@@ -249,31 +255,51 @@ impl Unparser {
             let mut code = self.statement(ast, *s, tabbing, rng)?;
             if self.line_preserve {
                 self.line_cursor += code.matches('\n').count() as u32;
-            }
-            if !self.pretty && !parts.is_empty() && self.edge(&code, false) == b'(' {
-                code = self.tag(";".into(), *s, ast) + &code;
-            }
-            if self.line_preserve {
                 code = format!("{}{}", pad, code);
             }
-            let last_part = parts.last().cloned().unwrap_or_default();
-            let inner = self.ws_if(&code, Some(&self.newline(true)));
-            let ws = if self.line_mode && !self.pretty {
-                "
-"
-                .into()
-            } else {
-                self.ws_if2(&last_part, Some(&inner))
-            };
-            if i != 0 {
-                parts.push(ws);
-            }
-            if self.pretty {
-                code.push_str(&self.tag(";".into(), *s, ast));
-            }
-            parts.push(code);
+            codes.push((code, *s));
         }
-        let out = parts.concat();
+        let count = codes.len();
+        let mut out = String::new();
+        let mut prev = String::new();
+        for (i, (mut code, node)) in codes.into_iter().enumerate() {
+            let is_last = i + 1 == count;
+            if self.pretty {
+                if i > 0 {
+                    out.push('\n');
+                }
+                out.push_str(&code);
+                out.push_str(&self.tag(";".into(), node, ast));
+                prev = code;
+                continue;
+            }
+            if self.semicolons {
+                if i > 0 && self.line_mode {
+                    out.push('\n');
+                }
+                out.push_str(&code);
+                if !is_last {
+                    out.push_str(&self.tag(";".into(), node, ast));
+                }
+                prev = code;
+                continue;
+            }
+            // `Semicolons = false`: fall back to whitespace separated
+            // statements, with a `;` only where the next statement starts with
+            // `(` (otherwise it would read as a call on the previous one).
+            if !out.is_empty() {
+                if self.edge(&code, false) == b'(' {
+                    code = self.tag(";".into(), node, ast) + &code;
+                } else if self.line_mode {
+                    out.push('\n');
+                } else {
+                    let inner = self.ws_if(&code, Some(&self.newline(true)));
+                    out.push_str(&self.ws_if2(&prev, Some(&inner)));
+                }
+            }
+            out.push_str(&code);
+            prev = code;
+        }
         Ok(self.tag(out, id, ast))
     }
 

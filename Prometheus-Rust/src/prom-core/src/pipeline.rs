@@ -70,6 +70,8 @@ impl ConfVal {
 pub struct Config {
     pub lua_version: LuaVersion,
     pub pretty: bool,
+    /// close every statement with `;` instead of separating them with spaces
+    pub semicolons: bool,
     pub source_map: bool,
     pub source_map_include_sources: bool,
     pub seed: i64,
@@ -85,6 +87,7 @@ impl Default for Config {
         Config {
             lua_version: LuaVersion::LuaU,
             pretty: false,
+            semicolons: true,
             source_map: false,
             source_map_include_sources: true,
             seed: 0,
@@ -131,6 +134,7 @@ impl Config {
         let pretty = get("PrettyPrint")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let semicolons = get("Semicolons").and_then(|v| v.as_bool()).unwrap_or(true);
         let source_map = get("SourceMap").and_then(|v| v.as_bool()).unwrap_or(false);
         let include_sources =
             get("SourceMapIncludeSources").and_then(|v| v.as_bool()) != Some(false);
@@ -170,6 +174,7 @@ impl Config {
         Ok(Config {
             lua_version,
             pretty,
+            semicolons,
             source_map,
             source_map_include_sources: include_sources,
             seed,
@@ -674,6 +679,7 @@ impl Pipeline {
             self.cfg.source_map && self.cfg.source_map_include_sources,
         );
         unparser.line_mode = line_script;
+        unparser.semicolons = self.cfg.semicolons;
         unparser.line_preserve = true;
         let (out, map) = unparser.unparse(&mut ast, &mut self.rng)?;
         let mut out = if line_script {
