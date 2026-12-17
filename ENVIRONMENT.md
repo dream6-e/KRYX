@@ -694,21 +694,42 @@ Luraph 版式做的：Ascii85 载荷不是 `local A=[[…]]` 这样的独立变�
 
 | 产物 | 未压缩 | `Medium` | `Packed` |
 |------|-------|---------|---------|
-| examples/medium（Lua51） | 246 B | 43,213 B | **21,245 B**（-51%） |
-| examples/medium（Luau） | 246 B | 44,115 B | **21,495 B**（-51%） |
-| 12.6 KB 大样例 | 12,556 B | 177,434 B | **114,790 B**（-35%） |
+| examples/medium（Lua51） | 246 B | 43,213 B | **22,578 B**（-48%） |
+| examples/medium（Luau） | 246 B | 44,115 B | **22,828 B**（-48%） |
+| 12.6 KB 大样例 | 12,556 B | 177,434 B | **116,123 B**（-35%） |
 
 启动耗时（min/7 次，整份执行）：
 
 | 产物 | Medium | Packed |
 |------|--------|--------|
-| examples/medium（lua5.1） | 5.1 ms | 31.0 ms |
-| 12.6 KB 大样例（lua5.1） | 61.5 ms | 220.2 ms |
+| examples/medium（lua5.1） | 5.2 ms | 32.0 ms |
+| 12.6 KB 大样例（lua5.1） | 61.5 ms | 220.7 ms |
 
-也就是说：小产物省一半体积、多 ~26 ms；大产物省三分之一、多 ~159 ms。
+也就是说：小产物省一半体积、多 ~27 ms；大产物省三分之一、多 ~159 ms。
 纯 Lua 解压是逐 bit 的，成本随产物线性增长 —— 这与 §13 的字节码解码（20 ms 量级）是两笔独立开销。
 
-### 15.5 用法
+### 15.5 装载器加固：`loadstring` 被 hook 时喂垃圾
+
+`Pack` 的 loader 在真正 `load` 之前会先判断"手上这个 `loadstring` 是不是原装"，判据和处置都在
+一行代码里（没有注释、没有明文库名，常量名用 `string.char` 的字节序列拼出来，
+`strings` 里搜不到 `debug`/`getinfo`/`rawget`/`getfenv`）：
+
+* **判据**：`debug.info(f,"s")=="[C]"`（Luau）/ `debug.getinfo(f,"S").what=="C"`（5.1），
+  外加（5.1 有 `string.dump` 时）`pcall(string.dump,f)` **必须失败** —— C 函数 dump 不了，
+  被 Lua 包一层的钩子一定能 dump。
+* **发现不可信**：先用 `pcall` 往它嘴里塞两段**必解析失败**的垃圾（`"\27LuaQ"…` 伪字节码
+  + 32 个 NUL），再去找原装副本（`rawget(_G,…)` → `rawget(getfenv(0),…)`），每个候选都过同一套判据，
+  不可信的也照样喂垃圾。
+* **一个都找不到**：**直接返回、不执行**（fail closed）—— 真载荷永远不经过可疑的 `loadstring`。
+
+实测（`lua5.1` 与 `luau` 都验过）：把 chunk 的 `setfenv` 环境换成带假 `loadstring` 的表，
+钩子只记录到 11 字节伪字节码 + 32 字节 NUL，载荷仍通过 `getfenv(0)` 的原装函数正常执行；
+把 `_G.loadstring` 一起换掉（仅 5.1 可复现，Luau 的 `_G` 只读）则完全不输出内容。
+
+> 局限照旧：判据本身走 `debug`/`string.dump`，这两者被同批替换时判据只会给出"全不可信"→ fail closed；
+> C 层 hook（改解释器/预加载 C 模块）判据全过，这条路检测不到。
+
+### 15.6 用法
 
 ```bash
 leakD-rs --preset Packed --seed 42 --nocolors --Lua51 --out out.lua in.lua
@@ -718,7 +739,7 @@ leakD-rs --preset Packed --seed 42 --nocolors --Lua51 --out out.lua in.lua
 对最终文本整包压缩，因此它永远作用于"前面所有步骤的结果"。
 自定义配置里把 `Pack` 放在任意位置都可以，实际执行时总在最后。
 
-### 15.6 局限
+### 15.7 局限
 
 * **它不是加密**：没有密钥，谁都能解。它只让 `strings`/`grep` 失效、让体积变小；
 * 压缩率被自己限制住了：VM 字节码在产物里是 base64/hex 密文（熵接近满），

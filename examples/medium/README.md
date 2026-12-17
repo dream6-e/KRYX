@@ -8,8 +8,8 @@
 | `input.lua` | 原始脚本（来自上游 `Prometheus-Rust/out/script.lua`） | 246 B |
 | `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 43,213 B（17,566% 源体积） |
 | `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 44,115 B |
-| `script.packed.lua` | `--preset Packed --seed 42 --Lua51` 产物（Medium + 整包压缩） | **21,245 B**（-51%） |
-| `script.packed.luau` | `--preset Packed --seed 42 --LuaU ` 产物（同上，Luau 目标） | **21,495 B**（-51%） |
+| `script.packed.lua` | `--preset Packed --seed 42 --Lua51` 产物（Medium + 整包压缩） | **22,578 B**（-48%） |
+| `script.packed.luau` | `--preset Packed --seed 42 --LuaU ` 产物（同上，Luau 目标） | **22,828 B**（-48%） |
 
 ## 复现命令
 
@@ -35,8 +35,8 @@ $BIN --preset Packed --seed 42 --nocolors --LuaU \
 ```
 d92d3dcca2db406f5ef091da2407e2a046b2743aab5b574eea844a855b2be162  script.medium.lua
 3815b060f83ddc6bec858c447d87a2b4bf3a0b47c549b35621bb8fa181a81372  script.medium.luau
-f877d3f7a4eda6f845531a86260db84c661659caf35e3808ee034579d8083f36  script.packed.lua
-005590951fa0b8e1cc09f8530efd42c19926346867d3ebffe0ed135d5e9b8c22  script.packed.luau
+126cb54888d8b8866b2185828f4f4c17f986e5111be6a227602037d86240e10d  script.packed.lua
+167538b7664b190a36c8fda0efce6dd1e71103620a7ae04016b55ce3258e5660  script.packed.luau
 ```
 
 > 产物第一行是固定的品牌头 `-- obfuscated by Prometheus0x5b`（已把上游的 LeakD 水印改成 Prometheus0x5b，见 `ENVIRONMENT.md` 第 7 节）。
@@ -140,12 +140,17 @@ chunkname 是 `Prometheus0x5b`）中间，整份产物就是"一个被压缩过�
 
 | 产物 | Medium | Packed |
 |---|---:|---:|
-| 本目录样例（Lua51） | 43,213 B | **21,245 B（-51%）** |
-| 本目录样例（Luau） | 44,115 B | **21,495 B（-51%）** |
-| 12.6 KB 大样例 | 177,434 B | **114,790 B（-35%）** |
+| 本目录样例（Lua51） | 43,213 B | **22,578 B（-48%）** |
+| 本目录样例（Luau） | 44,115 B | **22,828 B（-48%）** |
+| 12.6 KB 大样例 | 177,434 B | **116,123 B（-35%）** |
 
-启动（整份执行，lua5.1，min/7 次）：本样例 5.1 ms → 31.0 ms；大样例 61.5 → 220.2 ms。
+启动（整份执行，lua5.1，min/7 次）：本样例 5.2 ms → 32.0 ms；大样例 61.5 → 220.7 ms。
 纯 Lua 解压是逐 bit 的，这部分开销和 `ENVIRONMENT.md` 第 13 节的字节码解码是两笔独立成本。
+
+装载器还会先验一下手上的 `loadstring` 是不是原装（`debug.info`/`string.dump` 判据）：
+> 发现被 hook 就塞两段必解析失败的垃圾进去（`"\27LuaQ"…` + 32 个 NUL），改走 `rawget(_G,…)` /
+> `getfenv(0)` 找到的原装副本；一个可信通道都没有就直接不执行。判据和常量都藏在字节序列里，
+> 产物中搜不到 `debug`/`getinfo`/`rawget` 这些明文。细节见 `ENVIRONMENT.md` 第 15.5 节。
 
 > 注意：这层**不是加密**——没有密钥，任何人都能解，它只让 `strings`/`grep` 失效并减小体积。
 > 压缩率也被自己限制住了：产物里的 VM 字节码是 base64/hex 密文（熵接近满），LZMA 压不动，
@@ -162,7 +167,7 @@ chunkname 是 `Prometheus0x5b`）中间，整份产物就是"一个被压缩过�
 | `Weak` | 24,495 B | 基础混淆 |
 | **`Medium`** | **43,213 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
 | `Strong` | 50,662 B | 最强 |
-| `Packed` | **21,245 B** | Medium + 整包 LZMA/Ascii85 压缩（跑起来先解压再执行） |
+| `Packed` | **22,578 B** | Medium + 整包 LZMA/Ascii85 压缩（跑起来先解压再执行） |
 
 > 体积比"明文表记录"那版（321 / 18,353 / 22,902 / 39,758 / 46,802 B）大 1.5–3.5 KB，全部来自
 > **指令流加密**：字节码不再是一条条明文表记录，而是「打包 + 64 位非线性链式掩码 + 换表 base64」
