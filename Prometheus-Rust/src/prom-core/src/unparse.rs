@@ -21,6 +21,8 @@ pub struct Unparser {
     pub line_preserve: bool,
     pub line_mode: bool,
     pub semicolons: bool,
+    /// chance to write `local x = (1)` / `local x = (nil)` instead of `local x = 1`
+    pub literal_parens: f64,
     line_cursor: u32,
     spans: Vec<Span>,
 }
@@ -40,6 +42,7 @@ impl Unparser {
             line_preserve: false,
             line_mode: false,
             semicolons: true,
+            literal_parens: 0.2,
             line_cursor: 1,
             spans: Vec::new(),
         }
@@ -625,7 +628,25 @@ impl Unparser {
                             out.push(',');
                             out.push_str(&self.opt_ws(None));
                         }
-                        out.push_str(&self.expression(ast, *e, Some(tabs + 1), rng)?);
+                        let text = self.expression(ast, *e, Some(tabs + 1), rng)?;
+                        // `local x = 1` sometimes becomes `local x = (1)`: same
+                        // value, different shape. Only for plain literals, and
+                        // only in compressed output.
+                        let literal = matches!(
+                            ast.node(*e).kind,
+                            Kind::Number { .. } | Kind::Nil | Kind::Bool { .. }
+                        );
+                        if literal
+                            && !self.pretty
+                            && self.literal_parens > 0.0
+                            && rng.f() < self.literal_parens
+                        {
+                            out.push('(');
+                            out.push_str(&text);
+                            out.push(')');
+                        } else {
+                            out.push_str(&text);
+                        }
                     }
                 }
             }

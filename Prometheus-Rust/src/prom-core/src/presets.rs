@@ -21,6 +21,7 @@ fn base(steps: Vec<StepSpec>) -> Config {
         lua_version: LuaVersion::Lua51,
         pretty: false,
         semicolons: true,
+        literal_parens: 0.2,
         source_map: false,
         source_map_include_sources: true,
         seed: 0,

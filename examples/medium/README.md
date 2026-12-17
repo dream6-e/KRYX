@@ -6,8 +6,8 @@
 | 文件 | 说明 | 大小 |
 |---|---|---|
 | `input.lua` | 原始脚本（来自上游 `Prometheus-Rust/out/script.lua`） | 246 B |
-| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 41,357 B（16,812% 源体积） |
-| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 41,883 B |
+| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 41,373 B（16,819% 源体积） |
+| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 41,899 B |
 
 ## 复现命令
 
@@ -25,8 +25,8 @@ $BIN --preset Medium --seed 42 --nocolors --LuaU \
 同一条命令、同样的输入路径和 seed，输出逐字节一致：
 
 ```
-c97879fda116768e19b498087803af7ad2a4778e8e86029525aebc3d1b71694c  script.medium.lua
-a44e623a429df421d1e7880f5e904b73f4ab0166f5942b2e0f463f8516131b77  script.medium.luau
+e996fe53c4b9807673664746489ba03b2bf9034dafdd3439aabba19fa2c531c9  script.medium.lua
+7de109288f5db8f3af659b2d3402380edcd30dbe593aea92e7bb7374d93cb499  script.medium.luau
 ```
 
 > 产物第一行是固定的品牌头 `-- obfuscated by Prometheus0x5b`（已把上游的 LeakD 水印改成 Prometheus0x5b，见 `ENVIRONMENT.md` 第 7 节）。
@@ -109,5 +109,5 @@ return function(...)return f[p](...)end end end}):a())({L=_G,J=assert,D=coroutin
 | `Minify` | 321 B | 只压行/改名 |
 | `Cff` / `Vmify` | 18,353 B | 控制流平坦化 / 虚拟机化 |
 | `Weak` | 22,902 B | 基础混淆 |
-| **`Medium`** | **41,357 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
-| `Strong` | 55,654 B | 最强 |
+| **`Medium`** | **41,373 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
+| `Strong` | 55,672 B | 最强 |

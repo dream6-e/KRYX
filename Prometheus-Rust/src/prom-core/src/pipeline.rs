@@ -72,6 +72,8 @@ pub struct Config {
     pub pretty: bool,
     /// close every statement with `;` instead of separating them with spaces
     pub semicolons: bool,
+    /// chance to parenthesise a literal initializer (`local x = (1)`)
+    pub literal_parens: f64,
     pub source_map: bool,
     pub source_map_include_sources: bool,
     pub seed: i64,
@@ -88,6 +90,7 @@ impl Default for Config {
             lua_version: LuaVersion::LuaU,
             pretty: false,
             semicolons: true,
+            literal_parens: 0.2,
             source_map: false,
             source_map_include_sources: true,
             seed: 0,
@@ -135,6 +138,10 @@ impl Config {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let semicolons = get("Semicolons").and_then(|v| v.as_bool()).unwrap_or(true);
+        let literal_parens = get("LiteralParens")
+            .and_then(|v| v.as_num())
+            .unwrap_or(0.2)
+            .clamp(0.0, 1.0);
         let source_map = get("SourceMap").and_then(|v| v.as_bool()).unwrap_or(false);
         let include_sources =
             get("SourceMapIncludeSources").and_then(|v| v.as_bool()) != Some(false);
@@ -175,6 +182,7 @@ impl Config {
             lua_version,
             pretty,
             semicolons,
+            literal_parens,
             source_map,
             source_map_include_sources: include_sources,
             seed,
@@ -680,6 +688,7 @@ impl Pipeline {
         );
         unparser.line_mode = line_script;
         unparser.semicolons = self.cfg.semicolons;
+        unparser.literal_parens = self.cfg.literal_parens;
         unparser.line_preserve = true;
         let (out, map) = unparser.unparse(&mut ast, &mut self.rng)?;
         let mut out = if line_script {

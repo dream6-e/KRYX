@@ -337,7 +337,7 @@ pcall(f)                           H(f)                          -- H = pcall
 `Prometheus-Rust/scripts/verify.sh` 仍然 **48/48 通过**（Lua 5.1 + Luau），同 seed 仍逐字节可复现。
 
 > 第 11 项又把最外层包装换成了 `newproxy` + `setfenv` 环境注入 + 库函数短名的形态（见第 8 节），
-> 所以 `Weak` / `Medium` / `Strong` 现在是 **22,902 / 41,357 / 55,654 B**（数字那一步见第 11 节）。
+> 所以 `Weak` / `Medium` / `Strong` 现在是 **22,902 / 41,373 / 55,672 B**（数字见第 11 节）。
 
 ---
 
@@ -447,3 +447,34 @@ hex 字面量（含 `-0x…`、`≤2^53`）、科学计数位移、`tonumber("�
 
 `Prometheus-Rust/scripts/verify.sh` 仍然 **48/48 通过**；`examples/medium/` 两个产物已重生成
 （41,357 B / 41,883 B），语句分隔符与包装形态都保持不变。
+
+---
+
+## 12. `local x = 1` 有时写成 `local x = (1)`
+
+`unparse.rs` 在输出 `local` 声明时，如果初始化表达式是**字面量**（数字、`nil`、`true`/`false`），
+就按 20% 的概率把它括起来：
+
+```lua
+local E=1;            -->  local E=(0x1);
+local o=nil;          -->  local o=(nil);
+local w=true;         -->  local w=(true);
+local a,b,c=1,nil,true  -->  local a,b,c=1,(nil),(true);
+```
+
+* 概率由 `Config.literal_parens` 控制，JSON 配置里是 `"LiteralParens": 0.2`（`0` 关闭，`1` 全开）。
+* 每个初始化表达式**独立**掷骰子，所以多变量声明里可能只有一部分带括号。
+* 只作用于字面量；`local x = f()`、`local x = {…}`、`local x = a+b` 不受影响。
+* `--pretty` 模式不加，保持可读输出。
+* 语义完全不变：`(expr)` 只是把多返回值截断为一个，`(1)`、`(nil)`、`(true)` 都是单值。
+
+代价：每条被选中的声明 +2 字节（`examples/medium/input.lua`、seed 42、Lua51）：
+
+| 预设 | 改前 | 改后 |
+|---|---:|---:|
+| Medium | 41,357 B | 41,373 B |
+| Strong | 55,654 B | 55,672 B |
+| Minify / Cff / Vmify / Weak | 不变（这几个产物里没有"字面量初始化"的 local） | — |
+
+实测比例：1000 条 `local x = <数字>` 的脚本，随机种子下命中 195 条（19.5%）；
+`verify.sh` 仍然 **48/48 通过**（Lua 5.1 + Luau）。
