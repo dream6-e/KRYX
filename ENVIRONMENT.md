@@ -196,26 +196,61 @@ deobf baby ez
 
 ---
 
-## 8. 最外层包装改成 newproxy 表调用（原版风格 + 新形态）
+## 8. 最外层包装：newproxy 表键 + `setfenv` 环境注入
 
 `WrapInFunction` 以前只会生成 `return(function(...) … end)(...)`，而且一旦树里出现
 `pcall`+`coroutine`（VM 运行时必然有）就直接退化成 `flatten_dispatch`、压根不包装。
-现在改成：
+现在生成的是这种形态（真实产物，`examples/medium/`，为便于阅读加了换行）：
 
 ```lua
-local <key> = newproxy()
-return ({[<key>] = function(...) <整段代码> end})[<key>](...)
+local L = newproxy()
+return (({ [L] = function(...) <整段代码> end;
+          a  = function(f)
+                 return function(J)
+                   setfenv(f[L], setmetatable(J, {__index = _G}))
+                   return function(...) return f[L](...) end
+                 end
+               end
+       }):a())({ print = print, string = string, ... })(...)
 ```
 
-* `<key>` 是一个生成的局部符号，和别的局部变量一起被重命名成 `b` / `v` / `H` 这类短名。
-* 语义完全等价于 `return (function(...) … end)(...)`：把整段代码包进函数、用原 `...` 调用。
-  区别是入口函数不再是顶格的函数字面量，而是"表 + userdata 键"里的一项，
-  静态匹配 `return\s*\(function` 或 `(function(...)…end)()` 都抓不到。
-* 你给的写法是 `…end}):b(...)`，`:b` 在 Lua 里等价于 `t.b(t, ...)`，是**字符串键**，
-  取不到 userdata 键那一项（会报 `attempt to call a nil value`），所以这里落地成等价的
-  `({[b]=…})[b](...)`；其余形态（`newproxy`、单元素表、`(...)` 透传）与要求一致。
+读法从右往左：
 
-顺带的两处调整（否则这个包装在 Medium/Strong 里看不到）：
+1. `{[L]=…, a=…}` 是状态表：整段代码存在 **userdata 键** `L`（`newproxy()`）下，
+   一个 helper 存在**字符串键** `a` 下。
+2. `:a()` 是方法调用，等价于 `t.a(t)` —— 把表自身作为第一个参数传进去（就是 helper 的 `f`）。
+3. helper 收到 `f` 后返回一个函数；它再接收环境表 `J`（就是最后那个 `{…=…}`），
+   执行 `setfenv(f[L], setmetatable(J, {__index = _G}))`，把**代码函数的运行环境**换成这张表。
+4. 返回真正的调用器 `function(...) return f[L](...) end`，最后用 `(...)` 调起来。
+
+也就是说：入口不再是顶格的函数字面量，而藏在一张表里、键还是 userdata；
+并且代码函数跑在一张**只放了它要用的库函数**的环境表里。静态扫
+`return\s*\(function`、`(function(...)…end)()`、`local x = function` 都抓不到入口。
+
+### 和你给的写法的差异（原样照抄会跑不起来）
+
+你给的是
+`local a=newproxy(); return ({[a]=function(...)代码 end; a=function(_) return function(...) setfenv(_[a],_) return _[a](...) end end}):a()({变量名=所有要用的库函数})(...)`。
+三处要改：
+
+1. **`a = function` 是字符串键**：`({…, a=…})` 里的 `a` 和 `[a]`（userdata 键）不是同一个键，
+   这是对的、也正是靠它把 helper 藏起来；但 `:a()` 查找的就是字符串键 `"a"`，
+   所以产物里会留下明文 `a` —— 这是这套写法的固定指纹，已在文档里说明。
+2. **环境表传错了位置**：`function(_) … setfenv(_[a], _)` 里的 `_` 是**表本身**，
+   而 `({库函数})` 是传给下一层 `function(...)` 的变参，`setfenv` 拿到的环境里根本没有库函数，
+   代码里的 `string`/`table`/`pcall` 全是 `nil`。必须像上面这样多套一层：
+   `function(f) return function(env) setfenv(f[a], env) … end end`，把环境表收进 `env`。
+3. **要补 `__index = _G`**：一旦换了环境，代码里所有全局都得在这张表里。
+   AST 能列出来的（`print`、`string`…）已经全部注入了，但 VM 运行时的库名是从字节码数据里
+   现查的、不经过 AST，所以再加 `setmetatable(env, {__index = _G})` 兜底；
+   注入表仍然保留，写明"这段代码用到了哪些全局"。
+
+另外 `setfenv`/`getfenv` 是 **Lua 5.1 专有**：本仓库的 `环境/toolchains/bin/lua5.1`（5.1.5）
+和 `luau`（0.735 的 CLI，带兼容层）都有，实测两目标都通过；
+但 **Roblox 的 Luau 已经删掉 `setfenv`**，要搬进 Roblox 得换成 `getfenv`/`_ENV` 以外的方案
+（例如把库表作为参数显式传进被包装函数，而不是靠 `setfenv`）。
+
+### 顺带的两处调整（否则这个包装在 Medium/Strong 里看不到）
 
 1. **Medium 预设**里把 `WrapInFunction` 从中间挪到**最后一步**（Strong 本来就是最后），
    包装才是"最外层"；否则后面的 `Cff` 会把它编进状态机。
@@ -223,19 +258,17 @@ return ({[<key>] = function(...) <整段代码> end})[<key>](...)
    且用户脚本自己用了 `pcall/xpcall` + `coroutine` 时才跳过。VM 运行时里的
    `pcall`/`coroutine` 属于生成代码，不再触发跳过。
 
-实测（`examples/medium/input.lua`，seed 42）：
+实测（`examples/medium/input.lua`，seed 42，Lua51）：
 
-| 预设 | 改前 | 改后 | 产物开头 |
+| 预设 | newproxy 单元素表（第 9 项） | 现在的 setfenv 形态 | 产物开头 |
 |---|---:|---:|---|
-| Weak | 32,054 B | 22,469 B | `local Z=newproxy()return({[Z]=function(...)` |
-| Medium | 79,012 B | 79,069 B | `local v=newproxy()return({[v]=function(...)` |
-| Strong | 99,641 B | 99,698 B | `local H=newproxy()return({[H]=function(...)` |
+| Weak | 22,460 B | 22,937 B | `local <k>=newproxy()return((({[<k>]=function(...)` |
+| Medium | 77,714 B | 78,191 B | 同上 |
+| Strong | 104,686 B | 105,163 B | 同上 |
 | Minify / Cff / Vmify | — | 不变 | 这几个预设本来就没有 `WrapInFunction` |
 
 `Prometheus-Rust/scripts/verify.sh` 仍然 **48/48 通过**（Lua 5.1 与 Luau 都实测，
-`luau` 同样有 `newproxy`）；`examples/medium/` 的产物已按新包装重新生成。
-
----
+`luau` 同样有 `newproxy`/`setfenv`）；`examples/medium/` 的产物已按新包装重新生成。
 
 ## 9. 变量名生成器：1–2 个随机大小写字母（默认 `Letters`）
 
@@ -275,3 +308,6 @@ return ({[<key>] = function(...) <整段代码> end})[<key>](...)
 产物里现在**没有任何带数字的标识符**（除了有意保留的水印名 `__Prometheus0x5b_*`），
 剩下长度 >2 的标识符只有 Lua 关键字、标准库全局名和 `s:sub` / `table.concat` 这种字段名。
 `Prometheus-Rust/scripts/verify.sh` 仍然 **48/48 通过**（Lua 5.1 + Luau），同 seed 仍逐字节可复现。
+
+> 第 11 项又把最外层包装换成了 `newproxy` + `setfenv` 环境注入的形态（见第 8 节），
+> 所以 `Weak` / `Medium` / `Strong` 现在是 **22,937 / 78,191 / 105,163 B**。
