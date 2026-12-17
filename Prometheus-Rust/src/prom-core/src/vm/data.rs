@@ -7,38 +7,85 @@ use crate::num;
 use crate::rng::Rng;
 
 use super::layout::Layout;
-use super::{Arg, Ins, KConst, Proto};
+use super::{Arg, KConst, Proto};
 
 // startup reconstruction plus the instruction decoder. placeholders are filled by
 // rebuild() below so the same source works for every layout.
 const REBUILD_TEMPLATE: &str = r#"local ALPHA = "__ALPHA__"
-local DIGIT = {}
-for i = 1, 64 do DIGIT[ALPHA:sub(i, i)] = i - 1 end
-local A1, A2, A3 = __A1__, __A2__, __A3__
+local BYT = {}
+local SUMA = 0
+for i = 1, 64 do
+    local c = ALPHA:byte(i)
+    BYT[c] = i - 1
+    SUMA = SUMA + c
+end
 local SLOTS = { __SLOT1__, __SLOT2__, __SLOT3__, __SLOT4__ }
-local function unseal(P)
+local function mix32(s)
+    return (s * 1664525 + 1013904223) % 4294967296
+end
+local function derive(len, ins, noise)
+    local s = (SUMA * 2654435761 % 4294967296 + len * 40503 + ins * 97 + noise) % 4294967296
+    local k = {}
+    for i = 1, 7 do
+        s = mix32(s)
+        k[i] = s
+    end
+    return {
+        (k[1] % 262144) * 2 + 1,
+        k[2] % 262144,
+        k[3] % 65536,
+        (k[4] % 262144) * 2 + 1,
+        k[5] % 1024,
+        k[6],
+        k[7],
+    }
+end
+local function measure(P, acc)
     local meta = P[__META__]
     if not meta then return end
+    acc[1] = acc[1] + #P[__CODE__]
+    acc[2] = acc[2] + meta[1]
+    local ch = P[__CHILDREN__]
+    if ch then
+        for i = 1, #ch do measure(ch[i], acc) end
+    end
+end
+local function unseal(P, idx, K)
+    local meta = P[__META__]
+    if not meta then return idx end
     local text = P[__CODE__]
-    local n, width = meta[1], meta[2]
+    local n = meta[1]
     local radices, biases, ranges, lists, lines, groups =
         meta[3], meta[4], meta[5], meta[6], meta[7], meta[8]
-    local code, pos, pcsq = {}, 1, 0
+    local A, B, C, D, E = K[1], K[2], K[3], K[4], K[5]
+    local a = (K[6] + idx * 7919) % 4294967296
+    local b = (K[7] + idx * 104729) % 4294967296
+    local code, pos = {}, 1
     for pc = 1, n do
-        pcsq = pc * pc
-        local f = {}
+        local f, l = {}, 0
         for gi = 1, #groups do
             local g = groups[gi]
-            local dg = g[3]
-            local M = 1
-            for k = 1, dg do M = M * 64 end
-            local e = 0
-            for k = 1, dg do
-                e = e * 64 + DIGIT[text:sub(pos, pos)]
-                pos = pos + 1
+            local v, scale = 0, 1
+            for li = 1, g[3] do
+                l = l + 1
+                local bits, digits = 24, 4
+                if li == g[3] then
+                    bits, digits = g[4], g[5]
+                end
+                local modulus = 2 ^ bits
+                local e = 0
+                for k = 1, digits do
+                    e = e * 64 + BYT[string.byte(text, pos)]
+                    pos = pos + 1
+                end
+                local t = (a * A + b * B + pc * C + l * E) % 4294967296
+                local lo = t % 67108864
+                local sq = (lo * lo) % 4294967296
+                a = (sq + b + pc) % 4294967296
+                b = (t + a + l) % 4294967296
+                v = v + ((e - (a * D + b) % modulus) % modulus) * scale
+                scale = scale * 16777216
             end
-            local seed = gi * 4099 + n * 13 + width * 31 + M % 4096
-            local v = (e - (pc * A1 + (pcsq % M) * A2 + gi * A3 + seed) % M) % M
             for fi = g[1], g[2] do
                 local r = radices[fi]
                 local dv = v % r
@@ -67,8 +114,11 @@ local function unseal(P)
     P[__META__] = nil
     local ch = P[__CHILDREN__]
     if ch then
-        for i = 1, #ch do unseal(ch[i]) end
+        for i = 1, #ch do
+            idx = unseal(ch[i], idx + 1, K)
+        end
     end
+    return idx
 end
 local function rebuild(shards, count, root)
     local tables = {}
@@ -84,13 +134,14 @@ local function rebuild(shards, count, root)
         shards[i] = nil
     end
     local top = tables[root]
-    unseal(top[1])
+    local acc = { 0, 0 }
+    measure(top[1], acc)
+    unseal(top[1], 1, derive(acc[1], acc[2], top[2]))
     return top
 end
 "#;
 
 pub fn rebuild(layout: &Layout) -> String {
-    let (a1, a2, a3) = layout.seed_coefficients();
     let operands = layout.operands;
     REBUILD_TEMPLATE
         .replace("__ALPHA__", &crate::lex::escape(layout.alpha.as_bytes()))
@@ -102,10 +153,8 @@ pub fn rebuild(layout: &Layout) -> String {
         .replace("__SLOT2__", &operands[1].to_string())
         .replace("__SLOT3__", &operands[2].to_string())
         .replace("__SLOT4__", &operands[3].to_string())
-        .replace("__A1__", &a1.to_string())
-        .replace("__A2__", &a2.to_string())
-        .replace("__A3__", &a3.to_string())
 }
+
 
 #[derive(Clone)]
 enum Val {
@@ -142,22 +191,34 @@ fn pair_table(tables: &mut Vec<Table>, first: i64, second: Val) -> usize {
     push_table(tables, table)
 }
 
-
 // ---- packed + masked instruction text -------------------------------------
 //
 // every instruction becomes seven fields (opcode id, arity, list mask, four
-// operands) packed into base 64 digits, split into groups small enough that the
-// arithmetic stays exact in doubles, then masked with an index dependent stream
-// and written with a permuted digit alphabet.
+// operands) packed into base 64 digits, split into groups of at most 48 bits so
+// every step stays exact in doubles, then masked lane by lane with a chained 64
+// bit state. the update squares a 26 bit slice, which makes the mask non linear
+// in the position, and each mask only exposes 24 of the 64 state bits.
+
+const STATE: i64 = 4294967296; // 2^32
+const LANE: i64 = 16777216; // 2^24
+const SQUARE: i64 = 67108864; // 2^26
 
 struct Group {
     first: usize,
     last: usize,
-    digits: usize,
+    // full 24 bit lanes plus a shorter tail lane; digits per lane is 4 except
+    // for the tail, which only keeps the bits it needs
+    lanes: usize,
+    rest_bits: i64,
+    rest_digits: usize,
 }
 
-struct CodeImage {
-    text: String,
+enum SlotVal {
+    Num(i64),
+    List(usize),
+}
+
+struct Plan {
     n: usize,
     width: usize,
     groups: Vec<Group>,
@@ -166,19 +227,10 @@ struct CodeImage {
     ranges: Vec<i64>,
     lists: Vec<Vec<i64>>,
     lines: Vec<(usize, i64)>,
-}
-
-enum SlotVal {
-    Num(i64),
-    List(usize),
-}
-
-fn pow64(digits: usize) -> i64 {
-    let mut m = 1i64;
-    for _ in 0..digits {
-        m *= 64;
-    }
-    m
+    // one lane value per (instruction, group, lane), still in the clear
+    values: Vec<i64>,
+    text: String,
+    children: Vec<Plan>,
 }
 
 fn field_bits(radix: i64) -> f64 {
@@ -189,7 +241,8 @@ fn field_bits(radix: i64) -> f64 {
     }
 }
 
-fn code_image(code: &[Ins], layout: &Layout) -> CodeImage {
+fn plan_proto(proto: &Proto, layout: &Layout) -> Plan {
+    let code = &proto.code;
     let n = code.len();
     let mut lists: Vec<Vec<i64>> = Vec::new();
     let mut list_ids: HashMap<Vec<i64>, usize> = HashMap::new();
@@ -245,21 +298,26 @@ fn code_image(code: &[Ins], layout: &Layout) -> CodeImage {
             bits += b;
             end += 1;
         }
-        let digits = ((bits / 6.0).ceil() as usize).max(1);
-        assert!(digits <= 8, "vm: instruction group is too wide");
+        let width = (bits.ceil() as usize).max(1);
+        let lanes = (width + 23) / 24;
+        assert!(lanes <= 2, "vm: instruction group is too wide");
+        let rest_bits = (width - (lanes - 1) * 24) as i64;
+        let rest_digits = ((rest_bits as usize) + 5) / 6;
         groups.push(Group {
             first: start,
             last: end,
-            digits,
+            lanes,
+            rest_bits,
+            rest_digits,
         });
         start = end;
     }
-    let width: usize = groups.iter().map(|g| g.digits).sum();
-    let (a1, a2, a3) = layout.seed_coefficients();
-    let alpha = layout.alpha.as_bytes();
-    let mut text = String::new();
+    let width: usize = groups
+        .iter()
+        .map(|g| (g.lanes - 1) * 4 + g.rest_digits)
+        .sum();
+    let mut values: Vec<i64> = Vec::new();
     for (index, row) in rows.iter().enumerate() {
-        let pc = index as i64 + 1;
         let mut f = [0i64; 7];
         f[0] = layout.ids[&code[index].op] - 1;
         f[1] = row.len() as i64;
@@ -274,33 +332,33 @@ fn code_image(code: &[Ins], layout: &Layout) -> CodeImage {
             }
         }
         f[2] = mask;
-        for (gi, group) in groups.iter().enumerate() {
+        for group in &groups {
             let mut v = 0i64;
             for i in (group.first..group.last).rev() {
                 v = f[i] + radices[i] * v;
             }
-            let m = pow64(group.digits);
-            let seed = (gi as i64 + 1) * 4099 + n as i64 * 13 + width as i64 * 31 + m % 4096;
-            let key = (pc * a1 + (pc * pc % m) * a2 + (gi as i64 + 1) * a3 + seed) % m;
-            let e = (v + key) % m;
-            let mut scale = pow64(group.digits - 1);
-            for _ in 0..group.digits {
-                let d = e / scale % 64;
-                text.push(alpha[d as usize] as char);
-                scale /= 64;
+            let mut shift = 1i64;
+            for lane in 0..group.lanes {
+                let bits = if lane + 1 == group.lanes {
+                    group.rest_bits
+                } else {
+                    24
+                };
+                let modulus = 1i64 << bits;
+                values.push(v / shift % modulus);
+                shift *= LANE;
             }
         }
     }
     let mut lines: Vec<(usize, i64)> = Vec::new();
-    let mut last = 0u32;
+    let mut last_line = 0u32;
     for (i, ins) in code.iter().enumerate() {
-        if ins.line != 0 && ins.line != last {
+        if ins.line != 0 && ins.line != last_line {
             lines.push((i + 1, ins.line as i64));
-            last = ins.line;
+            last_line = ins.line;
         }
     }
-    CodeImage {
-        text,
+    Plan {
         n,
         width,
         groups,
@@ -309,6 +367,89 @@ fn code_image(code: &[Ins], layout: &Layout) -> CodeImage {
         ranges,
         lists,
         lines,
+        values,
+        text: String::new(),
+        children: proto
+            .children
+            .iter()
+            .map(|child| plan_proto(child, layout))
+            .collect(),
+    }
+}
+
+// total ciphertext characters and total instructions, walked in the same order
+// the runtime visits prototypes
+fn plan_totals(plan: &Plan) -> (i64, i64) {
+    let mut chars = (plan.width * plan.n) as i64;
+    let mut ins = plan.n as i64;
+    for child in &plan.children {
+        let (c, i) = plan_totals(child);
+        chars += c;
+        ins += i;
+    }
+    (chars, ins)
+}
+
+pub fn derive_key(len: i64, ins: i64, noise: i64, alpha_sum: i64) -> [i64; 7] {
+    let mut s = (alpha_sum * 2654435761 % STATE + len * 40503 + ins * 97 + noise) % STATE;
+    let mut k = [0i64; 7];
+    for slot in k.iter_mut() {
+        s = (s * 1664525 + 1013904223) % STATE;
+        *slot = s;
+    }
+    [
+        (k[0] % 262144) * 2 + 1,
+        k[1] % 262144,
+        k[2] % 65536,
+        (k[3] % 262144) * 2 + 1,
+        k[4] % 1024,
+        k[5],
+        k[6],
+    ]
+}
+
+fn encrypt_plan(plan: &mut Plan, key: &[i64; 7], counter: &mut i64, alpha: &[u8]) {
+    let idx = *counter;
+    *counter += 1;
+    let mut a = (key[5] + idx * 7919) % STATE;
+    let mut b = (key[6] + idx * 104729) % STATE;
+    let mut text = String::with_capacity(plan.width * plan.n);
+    let mut cursor = 0usize;
+    for pc in 1..=plan.n as i64 {
+        let mut lane = 0i64;
+        for group in &plan.groups {
+            for index in 0..group.lanes {
+                lane += 1;
+                let v = plan.values[cursor];
+                cursor += 1;
+                let (bits, digits) = if index + 1 == group.lanes {
+                    (group.rest_bits, group.rest_digits)
+                } else {
+                    (24, 4)
+                };
+                let modulus = 1i64 << bits;
+                let t = (a * key[0] + b * key[1] + pc * key[2] + lane * key[4]) % STATE;
+                let lo = t % SQUARE;
+                let sq = (lo * lo) % STATE;
+                a = (sq + b + pc) % STATE;
+                b = (t + a + lane) % STATE;
+                let mask = (a * key[3] + b) % modulus;
+                let e = (v + mask) % modulus;
+                let mut scale = 1i64;
+                for _ in 1..digits {
+                    scale *= 64;
+                }
+                for _ in 0..digits {
+                    text.push(alpha[(e / scale % 64) as usize] as char);
+                    scale /= 64;
+                }
+            }
+        }
+    }
+    plan.text = text;
+    plan.values = Vec::new();
+    for child in &mut plan.children {
+        encrypt_plan(child, key, counter, alpha);
     }
 }
 
@@ -320,60 +461,56 @@ fn num_table(tables: &mut Vec<Table>, values: &[i64]) -> usize {
     push_table(tables, table)
 }
 
-fn meta_table(tables: &mut Vec<Table>, image: &CodeImage) -> usize {
-    let radices = num_table(tables, &image.radices);
-    let biases = num_table(tables, &image.biases);
-    let ranges = num_table(tables, &image.ranges);
+fn emit_proto(tables: &mut Vec<Table>, proto: &Proto, plan: &Plan, layout: &Layout) -> usize {
+    let mut child_entries: Vec<usize> = Vec::new();
+    for (i, child) in proto.children.iter().enumerate() {
+        child_entries.push(emit_proto(tables, child, &plan.children[i], layout));
+    }
+    let children = if child_entries.is_empty() {
+        None
+    } else {
+        let mut table = Table::default();
+        for (i, idx) in child_entries.iter().enumerate() {
+            table.entries.insert(i as i64 + 1, Val::Ref(*idx));
+        }
+        Some(push_table(tables, table))
+    };
+    let radices = num_table(tables, &plan.radices);
+    let biases = num_table(tables, &plan.biases);
+    let ranges = num_table(tables, &plan.ranges);
     let mut lists = Table::default();
-    for (i, list) in image.lists.iter().enumerate() {
+    for (i, list) in plan.lists.iter().enumerate() {
         let idx = list_table(tables, list);
         lists.entries.insert(i as i64 + 1, Val::Ref(idx));
     }
     let lists = push_table(tables, lists);
     let mut lines = Table::default();
-    for (pc, line) in &image.lines {
+    for (pc, line) in &plan.lines {
         lines.entries.insert(*pc as i64, num_val(*line));
     }
     let lines = push_table(tables, lines);
     let mut groups = Table::default();
-    for (i, group) in image.groups.iter().enumerate() {
+    for (i, group) in plan.groups.iter().enumerate() {
         let mut g = Table::default();
         g.entries.insert(1, num_val(group.first as i64 + 1));
         g.entries.insert(2, num_val(group.last as i64));
-        g.entries.insert(3, num_val(group.digits as i64));
+        g.entries.insert(3, num_val(group.lanes as i64));
+        g.entries.insert(4, num_val(group.rest_bits));
+        g.entries.insert(5, num_val(group.rest_digits as i64));
         let idx = push_table(tables, g);
         groups.entries.insert(i as i64 + 1, Val::Ref(idx));
     }
     let groups = push_table(tables, groups);
     let mut meta = Table::default();
-    meta.entries.insert(1, num_val(image.n as i64));
-    meta.entries.insert(2, num_val(image.width as i64));
+    meta.entries.insert(1, num_val(plan.n as i64));
+    meta.entries.insert(2, num_val(plan.width as i64));
     meta.entries.insert(3, Val::Ref(radices));
     meta.entries.insert(4, Val::Ref(biases));
     meta.entries.insert(5, Val::Ref(ranges));
     meta.entries.insert(6, Val::Ref(lists));
     meta.entries.insert(7, Val::Ref(lines));
     meta.entries.insert(8, Val::Ref(groups));
-    push_table(tables, meta)
-}
-
-fn proto_table(tables: &mut Vec<Table>, proto: &Proto, layout: &Layout) -> usize {
-    let image = code_image(&proto.code, layout);
-    let meta = meta_table(tables, &image);
-
-    let mut children_entries: Vec<usize> = Vec::new();
-    for child in &proto.children {
-        children_entries.push(proto_table(tables, child, layout));
-    }
-    let children = if children_entries.is_empty() {
-        None
-    } else {
-        let mut children_table = Table::default();
-        for (i, idx) in children_entries.iter().enumerate() {
-            children_table.entries.insert(i as i64 + 1, Val::Ref(*idx));
-        }
-        Some(push_table(tables, children_table))
-    };
+    let meta = push_table(tables, meta);
 
     let constants = if proto.constants.is_empty() {
         None
@@ -386,7 +523,6 @@ fn proto_table(tables: &mut Vec<Table>, proto: &Proto, layout: &Layout) -> usize
         }
         Some(push_table(tables, constants_table))
     };
-
     let mut captures_entries: Vec<usize> = Vec::new();
     for (kind, index) in &proto.captures {
         captures_entries.push(pair_table(tables, *kind as i64, num_val(*index as i64)));
@@ -400,7 +536,6 @@ fn proto_table(tables: &mut Vec<Table>, proto: &Proto, layout: &Layout) -> usize
         }
         Some(push_table(tables, captures_table))
     };
-
     let mut params_entries: Vec<usize> = Vec::new();
     for (register, captured) in &proto.params {
         params_entries.push(pair_table(
@@ -422,7 +557,7 @@ fn proto_table(tables: &mut Vec<Table>, proto: &Proto, layout: &Layout) -> usize
     let mut table = Table::default();
     table.entries.insert(
         layout.fields.code,
-        Val::Scalar(KConst::Str(image.text.clone().into_bytes())),
+        Val::Scalar(KConst::Str(plan.text.clone().into_bytes())),
     );
     table.entries.insert(layout.fields.meta, Val::Ref(meta));
     if let Some(children) = children {
@@ -522,10 +657,19 @@ pub fn literal(value: &KConst) -> String {
 
 // returns (data table source, table count, root id)
 pub fn encode(proto: &Proto, layout: &Layout, rng: &mut Rng) -> (String, i64, i64) {
+    let mut image = plan_proto(proto, layout);
+    let (chars, ins) = plan_totals(&image);
+    let noise = rng.range(1, 16777215);
+    let alpha_sum: i64 = layout.alpha.as_bytes().iter().map(|b| *b as i64).sum();
+    let key = derive_key(chars, ins, noise, alpha_sum);
+    let mut counter = 1i64;
+    encrypt_plan(&mut image, &key, &mut counter, layout.alpha.as_bytes());
+
     let mut tables: Vec<Table> = Vec::new();
-    let proto_index = proto_table(&mut tables, proto, layout);
+    let proto_index = emit_proto(&mut tables, proto, &image, layout);
     let mut root_table = Table::default();
     root_table.entries.insert(1, Val::Ref(proto_index));
+    root_table.entries.insert(2, num_val(noise));
     let root = push_table(&mut tables, root_table);
 
     let mut order: Vec<usize> = Vec::new();

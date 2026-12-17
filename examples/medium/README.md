@@ -6,8 +6,8 @@
 | 文件 | 说明 | 大小 |
 |---|---|---|
 | `input.lua` | 原始脚本（来自上游 `Prometheus-Rust/out/script.lua`） | 246 B |
-| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 41,799 B（16,991% 源体积） |
-| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 42,071 B |
+| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 43,213 B（17,566% 源体积） |
+| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 44,115 B |
 
 ## 复现命令
 
@@ -25,8 +25,8 @@ $BIN --preset Medium --seed 42 --nocolors --LuaU \
 同一条命令、同样的输入路径和 seed，输出逐字节一致：
 
 ```
-4fa65640b0422af86f9ad53b5f32c4912a33a52b02d9f13896a9d3adeee79491  script.medium.lua
-de935229ff5ff354cff4da906788e40b159a42b38dfacc2a23a3a7dc7ce6aa51  script.medium.luau
+d92d3dcca2db406f5ef091da2407e2a046b2743aab5b574eea844a855b2be162  script.medium.lua
+3815b060f83ddc6bec858c447d87a2b4bf3a0b47c549b35621bb8fa181a81372  script.medium.luau
 ```
 
 > 产物第一行是固定的品牌头 `-- obfuscated by Prometheus0x5b`（已把上游的 LeakD 水印改成 Prometheus0x5b，见 `ENVIRONMENT.md` 第 7 节）。
@@ -108,13 +108,13 @@ return function(...)return f[p](...)end end end}):a())({L=_G,J=assert,D=coroutin
 | 预设 | `input.lua` 产物（Lua51） | 说明 |
 |---|---:|---|
 | `Minify` | 323 B | 只压行/改名 |
-| `Cff` / `Vmify` | 19,207 B | 控制流平坦化 / 虚拟机化（含指令流加密） |
-| `Weak` | 24,332 B | 基础混淆 |
-| **`Medium`** | **41,799 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
-| `Strong` | 48,917 B | 最强 |
+| `Cff` / `Vmify` | 20,033 B | 控制流平坦化 / 虚拟机化（含指令流加密） |
+| `Weak` | 24,495 B | 基础混淆 |
+| **`Medium`** | **43,213 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
+| `Strong` | 50,662 B | 最强 |
 
-> 体积从旧的 321 / 18,353 / 22,902 / 39,758 / 46,802 B 涨了约 2 KB，全部来自**指令流加密**：
-> 字节码不再是一条条明文表记录，而是一段「打包 + 掩码 + 换表 base64」的定宽字符串，
-> 启动时由 `unseal()` 解回指令数组。这个样例只有 15 条指令，所以解码器本身的 ~2 KB
-> 比省下的记录更大；**真实脚本上体积是大幅下降的**（12.6 KB 输入：Medium 373,543 → 174,248 B，−53%）。
+> 体积比"明文表记录"那版（321 / 18,353 / 22,902 / 39,758 / 46,802 B）大 1.5–3.5 KB，全部来自
+> **指令流加密**：字节码不再是一条条明文表记录，而是「打包 + 64 位非线性链式掩码 + 换表 base64」
+> 的定宽字符串，启动时由 `unseal()` 解回指令数组。这个样例只有 15 条指令，所以解码器本身
+> 比省下的记录更大；**真实脚本上体积是大幅下降的**（12.6 KB 输入：Medium 373,543 → 177,466 B，−52%）。
 > 细节见 `ENVIRONMENT.md` 第 13 节。

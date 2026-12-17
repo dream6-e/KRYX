@@ -80,14 +80,6 @@ impl Layout {
         }
     }
 
-    // multiplicative changes the packed code stream is masked with
-    pub fn seed_coefficients(&self) -> (i64, i64, i64) {
-        let a1 = (self.fields.code % 512).abs() * 2 + 1;
-        let a2 = (self.fields.meta % 8).abs() + 1;
-        let a3 = (self.fields.iline % 1024).abs() * 2 + 1;
-        (a1, a2, a3)
-    }
-
     // returns (slot, operand) pairs, slot 1 is the randomized opcode id
     pub fn encode(&self, ins: &Ins) -> Vec<(usize, Arg)> {
         let mut out = vec![(1usize, Arg::N(self.ids[&ins.op]))];
