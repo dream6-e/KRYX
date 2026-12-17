@@ -434,6 +434,9 @@ pub struct Ast {
     pub vm_runtime: Option<NodeId>,
     pub vm_data: Option<NodeId>,
     pub dispatched: bool,
+    /// set once `WrapInFunction` has installed an environment table; a second
+    /// pass must not try to alias the first pass' aliases
+    pub env_wrapped: bool,
     pub line_mode: bool,
     pub keep_function_names: bool,
     pub stack_test: bool,

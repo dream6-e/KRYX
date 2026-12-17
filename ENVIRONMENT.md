@@ -196,36 +196,60 @@ deobf baby ez
 
 ---
 
-## 8. 最外层包装：newproxy 表键 + `setfenv` 环境注入
+## 8. 最外层包装：newproxy 表键 + `setfenv` 环境注入 + 库函数短名
 
 `WrapInFunction` 以前只会生成 `return(function(...) … end)(...)`，而且一旦树里出现
 `pcall`+`coroutine`（VM 运行时必然有）就直接退化成 `flatten_dispatch`、压根不包装。
 现在生成的是这种形态（真实产物，`examples/medium/`，为便于阅读加了换行）：
 
 ```lua
-local L = newproxy()
-return (({ [L] = function(...) <整段代码> end;
+local p = newproxy()
+return (({ [p] = function(...) <整段代码，库名已改成短名> end;
           a  = function(f)
-                 return function(J)
-                   setfenv(f[L], setmetatable(J, {__index = _G}))
-                   return function(...) return f[L](...) end
+                 return function(g)
+                   setfenv(f[p], setmetatable(g, {__index = _G}))
+                   return function(...) return f[p](...) end
                  end
                end
-       }):a())({ print = print, string = string, ... })(...)
+       }):a())({ L = _G, J = assert, D = coroutine, T = debug, ... })(...)
 ```
 
 读法从右往左：
 
-1. `{[L]=…, a=…}` 是状态表：整段代码存在 **userdata 键** `L`（`newproxy()`）下，
+1. `{[p]=…, a=…}` 是状态表：整段代码存在 **userdata 键** `p`（`newproxy()`）下，
    一个 helper 存在**字符串键** `a` 下。
 2. `:a()` 是方法调用，等价于 `t.a(t)` —— 把表自身作为第一个参数传进去（就是 helper 的 `f`）。
-3. helper 收到 `f` 后返回一个函数；它再接收环境表 `J`（就是最后那个 `{…=…}`），
-   执行 `setfenv(f[L], setmetatable(J, {__index = _G}))`，把**代码函数的运行环境**换成这张表。
-4. 返回真正的调用器 `function(...) return f[L](...) end`，最后用 `(...)` 调起来。
+3. helper 收到 `f` 后返回一个函数；它再接收环境表 `g`（就是最后那个 `{…=…}`），
+   执行 `setfenv(f[p], setmetatable(g, {__index = _G}))`，把**代码函数的运行环境**换成这张表。
+4. 返回真正的调用器 `function(...) return f[p](...) end`，最后用 `(...)` 调起来。
 
 也就是说：入口不再是顶格的函数字面量，而藏在一张表里、键还是 userdata；
-并且代码函数跑在一张**只放了它要用的库函数**的环境表里。静态扫
-`return\s*\(function`、`(function(...)…end)()`、`local x = function` 都抓不到入口。
+代码函数跑在一张**只放了它要用的库函数**的环境表里，而且那张表用的是**短名**。
+
+### 库函数短名（`ShortLibraryNames`，默认开）
+
+写包装的最后一步会把「代码里只读的全局」改成随机 1–2 字母短名，并在环境表里
+`短名 = 真函数`：
+
+```lua
+-- 原代码                          -- 产物
+print(x)                           h(x)                          -- 环境表 h = print
+string.rep("a", 3)                 W.rep("a", 3)                 -- W = string
+pcall(f)                           H(f)                          -- H = pcall
+```
+
+* 短名来自 `Names` 生成器同一套 1–2 字母表（默认 `Letters`），由 seed 决定顺序。
+* 短名会避开：树里所有已有标识符、所有全局名、以及 `_G["x"]` 里出现过的名字 ——
+  否则新短名可能把某个全局引用**捕获**成另一个东西。
+* **脚本自己赋值的全局不改名**（`counter = 0`、`function f() end`、`class X`）：
+  它们保持原名、也不进环境表，所以重新赋值、按名读取、和未混淆时的行为一致。
+  只读的库全局也是同理——只要脚本里出现过 `print = …`，`print` 就不会被改名。
+* `--config` 里给 `WrapInFunction` 加 `{"ShortLibraryNames": false}` 可以关掉这一步。
+* 环境表仍然挂 `__index = _G`：VM 运行时有一部分库名是直接在字节码数据里按字符串查的，
+  不经过 AST，改不到，靠这条兜底；注入表则负责把"代码用到的库"变成短名。
+* `setfenv` 的固有语义（不是这次改出来的）：脚本自己的全局现在活在这张环境表里，
+  所以**宿主的 `_G` 看不到它们**；编译类预设（Cff/VM）本来就用 `rawset` 写环境表，也一样。
+  另外 Luau 的 `_G` 是只读视图，所以这里没有用 `__newindex` 写穿到 `_G`（会直接报错）。
 
 ### 和你给的写法的差异（原样照抄会跑不起来）
 
@@ -241,13 +265,12 @@ return (({ [L] = function(...) <整段代码> end;
    代码里的 `string`/`table`/`pcall` 全是 `nil`。必须像上面这样多套一层：
    `function(f) return function(env) setfenv(f[a], env) … end end`，把环境表收进 `env`。
 3. **要补 `__index = _G`**：一旦换了环境，代码里所有全局都得在这张表里。
-   AST 能列出来的（`print`、`string`…）已经全部注入了，但 VM 运行时的库名是从字节码数据里
-   现查的、不经过 AST，所以再加 `setmetatable(env, {__index = _G})` 兜底；
-   注入表仍然保留，写明"这段代码用到了哪些全局"。
+   AST 能列出来的已经全部注入了，但 VM 运行时的库名是从字节码数据里现查的、不经过 AST，
+   所以再加 `setmetatable(env, {__index = _G})` 兜底。
 
 另外 `setfenv`/`getfenv` 是 **Lua 5.1 专有**：本仓库的 `环境/toolchains/bin/lua5.1`（5.1.5）
 和 `luau`（0.735 的 CLI，带兼容层）都有，实测两目标都通过；
-但 **Roblox 的 Luau 已经删掉 `setfenv`**，要搬进 Roblox 得换成 `getfenv`/`_ENV` 以外的方案
+但 **Roblox 的 Luau 已经删掉 `setfenv`**，要搬进 Roblox 得换成别的方案
 （例如把库表作为参数显式传进被包装函数，而不是靠 `setfenv`）。
 
 ### 顺带的两处调整（否则这个包装在 Medium/Strong 里看不到）
@@ -260,15 +283,19 @@ return (({ [L] = function(...) <整段代码> end;
 
 实测（`examples/medium/input.lua`，seed 42，Lua51）：
 
-| 预设 | newproxy 单元素表（第 9 项） | 现在的 setfenv 形态 | 产物开头 |
-|---|---:|---:|---|
-| Weak | 22,460 B | 22,937 B | `local <k>=newproxy()return((({[<k>]=function(...)` |
-| Medium | 77,714 B | 78,191 B | 同上 |
-| Strong | 104,686 B | 105,163 B | 同上 |
+| 预设 | newproxy 单元素表（第 9 项） | setfenv 形态 | 现在的短名形态 |
+|---|---:|---:|---:|
+| Weak | 22,460 B | 22,937 B | 22,733 B |
+| Medium | 77,714 B | 78,191 B | 77,832 B |
+| Strong | 104,686 B | 105,163 B | 104,897 B |
 | Minify / Cff / Vmify | — | 不变 | 这几个预设本来就没有 `WrapInFunction` |
 
 `Prometheus-Rust/scripts/verify.sh` 仍然 **48/48 通过**（Lua 5.1 与 Luau 都实测，
 `luau` 同样有 `newproxy`/`setfenv`）；`examples/medium/` 的产物已按新包装重新生成。
+
+另外用一个"全局变量 + 闭包 + 元表 + coroutine + pcall + 字符串格式化"的脚本做了
+6 预设 × 2 目标的差分测试，输出与未混淆版本逐字节一致（`_G` 自省和 Luau 只读标准库
+这两类差异在未混淆版本上同样存在）。
 
 ## 9. 变量名生成器：1–2 个随机大小写字母（默认 `Letters`）
 
@@ -309,5 +336,5 @@ return (({ [L] = function(...) <整段代码> end;
 剩下长度 >2 的标识符只有 Lua 关键字、标准库全局名和 `s:sub` / `table.concat` 这种字段名。
 `Prometheus-Rust/scripts/verify.sh` 仍然 **48/48 通过**（Lua 5.1 + Luau），同 seed 仍逐字节可复现。
 
-> 第 11 项又把最外层包装换成了 `newproxy` + `setfenv` 环境注入的形态（见第 8 节），
-> 所以 `Weak` / `Medium` / `Strong` 现在是 **22,937 / 78,191 / 105,163 B**。
+> 第 11 项又把最外层包装换成了 `newproxy` + `setfenv` 环境注入 + 库函数短名的形态（见第 8 节），
+> 所以 `Weak` / `Medium` / `Strong` 现在是 **22,733 / 77,832 / 104,897 B**。

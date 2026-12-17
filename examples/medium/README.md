@@ -6,8 +6,8 @@
 | 文件 | 说明 | 大小 |
 |---|---|---|
 | `input.lua` | 原始脚本（来自上游 `Prometheus-Rust/out/script.lua`） | 246 B |
-| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 78,191 B（31,785% 源体积） |
-| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 79,320 B |
+| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 77,832 B（31,639% 源体积） |
+| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 78,950 B |
 
 ## 复现命令
 
@@ -25,8 +25,8 @@ $BIN --preset Medium --seed 42 --nocolors --LuaU \
 同一条命令、同样的输入路径和 seed，输出逐字节一致：
 
 ```
-1d865463cb42a15c317a0513ffac0b7b9a281a0197095c75d5f965e1404f6a84  script.medium.lua
-4856cc74e7d48e631078d5f6b9055cd5eb7e4f6f8d5b04018ea9c0a09a47fd56  script.medium.luau
+fa2a0b2a43d6614ef30cfe8f6ba7e1214aea4cebde934d042dab1f91a91b191f  script.medium.lua
+c72ef16603eca4ca2030d161011fdfc848e227aee142617fc87b96eea933963a  script.medium.luau
 ```
 
 > 产物第一行是固定的品牌头 `-- obfuscated by Prometheus0x5b`（已把上游的 LeakD 水印改成 Prometheus0x5b，见 `ENVIRONMENT.md` 第 7 节）。
@@ -70,11 +70,11 @@ Generating Code ...
 
 ```lua
 -- obfuscated by Prometheus0x5b
-local L=newproxy()return((({[L]=function(...)local L local function f(f)local J=(141001+47397495)%444285
-while true do if J==275956598%16232741 then return L[f+248101159%15504518]end if J==0 then break end end end
+local p=newproxy()return((({[p]=function(...)local p local function f(f)local g=(141001+47397495)%444285
+while true do if g==275956598%16232741 then return p[f+248101159%15504518]end if g==0 then break end end end
 ...
-end,a=function(f)return function(J)setfenv(f[L],setmetatable(J,{__index=_G}))
-return function(...)return f[L](...)end end end}):a())({_G=_G,assert=assert,coroutine=coroutine,...}))(...)
+end,a=function(f)return function(g)setfenv(f[p],setmetatable(g,{__index=_G}))
+return function(...)return f[p](...)end end end}):a())({L=_G,J=assert,D=coroutine;T=debug,...}))(...)
 ```
 
 > 变量名现在是 **1–2 个随机大小写字母**（`L`、`f`、`J`、`D`…），不会再出现 `b6`、`D6` 这种带数字的名字；
@@ -82,11 +82,16 @@ return function(...)return f[L](...)end end end}):a())({_G=_G,assert=assert,coro
 
 > 最外层包装（第 11 项）：`local <k>=newproxy() return (({[<k>]=function(...) 代码 end,
 > a=function(t) return function(env) setfenv(t[<k>], setmetatable(env,{__index=_G}))
-> return function(...) return t[<k>](...) end end end}):a())({库函数=库函数,…})(...)`。
+> return function(...) return t[<k>](...) end end end}):a())({短名=库函数,…})(...)`。
 > 代码被存在**以 newproxy userdata 为键**的表项里、通过 `:a()`（字符串键 `a` 上的方法）
 > 拿回一个调用器，并且用 `setfenv` 把代码函数的运行环境换成**只注入它要用的库函数**的环境表
 > （再挂 `__index=_G` 兜底，因为 VM 里的库名不进 AST）。入口既不是顶格函数字面量、
 > 也不在任何常见的 `return (function …` 形态里。
+>
+> 环境表里的键是**随机 1–2 字母短名**（`L=_G`、`W=string`、`h=pcall`…）：库函数在代码里被
+> 全部改写成短名，产物里再也看不到 `print`/`string`/`table` 这些明文库名；
+> 脚本自己**赋值**的全局（`counter = 0`、`function f() end`）保持原名、也不进表，
+> 行为和未混淆时一致（可以被重新赋值、按名读取）。
 
 预设梯度（强度递增）：`Minify` → `Weak` → `Cff` → `Vmify` → **`Medium`** → `Strong`。
 体积不一定单调（`Cff` / `Vmify` 只做平坦化或虚拟化，`Medium` / `Strong` 才是全套叠加）：
@@ -95,6 +100,6 @@ return function(...)return f[L](...)end end end}):a())({_G=_G,assert=assert,coro
 |---|---:|---|
 | `Minify` | 321 B | 只压行/改名 |
 | `Cff` / `Vmify` | 18,353 B | 控制流平坦化 / 虚拟机化 |
-| `Weak` | 22,937 B | 基础混淆 |
-| **`Medium`** | **78,191 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
-| `Strong` | 105,163 B | 最强 |
+| `Weak` | 22,733 B | 基础混淆 |
+| **`Medium`** | **77,832 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
+| `Strong` | 104,897 B | 最强 |

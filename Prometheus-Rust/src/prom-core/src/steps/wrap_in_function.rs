@@ -11,7 +11,7 @@
 //                      setfenv(<t>[<k>], setmetatable(<e>, {__index = _G}))
 //                      return function(...) return <t>[<k>](...) end
 //                  end
-//              end}):a()({<globals the chunk uses>})(...)
+//              end}):a()({p = print, s = string, ...})(...)
 //
 // Reading the chain right to left: the table is asked for its `a` member
 // (a method call, so the table passes itself in as `<t>`), that returns a
@@ -19,26 +19,46 @@
 // environment via `setfenv` and hands back the real invoker, which is finally
 // called with the chunk's own `...`.
 //
+// Library globals the chunk only *reads* are rewritten to short 1-2 letter
+// aliases, and the environment table maps those aliases back to the real
+// function (`{p = print, s = string, ...}`), so the wrapped code never spells
+// out a library name. Globals the chunk *writes* (plain assignments, `function
+// f() end`, `class X`) keep their own names and are left out of the table, so
+// they keep behaving like ordinary globals inside the chunk.
+//
+// `__index = _G` is the safety net: the VM resolves some names straight out of
+// its bytecode data, never through the AST, and those still have to find
+// `string` / `pcall` / ... in the real global table. No `__newindex`: the
+// environment table is the chunk's own global table, exactly like any other
+// `setfenv` sandbox -- the compiled (Cff/VM) presets already write into it with
+// `rawset` and would ignore a `__newindex` anyway, and Luau's `_G` is read-only
+// so pointing `__newindex` at it would blow up there.
+//
 // `<k>`, `<t>` and `<e>` are generated locals and get renamed like everything
-// else. `__index = _G` keeps the environment table from breaking the code that
-// reaches for globals that are only known at run time (the VM resolves library
-// names out of its bytecode data, so they never show up in the AST).
+// else.
 
 use crate::ast::*;
 use crate::pipeline::StepSpec;
+use crate::rng::Rng;
 use crate::steps::{Setting, Settings, Step, StepCtx};
 use crate::Error;
+use std::collections::{HashMap, HashSet};
 
 pub struct WrapInFunction {
     iterations: i64,
+    short_names: bool,
 }
 
 impl WrapInFunction {
     pub fn new(spec: &StepSpec) -> Result<WrapInFunction, Error> {
-        let d = [Setting::num("Iterations", 1.0).min(1.0)];
+        let d = [
+            Setting::num("Iterations", 1.0).min(1.0),
+            Setting::boolean("ShortLibraryNames", true),
+        ];
         let s = Settings::parse(spec, "Wrap in Function", &d)?;
         Ok(WrapInFunction {
             iterations: s.num("Iterations") as i64,
+            short_names: s.boolean("ShortLibraryNames"),
         })
     }
 }
@@ -62,27 +82,149 @@ fn is_identifier(s: &str) -> bool {
     )
 }
 
-/// Globals the chunk touches, in a stable order.
-fn used_globals(ast: &Ast) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
+/// What the chunk does with its globals:
+///
+/// * `read`    -- globals it only reads: libraries. Candidates for aliasing.
+/// * `written` -- globals it assigns (`x = 1`, `function f() end`, `class X`),
+///                which must keep their name so they behave like real globals.
+/// * `g_keys`  -- names it reaches the real global table with (`_G["x"]`).
+struct Usage {
+    read: Vec<String>,
+    written: HashSet<String>,
+    g_keys: HashSet<String>,
+}
+
+fn usage(ast: &Ast) -> Usage {
+    let mut read: HashSet<String> = HashSet::new();
+    let mut written: HashSet<String> = HashSet::new();
+    let mut g_keys: HashSet<String> = HashSet::new();
     for n in ast.collect(ast.root) {
-        let name = match &ast.node(n).kind {
-            Kind::Global { name } => name,
-            Kind::AssignGlobal { name } => name,
-            _ => continue,
-        };
-        // internal bookkeeping globals are set by the generated code itself and
-        // are resolved through `__index = _G` anyway
-        if !is_identifier(name) || name.starts_with("__Prometheus0x5b") || name == "_ENV" {
-            continue;
-        }
-        if !names.iter().any(|x| x == name) {
-            names.push(name.clone());
+        match &ast.node(n).kind {
+            Kind::Global { name } => {
+                if is_identifier(name)
+                    && !name.starts_with("__Prometheus0x5b")
+                    && name != "_ENV"
+                {
+                    read.insert(name.clone());
+                }
+            }
+            Kind::AssignGlobal { name } => {
+                written.insert(name.clone());
+            }
+            Kind::FuncDecl {
+                sym: None,
+                name: Some(name),
+                ..
+            } => {
+                written.insert(name.clone());
+            }
+            Kind::Class { name, .. } => {
+                written.insert(name.clone());
+            }
+            Kind::Index { base, index, .. } => {
+                if let (Kind::Global { name }, Kind::Str { value }) =
+                    (&ast.node(*base).kind, &ast.node(*index).kind)
+                {
+                    if name == "_G" {
+                        if let Ok(v) = std::str::from_utf8(value) {
+                            g_keys.insert(v.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    names.sort();
-    names.truncate(128);
-    names
+    let mut read: Vec<String> = read
+        .into_iter()
+        .filter(|n| !written.contains(n) && !g_keys.contains(n))
+        .collect();
+    read.sort();
+    read.truncate(128);
+    Usage {
+        read,
+        written,
+        g_keys,
+    }
+}
+
+/// Every 1-2 letter name, one-letter first, in a seed-dependent order.
+fn short_pool(rng: &mut Rng) -> Vec<String> {
+    let mut chars: Vec<char> = ('a'..='z').chain('A'..='Z').collect();
+    rng.shuffle(&mut chars);
+    let mut out: Vec<String> = chars.iter().map(|c| c.to_string()).collect();
+    let mut pairs: Vec<String> = Vec::new();
+    for a in &chars {
+        for b in &chars {
+            pairs.push(format!("{}{}", a, b));
+        }
+    }
+    rng.shuffle(&mut pairs);
+    out.extend(pairs);
+    out
+}
+
+/// Names that a generated alias must not take:
+///
+/// * any identifier already in the tree (locals are still
+///   `__Prometheus0x5b_local_N` at this point, but template code does have
+///   fixed names),
+/// * every global the chunk reads, writes or reaches into `_G` with -- an alias
+///   that shadows one of those would capture it,
+/// * the wrapper's own `a` key.
+fn reserved_names(ast: &Ast, u: &Usage) -> HashSet<String> {
+    let mut avoid: HashSet<String> = HashSet::new();
+    for s in ast.syms.iter() {
+        avoid.insert(s.name.clone());
+    }
+    for n in ast.collect(ast.root) {
+        if let Kind::Global { name } | Kind::AssignGlobal { name } = &ast.node(n).kind {
+            avoid.insert(name.clone());
+        }
+    }
+    avoid.extend(u.written.iter().cloned());
+    avoid.extend(u.g_keys.iter().cloned());
+    avoid.insert("a".to_string());
+    avoid
+}
+
+/// Rewrites every global reference in `names` under `body` to a short alias and
+/// returns `real name -> alias`.
+fn shorten_globals(
+    ast: &mut Ast,
+    body: NodeId,
+    names: &[String],
+    avoid: &HashSet<String>,
+    rng: &mut Rng,
+) -> HashMap<String, String> {
+    let mut map: HashMap<String, String> = HashMap::new();
+    let pool = short_pool(rng);
+    let mut next = 0usize;
+    for name in names {
+        let short = loop {
+            match pool.get(next) {
+                Some(s) => {
+                    next += 1;
+                    if is_identifier(s) && !avoid.contains(s) {
+                        break s.clone();
+                    }
+                }
+                None => break name.clone(),
+            }
+        };
+        map.insert(name.clone(), short);
+    }
+    for n in ast.collect(body) {
+        match &mut ast.node_mut(n).kind {
+            Kind::Global { name } => {
+                if let Some(short) = map.get(name.as_str()) {
+                    *name = short.clone();
+                }
+            }
+            _ => {}
+        }
+    }
+    map
 }
 
 impl Step for WrapInFunction {
@@ -90,7 +232,7 @@ impl Step for WrapInFunction {
         "Wrap in Function"
     }
 
-    fn apply(&mut self, ast: &mut Ast, _ctx: &mut StepCtx) -> Result<Option<Ast>, Error> {
+    fn apply(&mut self, ast: &mut Ast, ctx: &mut StepCtx) -> Result<Option<Ast>, Error> {
         // Scripts that inspect or replace function environments keep their
         // original structure, but only while the tree is still the user's own
         // code: after Vmify/Cff the pcall/coroutine references we see belong to
@@ -107,12 +249,25 @@ impl Step for WrapInFunction {
         }
 
         let span = ast.generated_span("WrapInFunction");
+        let mut first = true;
         for _ in 0..self.iterations {
             let body = match ast.node(ast.root).kind {
                 Kind::Top { body } => body,
                 _ => continue,
             };
-            let globals = used_globals(ast);
+            let use_info = usage(ast);
+
+            // Only the outermost wrap shortens: a second pass would find the
+            // first pass' aliases and try to alias the aliases, which cannot be
+            // resolved out of the real global table any more.
+            let aliases = if first && self.short_names && !ast.env_wrapped {
+                first = false;
+                let avoid = reserved_names(ast, &use_info);
+                shorten_globals(ast, body, &use_info.read, &avoid, ctx.rng)
+            } else {
+                first = false;
+                HashMap::new()
+            };
 
             // local <k> = newproxy()
             let key = ast.fresh_sym();
@@ -198,7 +353,7 @@ impl Step for WrapInFunction {
                 value: helper,
             });
 
-            // ({[<k>] = ..., a = ...}):a()({<globals>})(...)
+            // ({[<k>] = ..., a = ...}):a()({<alias> = <library>})(...)
             let table = ast.add(Kind::Table {
                 entries: vec![code_entry, helper_entry],
             });
@@ -209,10 +364,12 @@ impl Step for WrapInFunction {
             });
 
             let mut env_entries = Vec::new();
-            for name in &globals {
-                let k = ast.str_expr(name);
-                let v = ast.global(name);
-                env_entries.push(ast.add(Kind::KeyedEntry { key: k, value: v }));
+            for name in &use_info.read {
+                if let Some(alias) = aliases.get(name.as_str()) {
+                    let k = ast.str_expr(alias);
+                    let v = ast.global(name);
+                    env_entries.push(ast.add(Kind::KeyedEntry { key: k, value: v }));
+                }
             }
             let env_table = ast.add(Kind::Table {
                 entries: env_entries,
@@ -228,6 +385,7 @@ impl Step for WrapInFunction {
             if let Kind::Top { body } = &mut ast.node_mut(ast.root).kind {
                 *body = block;
             }
+            ast.env_wrapped = true;
         }
         Ok(None)
     }
