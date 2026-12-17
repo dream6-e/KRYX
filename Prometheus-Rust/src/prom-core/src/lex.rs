@@ -407,9 +407,9 @@ impl Lexer {
             if kw { TokKind::Keyword } else { TokKind::Ident },
             TokVal::Name(name.clone()),
         );
-        if !kw && !self.allow_internal && name.starts_with("__leakD_") {
+        if !kw && !self.allow_internal && name.starts_with("__Prometheus0x5b_") {
             self.warnings.push(format!(
-                "Warning at Position {}:{}, identifiers should not start with \"__leakD_\" as this may break the program",
+                "Warning at Position {}:{}, identifiers should not start with \"__Prometheus0x5b_\" as this may break the program",
                 tok.line, tok.col
             ));
         }

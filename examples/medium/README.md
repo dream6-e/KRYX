@@ -6,8 +6,8 @@
 | 文件 | 说明 | 大小 |
 |---|---|---|
 | `input.lua` | 原始脚本（来自上游 `Prometheus-Rust/out/script.lua`） | 246 B |
-| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 78,976 B（32,087% 源体积） |
-| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 79,514 B |
+| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 79,012 B（32,120% 源体积） |
+| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 79,550 B |
 
 ## 复现命令
 
@@ -25,9 +25,11 @@ $BIN --preset Medium --seed 42 --nocolors --LuaU \
 同一条命令、同样的输入路径和 seed，输出逐字节一致：
 
 ```
-e67b65d3601ebf69ceaefb7819942a4257edd6722975359b6bef76c4270d7bde  script.medium.lua
-0058e4052254f37de8fccd6b8ec4b9f1993d83b0cf8fbde31bcc58f0214eeb10  script.medium.luau
+e6c26e977d3ec5ac1b8cf6b1e24bb795dc4345ff360ab7bcfc833102f12f2368  script.medium.lua
+e8cf9a5ec56b42d9956cee8fff1c76cdf5c0a72ed7a22c323198019e683a7a3e  script.medium.luau
 ```
+
+> 产物第一行是固定的品牌头 `-- obfuscated by Prometheus0x5b`（已把上游的 LeakD 水印改成 Prometheus0x5b，见 `ENVIRONMENT.md` 第 7 节）。
 
 > 小提示：种子只固定随机流，输入**文件名/路径**也会参与生成（字符串池里带上了源文件名），
 > 所以换路径或换文件名后产物会不同，但在同一路径下永远可复现。
@@ -67,7 +69,7 @@ Generating Code ...
 产物开头长这样（节选，单行压缩风格）：
 
 ```lua
--- obfuscated by PrometheusRust leakd.fr
+-- obfuscated by Prometheus0x5b
 local v local function I(I)local P=2736638961%(141001+12298267)while true do if P==275956598%16232741 then
 return v[I-247750942%15483917]end if P==0 then break end end end local P,Y local S local function C(v,I,P)
 ...
@@ -78,8 +80,8 @@ return v[I-247750942%15483917]end if P==0 then break end end end local P,Y local
 
 | 预设 | `input.lua` 产物（Lua51） | 说明 |
 |---|---:|---|
-| `Minify` | 330 B | 只压行/改名 |
-| `Cff` / `Vmify` | 18,327 B | 控制流平坦化 / 虚拟机化 |
-| `Weak` | 32,054 B | 基础混淆 |
-| **`Medium`** | **78,976 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
-| `Strong` | 99,605 B | 最强 |
+| `Minify` | 321 B | 只压行/改名 |
+| `Cff` / `Vmify` | 18,363 B | 控制流平坦化 / 虚拟机化 |
+| `Weak` | 32,090 B | 基础混淆 |
+| **`Medium`** | **79,012 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
+| `Strong` | 99,641 B | 最强 |

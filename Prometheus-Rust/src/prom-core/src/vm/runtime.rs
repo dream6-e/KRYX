@@ -32,8 +32,8 @@ local bindParams
 local mainStack = { n = 0, argc = 0 }
 local stacks = setmetatable({}, { __mode = "k" })
 local rootEnv = nativeGetfenv and nativeGetfenv(1) or _ENV or _G
-__leakD_line_state = { line = 1 }
-__leakD_map_error = function(e)
+__Prometheus0x5b_line_state = { line = 1 }
+__Prometheus0x5b_map_error = function(e)
     if type(e) ~= "string" then
         return e
     end
@@ -41,7 +41,7 @@ __leakD_map_error = function(e)
     if text == e then
         return e
     end
-    return chunkSource .. ":" .. __leakD_line_state.line .. "(" .. tostring(__leakD_line_state.dbg) .. "): " .. text
+    return chunkSource .. ":" .. __Prometheus0x5b_line_state.line .. "(" .. tostring(__Prometheus0x5b_line_state.dbg) .. "): " .. text
 end
 local chunkSource = (nativeDebugInfo and nativeDebugInfo(1, "s")) or "__CHUNK_SOURCE__"
 
@@ -486,7 +486,7 @@ local function loop(P, U, F, R, V)
         x = I[__FIELD_iline__]
         if x and x ~= 0 and x ~= F.line then
             F.line = x
-            __leakD_line_state.line = x
+            __Prometheus0x5b_line_state.line = x
         end
         __FETCH_OPERANDS__
         __DISPATCH__

@@ -9,7 +9,7 @@ use prom_core::Error;
 
 const INSTALL_URL: &str =
     "https://raw.githubusercontent.com/prometheus-lua/Prometheus/master/install.sh";
-const NAME: &str = "LEAKD";
+const NAME: &str = "PROMETHEUS0X5B";
 
 struct Colors {
     enabled: bool,
@@ -39,8 +39,8 @@ fn die(c: &Colors, msg: &str) -> ! {
 }
 
 fn help() {
-    println!("LeakD Lua CLI");
-    println!("Usage: leakD-lua [command] [options] <input.lua>");
+    println!("Prometheus0x5b CLI");
+    println!("Usage: Prometheus0x5b [command] [options] <input.lua>");
     println!();
     println!("Commands:");
     println!("  update                 Install latest release via installer script");
@@ -63,14 +63,14 @@ fn help() {
 }
 
 fn version() -> String {
-    std::env::var("LEAKD_LUA_VERSION")
+    std::env::var("PROMETHEUS0X5B_LUA_VERSION")
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "dev".into())
 }
 
 fn run_update() {
-    println!("Updating leakD-lua using official installer");
+    println!("Updating Prometheus0x5b using official installer");
     let cmd = format!("curl -fsSL '{}' | sh", INSTALL_URL);
     // on windows the installer is still a shell script; use git bash when present
     let (prog, flag) = if cfg!(windows) {
@@ -142,7 +142,7 @@ fn trace_cmd(args: &[String], _colors: &Colors) -> Result<(), Error> {
     if args.first().map(|s| s.as_str()) == Some("--help")
         || args.first().map(|s| s.as_str()) == Some("-h")
     {
-        println!("Usage: leakD-lua trace --map <file.map> <traceback.txt|->");
+        println!("Usage: Prometheus0x5b trace --map <file.map> <traceback.txt|->");
         println!("Read a traceback from a file or standard input and rewrite generated locations.");
         return Ok(());
     }
@@ -426,8 +426,8 @@ fn run(args: &[String], colors: &mut Colors) -> Result<(), Error> {
         None
     };
     log_info(colors, &format!("Writing output to \"{}\"", out_file));
-    // LeakD watermark on every obfuscated output
-    let header = b"-- obfuscated by PrometheusRust leakd.fr\n";
+    // Prometheus0x5b watermark on every obfuscated output
+    let header = b"-- obfuscated by Prometheus0x5b\n";
     let out = if out.starts_with(header) {
         out
     } else {

@@ -84,7 +84,7 @@ impl<'a> Analyzer<'a> {
         let id = self.ast.scopes[scope as usize].variables.len() as u32 + 1;
         let mut name = self.ast.sym_name(sym).to_string();
         if name.is_empty() {
-            name = format!("__leakD_binding_{}", id);
+            name = format!("__Prometheus0x5b_binding_{}", id);
         }
         {
             let s = &mut self.ast.syms[sym as usize];

@@ -273,63 +273,63 @@ fn install_coordinate_shim(
     wrap_pcall: bool,
     source_lines: u32,
 ) -> Option<()> {
-    let names = ["__leakD_line_map", "__leakD_debug", "__leakD_error"];
+    let names = ["__Prometheus0x5b_line_map", "__Prometheus0x5b_debug", "__Prometheus0x5b_error"];
     if names.iter().any(|n| ast.syms.iter().any(|s| s.name == *n)) {
         return None;
     }
-    let code = r##"local __leakD_line_map = {__MAP__}
-local __leakD_native_debug = debug
-local __leakD_native_error = error
-local __leakD_native_info = __leakD_native_debug and __leakD_native_debug.info
-local __leakD_native_traceback = __leakD_native_debug and __leakD_native_debug.traceback
-local function __leakD_line(l)
-    local v = __leakD_line_map[l]
+    let code = r##"local __Prometheus0x5b_line_map = {__MAP__}
+local __Prometheus0x5b_native_debug = debug
+local __Prometheus0x5b_native_error = error
+local __Prometheus0x5b_native_info = __Prometheus0x5b_native_debug and __Prometheus0x5b_native_debug.info
+local __Prometheus0x5b_native_traceback = __Prometheus0x5b_native_debug and __Prometheus0x5b_native_debug.traceback
+local function __Prometheus0x5b_line(l)
+    local v = __Prometheus0x5b_line_map[l]
     if v then return v end
     return l
 end
-local function __leakD_trace(s)
+local function __Prometheus0x5b_trace(s)
     s = s:gsub(":(%d+):", function(n)
-        local v = __leakD_line_map[tonumber(n)]
+        local v = __Prometheus0x5b_line_map[tonumber(n)]
         if v then return ":" .. v .. ":" end
         return ":" .. n .. ":"
     end)
     return (s:gsub(":(%d+) ", function(n)
-        local v = __leakD_line_map[tonumber(n)]
+        local v = __Prometheus0x5b_line_map[tonumber(n)]
         if v then return ":" .. v .. " " end
         return ":" .. n .. " "
     end))
 end
-local function __leakD_info(...)
+local function __Prometheus0x5b_info(...)
     local a = {n = select("#", ...), ...}
     local first = a[1]
     if type(first) == "number" then
         if first == 0 then
             local o = a[2]
-            if type(o) ~= "string" then return __leakD_native_info(...) end
+            if type(o) ~= "string" then return __Prometheus0x5b_native_info(...) end
             local r = {}
             for i = 1, #o do
                 local c = o:sub(i, i)
                 if c == "n" then r[i] = "info"
                 elseif c == "s" then r[i] = "[C]"
                 elseif c == "l" then r[i] = -1
-                elseif c == "f" then r[i] = __leakD_info
+                elseif c == "f" then r[i] = __Prometheus0x5b_info
                 elseif c == "a" then r[i] = 0
                 else r[i] = nil end
             end
             return unpack(r, 1, #o)
         end
         if first < 0 then
-            return __leakD_native_info(unpack(a, 1, a.n))
+            return __Prometheus0x5b_native_info(unpack(a, 1, a.n))
         end
         a[1] = first + 1
     end
-    local r = {n = select("#", __leakD_native_info(unpack(a, 1, a.n))), __leakD_native_info(unpack(a, 1, a.n))}
+    local r = {n = select("#", __Prometheus0x5b_native_info(unpack(a, 1, a.n))), __Prometheus0x5b_native_info(unpack(a, 1, a.n))}
     local o = nil
     if type(a[2]) == "string" then o = a[2] elseif type(a[3]) == "string" then o = a[3] end
     if o then
         for i = 1, #o do
             if o:sub(i, i) == "l" and type(r[i]) == "number" then
-                r[i] = __leakD_line(r[i])
+                r[i] = __Prometheus0x5b_line(r[i])
             end
         end
         local n = #o
@@ -338,67 +338,67 @@ local function __leakD_info(...)
     end
     return unpack(r, 1, r.n)
 end
-local function __leakD_traceback(...)
+local function __Prometheus0x5b_traceback(...)
     local a = {n = select("#", ...), ...}
     local result
     if type(a[1]) == "thread" then
-        result = __leakD_native_traceback(unpack(a, 1, a.n))
+        result = __Prometheus0x5b_native_traceback(unpack(a, 1, a.n))
     else
         local msg = a[1]
         local level = a[2]
         if level == nil then level = 2 else level = level + 1 end
-        result = __leakD_native_traceback(msg, level)
+        result = __Prometheus0x5b_native_traceback(msg, level)
     end
-    return __leakD_trace(result)
+    return __Prometheus0x5b_trace(result)
 end
-local __leakD_debug = __leakD_native_debug and setmetatable({info = __leakD_info, traceback = __leakD_traceback}, {__index = __leakD_native_debug}) or __leakD_native_debug
-local __leakD_native_pcall = pcall
-local __leakD_pack = function(...) return {n = select("#", ...), ...} end
-local function __leakD_trace_runtime(s)
+local __Prometheus0x5b_debug = __Prometheus0x5b_native_debug and setmetatable({info = __Prometheus0x5b_info, traceback = __Prometheus0x5b_traceback}, {__index = __Prometheus0x5b_native_debug}) or __Prometheus0x5b_native_debug
+local __Prometheus0x5b_native_pcall = pcall
+local __Prometheus0x5b_pack = function(...) return {n = select("#", ...), ...} end
+local function __Prometheus0x5b_trace_runtime(s)
     return (s:gsub(":(%d+):", function(n)
         local k = tonumber(n)
-        local v = __leakD_line_map[k]
+        local v = __Prometheus0x5b_line_map[k]
         if v and k > __LIMIT__ then return ":" .. v .. ":" end
         return ":" .. n .. ":"
     end))
 end
-local function __leakD_pcall(f, ...)
-    local r = __leakD_pack(__leakD_native_pcall(f, ...))
+local function __Prometheus0x5b_pcall(f, ...)
+    local r = __Prometheus0x5b_pack(__Prometheus0x5b_native_pcall(f, ...))
     if not r[1] and type(r[2]) == "string" then
-        r[2] = __leakD_trace_runtime(r[2])
+        r[2] = __Prometheus0x5b_trace_runtime(r[2])
     end
     return unpack(r, 1, r.n)
 end
-local __leakD_native_assert = assert
-local function __leakD_assert(c, ...)
+local __Prometheus0x5b_native_assert = assert
+local function __Prometheus0x5b_assert(c, ...)
     if not c then
         local n = select("#", ...)
         local m = n > 0 and ... or "assertion failed!"
-        if type(m) == "string" and __leakD_native_info then
-            local ln = __leakD_native_info(2, "l")
-            local src = __leakD_native_info(2, "s")
+        if type(m) == "string" and __Prometheus0x5b_native_info then
+            local ln = __Prometheus0x5b_native_info(2, "l")
+            local src = __Prometheus0x5b_native_info(2, "s")
             if type(ln) == "number" and type(src) == "string" then
-                return __leakD_native_error(src .. ":" .. __leakD_line(ln) .. ": " .. m, 0)
+                return __Prometheus0x5b_native_error(src .. ":" .. __Prometheus0x5b_line(ln) .. ": " .. m, 0)
             end
         end
-        return __leakD_native_error(m, 0)
+        return __Prometheus0x5b_native_error(m, 0)
     end
-    return __leakD_native_assert(c, ...)
+    return __Prometheus0x5b_native_assert(c, ...)
 end
-local function __leakD_error(m, l)
-    if type(m) == "string" and l ~= 0 and __leakD_native_info then
+local function __Prometheus0x5b_error(m, l)
+    if type(m) == "string" and l ~= 0 and __Prometheus0x5b_native_info then
         local lv = (l or 1) + 1
-        local ln = __leakD_native_info(lv, "l")
-        local src = __leakD_native_info(lv, "s")
+        local ln = __Prometheus0x5b_native_info(lv, "l")
+        local src = __Prometheus0x5b_native_info(lv, "s")
         if src == "[C]" or src == nil then
-            return __leakD_native_error(m, 0)
+            return __Prometheus0x5b_native_error(m, 0)
         end
         if type(ln) == "number" and type(src) == "string" then
-            m = src .. ":" .. __leakD_line(ln) .. ": " .. m
+            m = src .. ":" .. __Prometheus0x5b_line(ln) .. ": " .. m
         end
-        return __leakD_native_error(m, 0)
+        return __Prometheus0x5b_native_error(m, 0)
     end
-    return __leakD_native_error(m, l)
+    return __Prometheus0x5b_native_error(m, l)
 end
 "##;
     let code = code.replace("__LIMIT__", &source_lines.to_string());
@@ -415,18 +415,18 @@ end
             Kind::LocalDecl { syms, .. } => {
                 for s in syms {
                     match ast.sym_name(s) {
-                        "__leakD_debug" => debug_sym = Some(s),
-                        "__leakD_error" => error_sym = Some(s),
-                        "__leakD_pcall" => pcall_sym = Some(s),
-                        "__leakD_assert" => assert_sym = Some(s),
+                        "__Prometheus0x5b_debug" => debug_sym = Some(s),
+                        "__Prometheus0x5b_error" => error_sym = Some(s),
+                        "__Prometheus0x5b_pcall" => pcall_sym = Some(s),
+                        "__Prometheus0x5b_assert" => assert_sym = Some(s),
                         _ => {}
                     }
                 }
             }
             Kind::LocalFuncDecl { sym, .. } => match ast.sym_name(sym) {
-                "__leakD_error" => error_sym = Some(sym),
-                "__leakD_pcall" => pcall_sym = Some(sym),
-                "__leakD_assert" => assert_sym = Some(sym),
+                "__Prometheus0x5b_error" => error_sym = Some(sym),
+                "__Prometheus0x5b_pcall" => pcall_sym = Some(sym),
+                "__Prometheus0x5b_assert" => assert_sym = Some(sym),
                 _ => {}
             },
             _ => {}

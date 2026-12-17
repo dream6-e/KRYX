@@ -154,3 +154,42 @@ passed=48 failed=0
   `环境/tools/build-reference-tools.sh` 就地重编运行时。
 * Luau 的 `luau-compile --binary` 输出的是 Luau 字节码，`luau` 解释器只吃源码，
   所以验证脚本直接用 `luau file.lua`。
+
+---
+
+## 7. 水印 / 品牌名改写（LeakD → Prometheus0x5b）
+
+上游 Prom-Rust 产物里带 LeakD 的品牌串，本仓库已全部改名为 **Prometheus0x5b**（只改字符串，混淆逻辑一行未动）：
+
+| 位置 | 改前 | 改后 |
+|---|---|---|
+| 输出文件头（每个产物必带，`prom-cli/src/main.rs`） | `-- obfuscated by PrometheusRust leakd.fr` | `-- obfuscated by Prometheus0x5b` |
+| `Watermark` 默认文案（`steps/watermark.rs`、`watermark_check.rs`） | `This Script is Part of the LeakD Obfuscator by levno-710` | `This Script is Part of the Prometheus0x5b Obfuscator` |
+| 运行时符号前缀（VM / 行号 shim，`pipeline.rs`、`vm/runtime.rs`、`lex.rs`、`ast.rs`、`bind.rs`） | `__leakD_*` | `__Prometheus0x5b_*` |
+| source map 虚拟源（`ast.rs`） | `leakD-internal://<标签>/<n>` | `Prometheus0x5b-internal://<标签>/<n>` |
+| CLI 日志前缀 / 版本接口（`prom-cli/src/main.rs`） | `LEAKD:` / `LEAKD_LUA_VERSION` | `PROMETHEUS0X5B:` / `PROMETHEUS0X5B_LUA_VERSION` |
+| CLI 标题与用法 | `LeakD Lua CLI` / `leakD-lua` | `Prometheus0x5b CLI` / `Prometheus0x5b` |
+
+改后实测：
+
+```console
+$ leakD-rs --preset Strong --seed 42 --Lua51 --out out.lua examples/medium/input.lua
+PROMETHEUS0X5B: Applying Obfuscation Pipeline to examples/medium/input.lua ...
+$ head -1 out.lua
+-- obfuscated by Prometheus0x5b
+$ grep -o "__Prometheus0x5b_[A-Za-z_]*" out.lua | sort -u
+__Prometheus0x5b_line_state
+__Prometheus0x5b_map_error
+$ lua5.1 out.lua
+deobf baby ez
+```
+
+`Prometheus-Rust/scripts/verify.sh` 复跑仍然 **48/48 通过**；`examples/medium/` 的产物已按新名字重新生成
+（体积 78,976 → 79,012 B，因为前缀变长；哈希同步更新）。
+
+没有改动、仍然保留的东西：
+
+* **二进制/包名**：`prom-cli` 构建出的可执行文件依旧叫 `leakD-rs`，`cargo` 包名 `prom-core` / `prom-cli` 不变
+  （改了会连带影响 `scripts/*.sh` 和文档里的路径）。需要的话可以一并改名。
+* **源码里的历史注释**（如 `ported from src/leakD/tokenizer.lua`）：只是出处说明，不会出现在产物里。
+* **上游样例** `Prometheus-Rust/out/script.strong.luau`：那是上游仓库自带的旧产物，保留原样以便对照。

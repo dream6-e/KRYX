@@ -15,7 +15,7 @@ impl WatermarkCheck {
     pub fn new(spec: &StepSpec) -> Result<WatermarkCheck, Error> {
         let d = [Setting::string(
             "Content",
-            "This Script is Part of the LeakD Obfuscator by levno-710",
+            "This Script is Part of the Prometheus0x5b Obfuscator",
         )];
         let s = Settings::parse(spec, "WatermarkCheck", &d)?;
         Ok(WatermarkCheck {

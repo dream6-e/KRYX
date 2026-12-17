@@ -506,7 +506,7 @@ impl Ast {
     }
 
     pub fn fresh_sym(&mut self) -> SymId {
-        let name = format!("__leakD_local_{}", self.syms.len() + 1);
+        let name = format!("__Prometheus0x5b_local_{}", self.syms.len() + 1);
         self.sym(name)
     }
 
@@ -617,7 +617,7 @@ impl Ast {
     pub fn source_internal(&mut self, label: &str, content: Vec<u8>) -> SourceId {
         let n = self.internal_counts.entry(label.to_string()).or_insert(0);
         *n += 1;
-        let path = format!("leakD-internal://{}/{}", label, *n);
+        let path = format!("Prometheus0x5b-internal://{}/{}", label, *n);
         self.source(&path, Some(content), true)
     }
 
