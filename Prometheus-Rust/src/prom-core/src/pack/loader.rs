@@ -106,7 +106,7 @@ mod tests {
     #[test]
     fn loader_is_filled_in() {
         let out = render("abcde");
-        assert!(out.starts_with("return(function()"));
+        assert!(out.starts_with("return xpcall(function(...)"));
         assert!(out.contains("Prometheus0x5b"));
         assert_eq!(payload_of(&out), "abcde");
         let _ = base85::encode(b"x");

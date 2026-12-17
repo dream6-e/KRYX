@@ -639,14 +639,22 @@ LZMA 压缩 + Ascii85 编码，外面套一个纯 Lua loader，运行期解压�
 
 ```
 -- obfuscated by Prometheus0x5b
-return(function()local U,D,y,f,a,A,E,X,x,m,Q,c,I,L=...;<单行：base85 解码器 + LZMA 解码器 + 载荷>;...;return z end)()(...);
+return xpcall(function(...)local U,D,y,f,a,A,E,X,x,m,Q,c,I,L=...;<单行：base85 解码器 + LZMA 解码器 + 载荷>;...;return z(...) end,function(_) return "0x5b   :"..tostring(_) end);
 ```
 
 整份产物只有两行：一行品牌注释，其余全部在第二行的**单个表达式**里 —— 这是模仿
 Luraph 版式做的：Ascii85 载荷不是 `local A=[[…]]` 这样的独立变量，而是直接当
 `H(c([==[…]==]))` 的实参内联在解码器表达式中间；解码器里表是 0 基的、
 概率表用 `{[0]=1024,...}` 初始化、语句全用 `;` 分隔、没有换行和缩进。
-外层 `(function() … end)()(...)` 把调用方的不定参透传给 `load` 出来的 chunk。
+外层套 `xpcall`，错误处理函数把任何运行期错误前缀成 `"0x5b   :"..tostring(err)`。
+
+> **这套外壳的两个副作用**（换形态时接受了）：
+> 1. Lua 5.1 的 `xpcall(f, msgh)` **不转发实参**（Luau 会转发），所以里面的 `function(...)`
+>    在 5.1 下拿到的是空 vararg —— 脚本作为文件运行时本来就拿不到参数，没影响；
+>    但 `loadfile("x.lua")("a")` 这种显式传参的用法，参数在 5.1 下会丢。
+> 2. `return xpcall(...)` 把错误当**返回值**，不抛出：载荷损坏或脚本自己报错时
+>    进程退出码仍是 0、什么都不打印。想恢复"出错就炸"，改成
+>    `local ok,r=xpcall(...); if not ok then error(r,0) end` 即可。
 
 * 容器 = 裸 LZMA1 流（无 13 字节属性头、无长度前缀），整体再走 Ascii85；
   解码端不靠长度前缀，而是靠流尾的 LZMA 结束标记（`posSlot=63` + 26 位直接位全 1 + 4 位对齐全 1，
@@ -686,18 +694,18 @@ Luraph 版式做的：Ascii85 载荷不是 `local A=[[…]]` 这样的独立变�
 
 | 产物 | 未压缩 | `Medium` | `Packed` |
 |------|-------|---------|---------|
-| examples/medium（Lua51） | 246 B | 43,213 B | **21,190 B**（-51%） |
-| examples/medium（Luau） | 246 B | 44,115 B | **21,440 B**（-51%） |
-| 12.6 KB 大样例 | 12,556 B | 177,434 B | **114,735 B**（-35%） |
+| examples/medium（Lua51） | 246 B | 43,213 B | **21,245 B**（-51%） |
+| examples/medium（Luau） | 246 B | 44,115 B | **21,495 B**（-51%） |
+| 12.6 KB 大样例 | 12,556 B | 177,434 B | **114,790 B**（-35%） |
 
 启动耗时（min/7 次，整份执行）：
 
 | 产物 | Medium | Packed |
 |------|--------|--------|
-| examples/medium（lua5.1） | 5.1 ms | 30.9 ms |
-| 12.6 KB 大样例（lua5.1） | 61.5 ms | 223.0 ms |
+| examples/medium（lua5.1） | 5.1 ms | 31.0 ms |
+| 12.6 KB 大样例（lua5.1） | 61.5 ms | 220.2 ms |
 
-也就是说：小产物省一半体积、多 ~26 ms；大产物省三分之一、多 ~160 ms。
+也就是说：小产物省一半体积、多 ~26 ms；大产物省三分之一、多 ~159 ms。
 纯 Lua 解压是逐 bit 的，成本随产物线性增长 —— 这与 §13 的字节码解码（20 ms 量级）是两笔独立开销。
 
 ### 15.5 用法

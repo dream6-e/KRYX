@@ -8,8 +8,8 @@
 | `input.lua` | 原始脚本（来自上游 `Prometheus-Rust/out/script.lua`） | 246 B |
 | `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 43,213 B（17,566% 源体积） |
 | `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 44,115 B |
-| `script.packed.lua` | `--preset Packed --seed 42 --Lua51` 产物（Medium + 整包压缩） | **21,190 B**（-51%） |
-| `script.packed.luau` | `--preset Packed --seed 42 --LuaU ` 产物（同上，Luau 目标） | **21,440 B**（-51%） |
+| `script.packed.lua` | `--preset Packed --seed 42 --Lua51` 产物（Medium + 整包压缩） | **21,245 B**（-51%） |
+| `script.packed.luau` | `--preset Packed --seed 42 --LuaU ` 产物（同上，Luau 目标） | **21,495 B**（-51%） |
 
 ## 复现命令
 
@@ -35,8 +35,8 @@ $BIN --preset Packed --seed 42 --nocolors --LuaU \
 ```
 d92d3dcca2db406f5ef091da2407e2a046b2743aab5b574eea844a855b2be162  script.medium.lua
 3815b060f83ddc6bec858c447d87a2b4bf3a0b47c549b35621bb8fa181a81372  script.medium.luau
-8c99ca9b14560db3378e3f9b11527d698c59338d2981b79c8cbc3e3a91535128  script.packed.lua
-aaac9f5fa6eccbaf42dde7d840da31108bf4e0eca64aa9c673f63505d4ffad1e  script.packed.luau
+f877d3f7a4eda6f845531a86260db84c661659caf35e3808ee034579d8083f36  script.packed.lua
+005590951fa0b8e1cc09f8530efd42c19926346867d3ebffe0ed135d5e9b8c22  script.packed.luau
 ```
 
 > 产物第一行是固定的品牌头 `-- obfuscated by Prometheus0x5b`（已把上游的 LeakD 水印改成 Prometheus0x5b，见 `ENVIRONMENT.md` 第 7 节）。
@@ -128,7 +128,8 @@ return function(...)return f[p](...)end end end}):a())({L=_G,J=assert,D=coroutin
 ```
 
 产物只有**两行**：品牌注释一行，其余全部塞进第二行的**单个表达式**
-`return(function() … end)()(...)` —— 没有 `local A=[[…]]` 这种直白的载荷变量，也没有注释和缩进：
+`return xpcall(function(...) … end,function(_) return "0x5b   :"..tostring(_) end)` ——
+没有 `local A=[[…]]` 这种直白的载荷变量，也没有注释和缩进：
 Ascii85 载荷直接作为 `H(c([==[…]==]))` 的实参内联在 3 KB 的解码器（base85 → LZMA → `loadstring`，
 chunkname 是 `Prometheus0x5b`）中间，整份产物就是"一个被压缩过的表达式"。
 解码器本身**双环境兼容**（不用 `string.pack`、不用 `buffer`、不用位运算，全靠双精度算术），
@@ -139,11 +140,11 @@ chunkname 是 `Prometheus0x5b`）中间，整份产物就是"一个被压缩过�
 
 | 产物 | Medium | Packed |
 |---|---:|---:|
-| 本目录样例（Lua51） | 43,213 B | **21,190 B（-51%）** |
-| 本目录样例（Luau） | 44,115 B | **21,440 B（-51%）** |
-| 12.6 KB 大样例 | 177,434 B | **114,735 B（-35%）** |
+| 本目录样例（Lua51） | 43,213 B | **21,245 B（-51%）** |
+| 本目录样例（Luau） | 44,115 B | **21,495 B（-51%）** |
+| 12.6 KB 大样例 | 177,434 B | **114,790 B（-35%）** |
 
-启动（整份执行，lua5.1，min/7 次）：本样例 5.1 ms → 30.9 ms；大样例 61.5 → 223.0 ms。
+启动（整份执行，lua5.1，min/7 次）：本样例 5.1 ms → 31.0 ms；大样例 61.5 → 220.2 ms。
 纯 Lua 解压是逐 bit 的，这部分开销和 `ENVIRONMENT.md` 第 13 节的字节码解码是两笔独立成本。
 
 > 注意：这层**不是加密**——没有密钥，任何人都能解，它只让 `strings`/`grep` 失效并减小体积。
@@ -161,7 +162,7 @@ chunkname 是 `Prometheus0x5b`）中间，整份产物就是"一个被压缩过�
 | `Weak` | 24,495 B | 基础混淆 |
 | **`Medium`** | **43,213 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
 | `Strong` | 50,662 B | 最强 |
-| `Packed` | **21,190 B** | Medium + 整包 LZMA/Ascii85 压缩（跑起来先解压再执行） |
+| `Packed` | **21,245 B** | Medium + 整包 LZMA/Ascii85 压缩（跑起来先解压再执行） |
 
 > 体积比"明文表记录"那版（321 / 18,353 / 22,902 / 39,758 / 46,802 B）大 1.5–3.5 KB，全部来自
 > **指令流加密**：字节码不再是一条条明文表记录，而是「打包 + 64 位非线性链式掩码 + 换表 base64」
