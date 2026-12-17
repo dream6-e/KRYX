@@ -8,6 +8,8 @@
 | `input.lua` | 原始脚本（来自上游 `Prometheus-Rust/out/script.lua`） | 246 B |
 | `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 43,213 B（17,566% 源体积） |
 | `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 44,115 B |
+| `script.packed.lua` | `--preset Packed --seed 42 --Lua51` 产物（Medium + 整包压缩） | **22,455 B**（-48%） |
+| `script.packed.luau` | `--preset Packed --seed 42 --LuaU ` 产物（同上，Luau 目标） | **22,715 B**（-49%） |
 
 ## 复现命令
 
@@ -20,6 +22,12 @@ $BIN --preset Medium --seed 42 --nocolors --Lua51 \
 
 $BIN --preset Medium --seed 42 --nocolors --LuaU \
      --out examples/medium/script.medium.luau examples/medium/input.lua
+
+$BIN --preset Packed --seed 42 --nocolors --Lua51 \
+     --out examples/medium/script.packed.lua examples/medium/input.lua
+
+$BIN --preset Packed --seed 42 --nocolors --LuaU \
+     --out examples/medium/script.packed.luau examples/medium/input.lua
 ```
 
 同一条命令、同样的输入路径和 seed，输出逐字节一致：
@@ -27,6 +35,8 @@ $BIN --preset Medium --seed 42 --nocolors --LuaU \
 ```
 d92d3dcca2db406f5ef091da2407e2a046b2743aab5b574eea844a855b2be162  script.medium.lua
 3815b060f83ddc6bec858c447d87a2b4bf3a0b47c549b35621bb8fa181a81372  script.medium.luau
+103d67cf8172c4407749be5c03f241cfd82462fe3796875efbc82e790a9ce018  script.packed.lua
+a61ce4bd6a46a8130f8f7cf984552951b61f585becd2bbb901849c854904f9eb  script.packed.luau
 ```
 
 > 产物第一行是固定的品牌头 `-- obfuscated by Prometheus0x5b`（已把上游的 LeakD 水印改成 Prometheus0x5b，见 `ENVIRONMENT.md` 第 7 节）。
@@ -41,6 +51,12 @@ $ lua5.1 examples/medium/script.medium.lua
 deobf baby ez
 
 $ luau examples/medium/script.medium.luau
+deobf baby ez
+
+$ lua5.1 examples/medium/script.packed.lua
+deobf baby ez
+
+$ luau examples/medium/script.packed.luau
 deobf baby ez
 ```
 
@@ -102,7 +118,38 @@ return function(...)return f[p](...)end end end}):a())({L=_G,J=assert,D=coroutin
 > 每条语句（除块内最后一条外）都补一个 `;`，所以 `(...)` 打头的语句也不会被读成上一条的调用。
 > 想回到旧格式：配置里加 `"Semicolons": false`。
 
-预设梯度（强度递增）：`Minify` → `Weak` → `Cff` → `Vmify` → **`Medium`** → `Strong`。
+## Packed 预设：在 Medium 之上再加一层整包压缩
+
+`Packed` = `Medium` 的全部步骤 + 终结步骤 `Pack`。`Pack` 不碰 AST，而是在**重命名和反解析之后**
+对最终文本整包处理：
+
+```
+最终源码 → LZMA1(lc=3,lp=0,pb=2) → 4 字节大端长度前缀 + 裸 LZMA 流 → Ascii85（5 字符/4 字节，`z` 表示 4 个 0 组）
+```
+
+产物只有两样东西：一行 `-- obfuscated by Prometheus0x5b`、一个 `[==[ … ]==]` 的 base85 载荷，
+加一个约 150 行的纯 Lua 解码器（base85 → LZMA 解压 → `loadstring`，chunkname 是 `Prometheus0x5b`）。
+解码器本身**双环境兼容**（不用 `string.pack`、不用 `buffer`、不用位运算，全靠双精度算术），
+但载荷仍是各自语言的源码：`script.packed.lua` 跑在 Lua 5.1，`script.packed.luau` 跑在 Luau
+（它内层是 Luau 语法的产物，和 `script.medium.luau` 一样不能丢给 Lua 5.1）。
+
+体积与代价：
+
+| 产物 | Medium | Packed |
+|---|---:|---:|
+| 本目录样例（Lua51） | 43,213 B | **22,455 B（-48%）** |
+| 本目录样例（Luau） | 44,115 B | **22,715 B（-49%）** |
+| 12.6 KB 大样例 | 177,434 B | **116,080 B（-35%）** |
+
+启动（整份执行，lua5.1，min/7 次）：本样例 1.9 ms → 27.6 ms；大样例 54.6 → 210.5 ms。
+纯 Lua 解压是逐 bit 的，这部分开销和 `ENVIRONMENT.md` 第 13 节的字节码解码是两笔独立成本。
+
+> 注意：这层**不是加密**——没有密钥，任何人都能解，它只让 `strings`/`grep` 失效并减小体积。
+> 压缩率也被自己限制住了：产物里的 VM 字节码是 base64/hex 密文（熵接近满），LZMA 压不动，
+> 能压的只有 Lua 骨架和常量数组。编码器是自研的 LZMA1，产物可被
+> `xz --format=raw --lzma1=lc=3,lp=0,pb=2 -d` 独立解码验证。细节见 `ENVIRONMENT.md` 第 15 节。
+
+预设梯度（强度递增）：`Minify` → `Weak` → `Cff` → `Vmify` → **`Medium`** → `Strong` → `Packed`。
 体积不一定单调（`Cff` / `Vmify` 只做平坦化或虚拟化，`Medium` / `Strong` 才是全套叠加）：
 
 | 预设 | `input.lua` 产物（Lua51） | 说明 |
@@ -112,6 +159,7 @@ return function(...)return f[p](...)end end end}):a())({L=_G,J=assert,D=coroutin
 | `Weak` | 24,495 B | 基础混淆 |
 | **`Medium`** | **43,213 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
 | `Strong` | 50,662 B | 最强 |
+| `Packed` | **22,455 B** | Medium + 整包 LZMA/Ascii85 压缩（跑起来先解压再执行） |
 
 > 体积比"明文表记录"那版（321 / 18,353 / 22,902 / 39,758 / 46,802 B）大 1.5–3.5 KB，全部来自
 > **指令流加密**：字节码不再是一条条明文表记录，而是「打包 + 64 位非线性链式掩码 + 换表 base64」
