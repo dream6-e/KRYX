@@ -485,20 +485,17 @@ local make
 
 local function loop(P, U, F, R, V, st, base)
     local code, K = P[__FIELD_code__], P[__FIELD_constants__]
+    local opc = code[__COL_OP__]
+    local ca, cb, cc, cd =
+        code[__COL_A__], code[__COL_B__], code[__COL_C__], code[__COL_D__]
     local pc = 1
-    local I, opcode, a, b, c, d, x, y, z
+    local opcode, a, b, c, d, x, y, z
     local line = F[4]
     while true do
-        I = code[pc]
+        local ipc = pc
         pc = pc + 1
-        opcode = I[1]
-        local ln = I[__FIELD_iline__]
-        if ln and ln ~= line then
-            line = ln
-            F[4] = ln
-            lineState.line = ln
-        end
-        a = I[__FETCH_A__]
+        opcode = opc[ipc]
+        a = ca[ipc]
         if opcode < 0 then
             opcode = -opcode
             y = opcode % __LINE_BASE__
@@ -636,7 +633,12 @@ pub fn build(
         );
     }
     source = source
-        .replace("__FETCH_A__", &layout.operands[0].to_string())
+        .replace("__COL_OP__", &layout.columns[0].to_string())
+        .replace("__COL_A__", &layout.columns[1].to_string())
+        .replace("__COL_B__", &layout.columns[2].to_string())
+        .replace("__COL_C__", &layout.columns[3].to_string())
+        .replace("__COL_D__", &layout.columns[4].to_string())
+
         .replace("__DISPATCH__", &dispatch);
     let fields = layout.fields;
     source = source

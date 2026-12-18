@@ -363,7 +363,7 @@ fn operand_mask(op: Op) -> u8 {
     }
 }
 
-fn fetch_code(layout: &Layout, op: Op) -> String {
+fn fetch_code(_layout: &Layout, op: Op) -> String {
     // a is fetched for every instruction in the loop; handlers fetch b, c and
     // d only when they actually read them
     let mask = operand_mask(op);
@@ -371,7 +371,7 @@ fn fetch_code(layout: &Layout, op: Op) -> String {
     let mut used = Vec::new();
     for (i, name) in names.iter().enumerate().take(4).skip(1) {
         if mask & (1 << i) != 0 {
-            used.push(format!("{} = I[{}]", name, layout.operands[i]));
+            used.push(format!("{} = c{}[ipc]", name, name));
         }
     }
     if used.is_empty() {

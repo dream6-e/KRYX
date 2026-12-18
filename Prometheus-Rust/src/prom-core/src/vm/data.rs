@@ -19,7 +19,8 @@ for i = 1, 64 do
     BYT[c] = i - 1
     SUMA = SUMA + c
 end
-local SLOTS = { __SLOT1__, __SLOT2__, __SLOT3__, __SLOT4__ }
+local COLS = { __COL_A__, __COL_B__, __COL_C__, __COL_D__ }
+local OPCOL = __COL_OP__
 local function mix32(s)
     return (s * 1664525 + 1013904223) % 4294967296
 end
@@ -61,6 +62,12 @@ local function unseal(P, idx, K)
     local a = (K[6] + idx * 7919) % 4294967296
     local b = (K[7] + idx * 104729) % 4294967296
     local code, pos = {}, 1
+    local opc, cols = {}, {}
+    code[OPCOL] = opc
+    for k = 1, 4 do
+        cols[k] = {}
+        code[COLS[k]] = cols[k]
+    end
     for pc = 1, n do
         local f, l = {}, 0
         for gi = 1, #groups do
@@ -93,22 +100,22 @@ local function unseal(P, idx, K)
                 f[fi] = dv
             end
         end
-        local I = {}
-        I[1] = f[1] + 1
+        local ln = lines[pc]
+        if ln then
+            opc[pc] = -(ln * __LINE_BASE__ + f[1] + 1)
+        else
+            opc[pc] = f[1] + 1
+        end
         local na, mask = f[2], f[3]
         for k = 1, na do
             local dv = f[3 + k]
-            local slot = SLOTS[k]
             if mask % 2 == 1 then
-                I[slot] = lists[dv - ranges[k] + 1]
+                cols[k][pc] = lists[dv - ranges[k] + 1]
             else
-                I[slot] = dv + biases[k]
+                cols[k][pc] = dv + biases[k]
             end
             mask = (mask - mask % 2) / 2
         end
-        local ln = lines[pc]
-        if ln then I[__ILINE__] = ln end
-        code[pc] = I
     end
     P[__CODE__] = code
     P[__META__] = nil
@@ -142,17 +149,17 @@ end
 "#;
 
 pub fn rebuild(layout: &Layout) -> String {
-    let operands = layout.operands;
     REBUILD_TEMPLATE
         .replace("__ALPHA__", &crate::lex::escape(layout.alpha.as_bytes()))
         .replace("__META__", &layout.fields.meta.to_string())
         .replace("__CODE__", &layout.fields.code.to_string())
-        .replace("__ILINE__", &layout.fields.iline.to_string())
+        .replace("__LINE_BASE__", &layout.line_base.to_string())
         .replace("__CHILDREN__", &layout.fields.children.to_string())
-        .replace("__SLOT1__", &operands[0].to_string())
-        .replace("__SLOT2__", &operands[1].to_string())
-        .replace("__SLOT3__", &operands[2].to_string())
-        .replace("__SLOT4__", &operands[3].to_string())
+        .replace("__COL_OP__", &layout.columns[0].to_string())
+        .replace("__COL_A__", &layout.columns[1].to_string())
+        .replace("__COL_B__", &layout.columns[2].to_string())
+        .replace("__COL_C__", &layout.columns[3].to_string())
+        .replace("__COL_D__", &layout.columns[4].to_string())
 }
 
 

@@ -5,7 +5,6 @@ use std::collections::{HashMap, HashSet};
 use crate::rng::Rng;
 
 use super::opcodes::{Op, ALL};
-use super::{Arg, Ins};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fields {
@@ -27,8 +26,8 @@ pub const ALPHABET: &[u8; 64] =
 
 pub struct Layout {
     pub ids: HashMap<Op, i64>,
-    // operand index (1..4) -> instruction slot (2..5)
-    pub operands: [usize; 4],
+    /// column keys of the SoA code table: opcode, operands A..D
+    pub columns: [i64; 5],
     pub fields: Fields,
     pub count_key: i64,
     /// First line number that can be folded into an operand (kept in sync with
@@ -46,8 +45,6 @@ impl Layout {
         for (i, op) in ALL.iter().enumerate() {
             ids.insert(*op, shuffled[i]);
         }
-        let mut operands = [2usize, 3, 4, 5];
-        rng.shuffle(&mut operands);
         let mut used = HashSet::new();
         let mut key = |rng: &mut Rng| loop {
             let k = rng.range(1024, 16777215);
@@ -55,6 +52,10 @@ impl Layout {
                 return k;
             }
         };
+        let mut columns = [0i64; 5];
+        for c in columns.iter_mut() {
+            *c = key(rng);
+        }
         let fields = Fields {
             code: key(rng),
             constants: key(rng),
@@ -77,22 +78,12 @@ impl Layout {
         let line_base = ALL.len() as i64 + 1;
         Layout {
             ids,
-            operands,
+            columns,
             fields,
             count_key,
             line_base,
             alpha,
         }
-    }
-
-    // returns (slot, operand) pairs, slot 1 is the randomized opcode id
-    pub fn encode(&self, ins: &Ins) -> Vec<(usize, Arg)> {
-        let mut out = vec![(1usize, Arg::N(self.ids[&ins.op]))];
-        for (i, arg) in ins.args.iter().enumerate() {
-            let slot = self.operands[i];
-            out.push((slot, arg.clone()));
-        }
-        out
     }
 }
 
@@ -108,7 +99,7 @@ mod tests {
         for op in ALL {
             assert_eq!(a.ids[&op], b.ids[&op]);
         }
-        assert_eq!(a.operands, b.operands);
+        assert_eq!(a.columns, b.columns);
         assert_eq!(a.fields, b.fields);
         assert_eq!(a.count_key, b.count_key);
         assert_eq!(a.line_base, b.line_base);
@@ -116,9 +107,8 @@ mod tests {
         let mut ids: Vec<i64> = a.ids.values().copied().collect();
         ids.sort();
         assert_eq!(ids, (1..=ALL.len() as i64).collect::<Vec<_>>());
-        let mut slots = a.operands.to_vec();
-        slots.sort();
-        assert_eq!(slots, vec![2, 3, 4, 5]);
+        let unique: std::collections::HashSet<i64> = a.columns.iter().copied().collect();
+        assert_eq!(unique.len(), a.columns.len());
         let field_keys = [
             a.fields.meta,
             a.fields.code,
@@ -141,13 +131,4 @@ mod tests {
         assert_eq!(ALL.len(), 64);
     }
 
-    #[test]
-    fn encode_places_operands_in_slots() {
-        let layout = Layout::new(&mut Rng::new(7));
-        let ins = Ins::new(Op::Load, vec![Arg::N(4), Arg::N(9)]);
-        let encoded = layout.encode(&ins);
-        assert_eq!(encoded[0], (1, Arg::N(layout.ids[&Op::Load])));
-        assert_eq!(encoded[1], (layout.operands[0], Arg::N(4)));
-        assert_eq!(encoded[2], (layout.operands[1], Arg::N(9)));
-    }
 }
