@@ -138,13 +138,10 @@ impl<'a> Service<'a> {
     fn gen_code(&mut self) -> String {
         let mut lines = vec![
             "local floor = math.floor",
-            "local random = math.random",
-            "local remove = table.remove",
             "local char = string.char",
             "local state_45 = 0",
             "local state_8 = 2",
-            "local charmap = {}",
-            "local nums = {}",
+            "local charmap = setmetatable({}, { __index = function(t, k) local v = string.char(k - 1); t[k] = v; return v end })",
         ];
         self.rng.shuffle(&mut lines);
         let mut code = String::from("do\n");
@@ -161,17 +158,7 @@ impl<'a> Service<'a> {
     }
 }
 
-const DECRYPT_TEMPLATE: &str = r#"for i = 1, 256 do
-	nums[i] = i;
-end
-
-repeat
-	local idx = random(1, #nums);
-	local n = remove(nums, idx);
-	charmap[n] = char(n - 1);
-until #nums == 0;
-
-local prev_values = {}
+const DECRYPT_TEMPLATE: &str = r#"local prev_values = {}
 local function get_next_pseudo_random_byte()
 	if #prev_values == 0 then
 		state_45 = (state_45 * MUL45 + ADD45) % 35184372088832
@@ -206,14 +193,14 @@ function DECRYPT(str, seed)
 		state_45 = seed % 35184372088832
 		state_8 = seed % 255 + 2
 		local len = #str;
-		realStringsLocal[seed] = "";
+		local out = {};
 		local prevVal = SECRET8;
-		local s = "";
+		local byte = string.byte;
 		for i=1, len, 1 do
-			prevVal = (string.byte(str, i) + get_next_pseudo_random_byte() + prevVal) % 256
-			s = s .. chars[prevVal + 1];
+			prevVal = (byte(str, i) + get_next_pseudo_random_byte() + prevVal) % 256
+			out[i] = chars[prevVal + 1];
 		end
-		realStringsLocal[seed] = s;
+		realStringsLocal[seed] = table.concat(out);
 	end
 	return seed;
 end

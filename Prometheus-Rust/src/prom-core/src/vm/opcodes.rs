@@ -51,6 +51,7 @@ pub enum Op {
     Len,
     ForPrep,
     ForCheck,
+    ForNext,
     ClearS,
     Call0,
     Call1,
@@ -64,9 +65,11 @@ pub enum Op {
     Return1,
     Return2,
     Return3,
+    IterNext,
+    AddSub,
 }
 
-pub const NAMES: [&str; 61] = [
+pub const NAMES: [&str; 64] = [
     "LOAD",
     "NIL",
     "MOVE",
@@ -115,6 +118,7 @@ pub const NAMES: [&str; 61] = [
     "LEN",
     "FORPREP",
     "FORCHECK",
+    "FORNEXT",
     "CLEARS",
     "CALL0",
     "CALL1",
@@ -128,9 +132,11 @@ pub const NAMES: [&str; 61] = [
     "RETURN1",
     "RETURN2",
     "RETURN3",
+    "ITERNEXT",
+    "ADDSUB",
 ];
 
-pub const ALL: [Op; 61] = [
+pub const ALL: [Op; 64] = [
     Op::Load,
     Op::Nil,
     Op::Move,
@@ -179,6 +185,7 @@ pub const ALL: [Op; 61] = [
     Op::Len,
     Op::ForPrep,
     Op::ForCheck,
+    Op::ForNext,
     Op::ClearS,
     Op::Call0,
     Op::Call1,
@@ -192,6 +199,8 @@ pub const ALL: [Op; 61] = [
     Op::Return1,
     Op::Return2,
     Op::Return3,
+    Op::IterNext,
+    Op::AddSub,
 ];
 
 pub fn name(op: Op) -> &'static str {

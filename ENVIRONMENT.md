@@ -593,10 +593,13 @@ P[meta] = nil         -- 元数据用完即删
 | 预设 | 上一版 | 现在 |
 |---|---:|---:|
 | Minify | 323 B | 323 B（无 VM） |
-| Cff / Vmify | 19,207 B | 20,033 B |
-| Weak | 24,332 B | 24,495 B |
-| Medium | 41,799 B | 43,213 B（Luau 44,115 B） |
-| Strong | 48,917 B | 50,662 B |
+| Cff / Vmify | 19,207 B | 22,197 B |
+| Weak | 24,332 B | 26,592 B |
+| Medium | 41,799 B | 44,377 B（Luau 44,754 B） |
+| Strong | 48,917 B | 44,245 B |
+
+> 小样例这五行的「现在」列已按**合并上游 V1.1 之后**的版本重新测量（见 §16）；
+> 上表 12.6 KB 大样例的数字是合并前的量级参考（样例本体不在仓库里）。
 
 启动（12.6 KB 脚本的 Vmify 产物，Lua 5.1 整份执行）：
 **22.8 ms（无加密）→ 18.7 ms（线性掩码）→ 20.6 ms（非线性链式）**，
@@ -694,9 +697,13 @@ Luraph 版式做的：Ascii85 载荷不是 `local A=[[…]]` 这样的独立变�
 
 | 产物 | 未压缩 | `Medium` | `Packed` |
 |------|-------|---------|---------|
-| examples/medium（Lua51） | 246 B | 43,213 B | **22,410 B**（-48%） |
-| examples/medium（Luau） | 246 B | 44,115 B | **22,665 B**（-48%） |
+| examples/medium（Lua51） | 246 B | 44,377 B | **21,800 B**（-51%） |
+| examples/medium（Luau） | 246 B | 44,754 B | **21,995 B**（-51%） |
 | 12.6 KB 大样例 | 12,556 B | 177,434 B | **115,955 B**（-35%） |
+
+> examples/medium 两行按当前版本（已合并上游 V1.1）重新生成；「12.6 KB 大样例」两列是合并前的
+> 测量值（样例本体不在仓库里），只能作为量级参考 —— 大样例的 Lua 骨架更大，Pack 的压缩率
+> 通常比小样例更高。
 
 启动耗时（min/7 次，整份执行）：
 
@@ -756,6 +763,64 @@ leakD-rs --preset Packed --seed 42 --nocolors --Lua51 --out out.lua in.lua
 
 * **它不是加密**：没有密钥，谁都能解。它只让 `strings`/`grep` 失效、让体积变小；
 * 压缩率被自己限制住了：VM 字节码在产物里是 base64/hex 密文（熵接近满），
-  LZMA 压不动，能压的只有 Lua 骨架和常量数组 —— 所以 48%/35% 已经是这类内容的上限；
+  LZMA 压不动，能压的只有 Lua 骨架和常量数组 —— 所以大致压到一半（本目录样例 -51%）已经是这类内容的上限；
 * 想再降体积，得先把密文改成二进制存放（去掉 base64 的 33% 膨胀），那是另一件事；
 * Roblox 沙箱默认禁用 `loadstring`，这层在那种环境下会失效（本项目的验证目标是 Lua 5.1 与 Luau CLI）。
+
+## 16. 合并上游 V1.1（`prostone4/Prometheus-Rust` @ `11ed09f`）
+
+上游在 V1.1 里重写了 VM 的解释器与优化器，这里把它的改动整体合并进来，
+**本地已有的步骤和能力一个都没有删**，只在原有基础上做加法。
+
+### 16.1 直接采用上游版本（本地原本与 V1.0 逐字节相同）
+
+`vm/opcodes.rs`、`vm/compiler.rs`、`vm/calls.rs`、`vm/expressions.rs`、
+`vm/expressions_tables.rs`、`vm/statements.rs`、`vm/runtime_calls.rs`、
+`vm/runtime_dispatch.rs`、`vm/optimize.rs`、`steps/encrypt_strings.rs`。
+
+带来的东西：
+
+* 操作码 61 → **64**：新增 `ForNext`（数值 `for` 的步进/回跳合成一条）、
+  `IterNext`（泛型 `for` 的一次迭代）、`AddSub`；
+* `optimize.rs` 全量重写（可达性、副作用危险点、`Clear` 合并），指令数明显下降；
+* `emit.rs` 新增 `collect_weights`：按回跳深度给每个操作码算权重，
+  分派树按权重做最优二叉搜索树（热的 opcode 判断更少）；
+* 栈帧从命名字段改成**下标数组** `f[1..5]`（`env / fn / proto / line / native 深度`），
+  `env` 改成惰性取（`nativeGetfenv`）；
+* `EncryptStrings` 新增 `HoistVmStrings`：把 VM 运行期用到的字符串常量也拉进加密池
+  （`Strong` 预设已打开），解密器改用 `setmetatable` 惰性建字符表 + `table.concat`；
+* `NumbersToExpressions` 的改进也一并合入：科学计数法取**能精确回读的最短精度**、
+  加减/取模的随机量从 `2^20`/`2^24` 缩到 `999`、并且**跳过 VM 运行期子树**
+  （原来会把运行期里的数字也改写，白涨体积还增加出错面）。
+
+### 16.2 手工合并（两边都改过的文件）
+
+| 文件 | 保留本地 | 采用上游 |
+|---|---|---|
+| `vm/layout.rs` | `meta`/`alpha` 字段、`count_key` 负值 | 新增 `line_base`（`ALL.len()+1`）与对应断言 |
+| `vm/data.rs` | **V2 指令流加密**（7 字段定宽打包、`groups` 分组、`ALPHA` 换表 base64、`lines` 表） | captures/params 改扁平表（正数 = 局部、负数 = upvalue） |
+| `vm/emit.rs` | `data::rebuild(&layout)` | `collect_weights` / `opcode_weights`、`runtime::build(..., &weights)` |
+| `vm/runtime.rs` | `__Prometheus0x5b_line_state` / `__Prometheus0x5b_map_error` 改名、`chunkSource` 提前到模板顶部 | 数组式栈帧、惰性 `env`、按权重分派 |
+| `steps/mod.rs` | `Pack` 步骤注册 | Cff 分派生成简化 |
+| `presets.rs` | 全部自定义预设与参数 | `Strong` 的 `EncryptStrings` 打开 `HoistVmStrings` |
+
+两处必须对齐、否则会静默出错的地方：
+
+* **操作码基数**：V2 打包里首个字段是 `ids[op]-1`，操作码涨到 64 后基数要从 `62` 提到
+  `ALL.len()+1`，否则产出的字节码就是乱码（不会报编译错，只在运行时炸）；
+* **行号来源**：上游把行号折叠进第 1 个操作数的负值（`-(v + line_base*line)`），
+  我们的编码把行号单独放在 `layout.fields.iline` 字段里，所以运行时在 `loop` 里
+  每步读一次 `I[iline]` 刷新 `lineState`：语义与上游一致，错误行号不会退化成 1。
+
+### 16.3 合并后的验证
+
+* `cargo build --release --offline`：零 warning；
+* `cargo test -p prom-core`：31 passed，仍只有既有的 `num::g_format_basics` 失败（与合并前一致）；
+* `verify.sh`（Minify/Weak/Cff/Vmify/Medium/Strong × 4 fixtures × Lua 5.1/Luau）：**48/48**；
+* `PRESETS=Packed verify.sh`：**8/8**；
+* `examples/medium`（seed 42）：Medium 44,377 B（Luau 44,754 B）、Packed 21,800 B（Luau 21,995 B），
+  两个解释器输出都是 `deobf baby ez`。
+
+体积的净效果：VM 运行期因为新指令和权重分派变大（`Cff`/`Vmify`/`Medium` 各涨约 2–3 KB），
+但 `Pack` 之后反而更小（21,800 B，-51%），`Strong` 也从 50,662 B 降到 44,245 B
+（主要是 `NumbersToExpressions` 的精度/随机量改进加上 `HoistVmStrings` 的压缩收益）。

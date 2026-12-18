@@ -31,6 +31,9 @@ pub struct Layout {
     pub operands: [usize; 4],
     pub fields: Fields,
     pub count_key: i64,
+    /// First line number that can be folded into an operand (kept in sync with
+    /// upstream V1.1, which stores `-(v + line_base * line)` in slot 1).
+    pub line_base: i64,
     // keyed digit alphabet for the packed code text
     pub alpha: String,
 }
@@ -71,11 +74,13 @@ impl Layout {
         let alpha = String::from_utf8(symbols).unwrap();
         // counted tuples also contain positive array indices, keep metadata negative
         let count_key = -rng.range(1024, 16777215);
+        let line_base = ALL.len() as i64 + 1;
         Layout {
             ids,
             operands,
             fields,
             count_key,
+            line_base,
             alpha,
         }
     }
@@ -106,6 +111,8 @@ mod tests {
         assert_eq!(a.operands, b.operands);
         assert_eq!(a.fields, b.fields);
         assert_eq!(a.count_key, b.count_key);
+        assert_eq!(a.line_base, b.line_base);
+        assert!(a.line_base > ALL.len() as i64);
         let mut ids: Vec<i64> = a.ids.values().copied().collect();
         ids.sort();
         assert_eq!(ids, (1..=ALL.len() as i64).collect::<Vec<_>>());
@@ -131,7 +138,7 @@ mod tests {
         // a different seed permutes the opcode ids differently
         let c = Layout::new(&mut Rng::new(9876));
         assert_ne!(a.ids, c.ids);
-        assert_eq!(ALL.len(), 61);
+        assert_eq!(ALL.len(), 64);
     }
 
     #[test]

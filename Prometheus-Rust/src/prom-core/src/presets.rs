@@ -106,7 +106,7 @@ pub fn get(name: &str) -> Option<Config> {
         ]),
         "Strong" => base(vec![
             sp("Vmify"),
-            sp("EncryptStrings"),
+            with(sp("EncryptStrings"), "HoistVmStrings", ConfVal::Bool(true)),
             with(sp("AntiTamper"), "UseDebug", ConfVal::Bool(false)),
             sp("Cff"),
             with(

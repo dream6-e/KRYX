@@ -25,8 +25,58 @@ fn stmts_of(ast: &Ast, id: NodeId) -> Result<Vec<NodeId>, Error> {
     }
 }
 
+fn collect_weights(proto: &super::Proto, out: &mut [u64; 65]) {
+    let count = proto.code.len();
+    let mut depth = vec![0u32; count + 1];
+    for (index, ins) in proto.code.iter().enumerate() {
+        let pc = index + 1;
+        let target = match ins.op {
+            super::Op::Jmp => ins.args.first().map(|a| a.num()),
+            super::Op::JTrue | super::Op::JFalse => ins.args.get(1).map(|a| a.num()),
+            super::Op::ForNext => ins.args.get(3).map(|a| a.num()),
+            super::Op::IterNext => match ins.args.get(3) {
+                Some(super::Arg::L(list)) => {
+                    if list.len() > 3 && list[3] > 0 {
+                        Some(list[3])
+                    } else {
+                        list.first().copied()
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(target) = target {
+            if target >= 1 && target <= pc as i64 {
+                let start = target as usize;
+                for d in &mut depth[start..=pc] {
+                    *d += 1;
+                }
+            }
+        }
+    }
+    for (index, ins) in proto.code.iter().enumerate() {
+        let d = depth[index + 1].min(6);
+        let weight = 1u64 << (d * 4);
+        let slot = ins.op as usize;
+        if slot < out.len() {
+            out[slot] = out[slot].saturating_add(weight);
+        }
+    }
+    for child in &proto.children {
+        collect_weights(child, out);
+    }
+}
+
+fn opcode_weights(proto: &super::Proto) -> [u64; 65] {
+    let mut weights = [0u64; 65];
+    collect_weights(proto, &mut weights);
+    weights
+}
+
 pub fn run(ast: &mut Ast, proto: Proto, rng: &mut Rng, version: LuaVersion) -> Result<(), Error> {
     let layout = Layout::new(rng);
+    let weights = opcode_weights(&proto);
     let (data_source, tables, root) = data::encode(&proto, &layout, rng);
     let initializer = format!("rebuild({},{},{})", data_source, tables, root);
     let chunk = ast
@@ -40,11 +90,8 @@ pub fn run(ast: &mut Ast, proto: Proto, rng: &mut Rng, version: LuaVersion) -> R
                 .to_string()
         })
         .unwrap_or_else(|| "?".to_string());
-    let runtime_source = runtime::build(&layout, version, &chunk, ast.host_wrapper).replacen(
-        "__PROTOTYPES__",
-        &initializer,
-        1,
-    );
+    let runtime_source = runtime::build(&layout, version, &chunk, ast.host_wrapper, &weights)
+        .replacen("__PROTOTYPES__", &initializer, 1);
     let source = format!("{}{}", data::rebuild(&layout), runtime_source);
     let bytes = source.as_bytes().to_vec();
     let src = ast.source_internal("VM", bytes.clone());

@@ -35,15 +35,27 @@ fn return_op(count: usize) -> Op {
 }
 
 impl<'a> Compiler<'a> {
-    fn release_call(&mut self, registers: &[u32], tuple: u32, function: u32, fixed: bool) {
+    fn release_call(
+        &mut self,
+        registers: &[u32],
+        owned: &[bool],
+        tuple: u32,
+        function: u32,
+        function_owned: bool,
+        fixed: bool,
+    ) {
         if fixed {
-            for reg in registers {
-                self.free(*reg);
+            for (reg, is_owned) in registers.iter().zip(owned.iter()) {
+                if *is_owned {
+                    self.free(*reg);
+                }
             }
         } else {
             self.free(tuple);
         }
-        self.free(function);
+        if function_owned {
+            self.free(function);
+        }
     }
 
     pub(crate) fn call(&mut self, node: NodeId, count: i64, tail: bool) -> Result<Vec<u32>, Error> {
@@ -55,27 +67,44 @@ impl<'a> Compiler<'a> {
             | Kind::PassSelfCallStmt { base, name, args } => (true, base, name, args),
             _ => return Err(Error::General("vm: not a call node".into())),
         };
+        let arity = args.len() + if pass_self { 1 } else { 0 };
+        let last_expandable = args.last().map(|a| self.expandable(*a)).unwrap_or(false);
+        let fixed = arity <= 3 && !last_expandable;
         let mut prefix: Vec<u32> = Vec::new();
+        let mut owned_prefix: Vec<bool> = Vec::new();
         let function;
+        let function_owned;
         if pass_self {
-            let object = self.expression(base, 1)?[0];
+            let (object, object_owned) = if fixed {
+                let (reg, owned) = self.eval_operand(base)?;
+                (reg, owned)
+            } else {
+                (self.expression(base, 1)?[0], true)
+            };
             let key = self.load(Some(KConst::Str(name.into_bytes())));
             function = self.alloc();
+            function_owned = true;
             self.emit(Op::GetTable, &[n(function), n(object), n(key)]);
             self.emit(Op::CheckMethod, &[n(function), n(object), n(key)]);
             self.free(key);
             prefix.push(object);
+            owned_prefix.push(object_owned);
+        } else if fixed {
+            let (reg, owned) = self.eval_operand(base)?;
+            function = reg;
+            function_owned = owned;
         } else {
             function = self.expression(base, 1)?[0];
+            function_owned = true;
         }
-        let arity = args.len() + prefix.len();
-        let last_expandable = args.last().map(|a| self.expandable(*a)).unwrap_or(false);
-        let fixed = arity <= 3 && !last_expandable;
         let mut registers = prefix.clone();
+        let mut owned = owned_prefix;
         let mut tuple = 0u32;
         if fixed {
             for argument in &args {
-                registers.push(self.expression(*argument, 1)?[0]);
+                let (reg, is_owned) = self.eval_operand(*argument)?;
+                registers.push(reg);
+                owned.push(is_owned);
             }
         } else {
             tuple = self.pack_list(&args, &prefix)?;
@@ -86,7 +115,7 @@ impl<'a> Compiler<'a> {
             } else {
                 self.emit(Op::TailCall, &[n(function), n(tuple)]);
             }
-            self.release_call(&registers, tuple, function, fixed);
+            self.release_call(&registers, &owned, tuple, function, function_owned, fixed);
             return Ok(Vec::new());
         }
         let mode: i64 = if count == 0 {
@@ -97,6 +126,17 @@ impl<'a> Compiler<'a> {
             -1
         };
         let result = if count != 0 { self.alloc() } else { 0 };
+        if result != 0 {
+            debug_assert!(result != function, "call result aliases function");
+            if fixed {
+                debug_assert!(
+                    !registers.contains(&result),
+                    "call result aliases an argument"
+                );
+            } else {
+                debug_assert!(result != tuple, "call result aliases the argument tuple");
+            }
+        }
         if fixed {
             self.emit(
                 call_op(arity),
@@ -105,7 +145,7 @@ impl<'a> Compiler<'a> {
         } else {
             self.emit(Op::Call, &[n(result), n(function), n(tuple), n(mode)]);
         }
-        self.release_call(&registers, tuple, function, fixed);
+        self.release_call(&registers, &owned, tuple, function, function_owned, fixed);
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -130,11 +170,19 @@ impl<'a> Compiler<'a> {
         if expressions.len() > 3 || last_expandable {
             return Ok(false);
         }
-        let registers = self.list(expressions, Some(expressions.len()))?;
+        let mut registers = Vec::new();
+        let mut owned = Vec::new();
+        for expression in expressions {
+            let (reg, is_owned) = self.eval_operand(*expression)?;
+            registers.push(reg);
+            owned.push(is_owned);
+        }
         let args: Vec<Arg> = registers.iter().map(|r| n(*r)).collect();
         self.emit(return_op(registers.len()), &args);
-        for reg in registers {
-            self.free(reg);
+        for (reg, is_owned) in registers.into_iter().zip(owned) {
+            if is_owned {
+                self.free(reg);
+            }
         }
         Ok(true)
     }

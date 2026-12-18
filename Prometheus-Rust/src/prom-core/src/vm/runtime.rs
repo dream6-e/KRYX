@@ -9,6 +9,7 @@ use super::runtime_dispatch;
 const TEMPLATE: &str = r##"return (function(prototypes, ...)
 local nativeGetfenv, nativeSetfenv = getfenv, setfenv
 local nativeUnpack = unpack or table.unpack
+local nativeNext = next
 local nativeTonumber, nativeError = tonumber, error
 local nativeSelect, nativeIpairs = select, ipairs
 local nativePcall, nativeXpcall = pcall, xpcall
@@ -34,6 +35,7 @@ local stacks = setmetatable({}, { __mode = "k" })
 local rootEnv = nativeGetfenv and nativeGetfenv(1) or _ENV or _G
 local chunkSource = (nativeDebugInfo and nativeDebugInfo(1, "s")) or "__CHUNK_SOURCE__"
 __Prometheus0x5b_line_state = { line = 1 }
+local lineState = __Prometheus0x5b_line_state
 __Prometheus0x5b_map_error = function(e)
     if type(e) ~= "string" then
         return e
@@ -42,7 +44,7 @@ __Prometheus0x5b_map_error = function(e)
     if text == e then
         return e
     end
-    return chunkSource .. ":" .. __Prometheus0x5b_line_state.line .. "(" .. tostring(__Prometheus0x5b_line_state.dbg) .. "): " .. text
+    return chunkSource .. ":" .. lineState.line .. "(" .. tostring(lineState.dbg) .. "): " .. text
 end
 
 local function badop(v)
@@ -79,7 +81,10 @@ local function envAt(st, level)
     end
     local f = frameAt(st, level)
     if f then
-        return f.env
+        if not f[1] and nativeGetfenv and f[2] then
+            f[1] = nativeGetfenv(f[2])
+        end
+        return f[1]
     end
     if nativeGetfenv then
         return nativeGetfenv(level + 1)
@@ -114,7 +119,7 @@ local function vgetfenv(target)
     local st = stack()
     local level = nativeTonumber(target) or 1
     local f = frameAt(st, 1)
-    local depth = f and f.native or 0
+    local depth = f and f[5] or 0
     if depth == 0 and st.n > 0 and level > st.n then
         return nativeError("invalid argument #1 to 'getfenv' (invalid level)", 2)
     end
@@ -124,7 +129,10 @@ local function vgetfenv(target)
         end
         local vf = frameAt(st, level - depth)
         if vf then
-            return vf.env
+            if not vf[1] and nativeGetfenv and vf[2] then
+                vf[1] = nativeGetfenv(vf[2])
+            end
+            return vf[1]
         end
         return nativeGetfenv(level + 1)
     end
@@ -135,7 +143,7 @@ local function vsetfenv(target, env)
     local st = stack()
     if type(target) == "number" then
         local top = frameAt(st, 1)
-        local depth = top and top.native or 0
+        local depth = top and top[5] or 0
         if depth > 0 then
             if target <= depth then
                 return nativeSetfenv(target + 1, env)
@@ -148,11 +156,11 @@ local function vsetfenv(target, env)
         end
         local f = frameAt(st, target)
         if f then
-            f.env = env
-            if nativeSetfenv and f.fn then
-                nativeSetfenv(f.fn, env)
+            f[1] = env
+            if nativeSetfenv and f[2] then
+                nativeSetfenv(f[2], env)
             end
-            return f.fn
+            return f[2]
         end
         if nativeSetfenv then
             return nativeSetfenv(target + 1, env)
@@ -166,8 +174,8 @@ local function vsetfenv(target, env)
         nativeSetfenv(target, env)
     end
     for i = 1, st.n do
-        if st[i].fn == target then
-            st[i].env = env
+        if st[i][2] == target then
+            st[i][1] = env
         end
     end
     return target
@@ -187,7 +195,7 @@ local function verror(msg, level)
     end
     local st = stack()
     local f = frameAt(st, 1)
-    local depth = f and f.native or 0
+    local depth = f and f[5] or 0
     local lv = nativeTonumber(level) or 1
     if lv == 0 then
         return nativeError(msg, 0)
@@ -197,7 +205,7 @@ local function verror(msg, level)
     end
     local target = frameAt(st, lv)
     if target then
-        local line = target.line or (target.proto and target.proto[__FIELD_line__]) or 0
+        local line = target[4] or (target[3] and target[3][__FIELD_line__]) or 0
         return nativeError((chunkSource or "?") .. ":" .. line .. ": " .. msg, 0)
     end
     return nativeError(msg, lv)
@@ -214,7 +222,7 @@ local function vassert(...)
     end
     local st = stack()
     local f = frameAt(st, 1)
-    local line = f and f.line or 0
+    local line = f and f[4] or 0
     local msg = n > 1 and nativeSelect(2, ...) or "assertion failed!"
     if type(msg) == "string" then
         return nativeError((chunkSource or "?") .. ":" .. line .. ": " .. msg, 0)
@@ -294,7 +302,7 @@ local function vinfo(target, a, b)
             local empty = {}
             return nativeUnpack(empty, 1, #options)
         end
-        local p = f.proto
+        local p = f[3]
         local r = {}
         for i = 1, #options do
             local c = options:sub(i, i)
@@ -303,9 +311,9 @@ local function vinfo(target, a, b)
             elseif c == "s" then
                 r[i] = chunkSource
             elseif c == "l" then
-                r[i] = f.line or (p and p[__FIELD_line__]) or -1
+                r[i] = f[4] or (p and p[__FIELD_line__]) or -1
             elseif c == "f" then
-                r[i] = f.fn
+                r[i] = f[2]
             elseif c == "a" then
                 r[i] = p and #(p[__FIELD_params__] or {}) or 0
                 r[i + 1] = p and p[__FIELD_vararg__] or false
@@ -329,7 +337,7 @@ local function vinfo(target, a, b)
     local fn
     if type(target) == "number" then
         local top = frameAt(st, 1)
-        local depth = top and top.native or 0
+        local depth = top and top[5] or 0
         if depth > 0 then
             if target <= depth then
                 return nativeDebugInfo(target + 1, options)
@@ -373,18 +381,18 @@ local function vinfo(target, a, b)
             end
             return nativeDebugInfo(target + 1, options)
         end
-        fn = frame.fn
+        fn = frame[2]
     else
         if not fnProto[target] then
             return nativeDebugInfo(target, options)
         end
         fn = target
-        frame = { fn = target, proto = fnProto[target] }
+        frame = { [2] = target, [3] = fnProto[target] }
     end
     if type(options) ~= "string" then
         return nativeDebugInfo(target, options)
     end
-    local p = frame and frame.proto
+    local p = frame and frame[3]
     local r = {}
     for i = 1, #options do
         local c = options:sub(i, i)
@@ -393,7 +401,7 @@ local function vinfo(target, a, b)
         elseif c == "s" then
             r[i] = chunkSource
         elseif c == "l" then
-            r[i] = (frame and frame.line) or (p and p[__FIELD_line__]) or -1
+            r[i] = (frame and frame[4]) or (p and p[__FIELD_line__]) or -1
         elseif c == "f" then
             r[i] = fn
         elseif c == "a" then
@@ -434,9 +442,9 @@ local function vtraceback(...)
     for i = first, 1, -1 do
         local f = st[i]
         if f then
-            local p = f.proto
+            local p = f[3]
             local name = p and p[__FIELD_name__] or ""
-            local line = f.line or (p and p[__FIELD_line__]) or 0
+            local line = f[4] or (p and p[__FIELD_line__]) or 0
             local entry = (chunkSource or "?") .. ":" .. line
             if name ~= "" then
                 entry = entry .. " function " .. name
@@ -475,58 +483,75 @@ vmHelpers[S.debug.getinfo] = true
 
 local make
 
-local function loop(P, U, F, R, V)
+local function loop(P, U, F, R, V, st, base)
     local code, K = P[__FIELD_code__], P[__FIELD_constants__]
     local pc = 1
     local I, opcode, a, b, c, d, x, y, z
+    local line = F[4]
     while true do
         I = code[pc]
         pc = pc + 1
         opcode = I[1]
-        x = I[__FIELD_iline__]
-        if x and x ~= 0 and x ~= F.line then
-            F.line = x
-            __Prometheus0x5b_line_state.line = x
+        local ln = I[__FIELD_iline__]
+        if ln and ln ~= line then
+            line = ln
+            F[4] = ln
+            lineState.line = ln
         end
-        __FETCH_OPERANDS__
+        a = I[__FETCH_A__]
+        if opcode < 0 then
+            opcode = -opcode
+            y = opcode % __LINE_BASE__
+            x = (opcode - y) / __LINE_BASE__
+            opcode = y
+            if x ~= line then
+                line = x
+                F[4] = x
+                lineState.line = x
+            end
+        end
         __DISPATCH__
     end
 end
 
 bindParams = function(P, ...)
+    local params = P[__FIELD_params__]
+    local n = params and #params or 0
     local R
-    local params = P[__FIELD_params__] or {}
     local V
-    if not P[__FIELD_vararg__] and #params <= 3 then
+    if not P[__FIELD_vararg__] and n <= 3 then
         R = nativeCreate and nativeCreate(P[__FIELD_maxRegister__] or 0) or {}
-        local argc = nativeSelect("#", ...)
-        for i = 1, #params do
-            local param = params[i]
-            local value
-            if i <= argc then value = nativeSelect(i, ...) end
-            if param[2] then
-                R[param[1]] = { value }
-            else
-                R[param[1]] = value
-            end
+        if n == 0 then
+            return R
+        end
+        local p1, p2, p3 = ...
+        local param = params[1]
+        if param < 0 then R[-param] = { p1 } else R[param] = p1 end
+        if n >= 2 then
+            local param = params[2]
+            if param < 0 then R[-param] = { p2 } else R[param] = p2 end
+        end
+        if n == 3 then
+            local param = params[3]
+            if param < 0 then R[-param] = { p3 } else R[param] = p3 end
         end
     else
         local incoming = pack(...)
         R = nativeCreate and nativeCreate(P[__FIELD_maxRegister__] or 0) or {}
-        for i = 1, #params do
+        for i = 1, n do
             local param = params[i]
             local value = incoming[i]
-            if param[2] then
-                R[param[1]] = { value }
+            if param < 0 then
+                R[-param] = { value }
             else
-                R[param[1]] = value
+                R[param] = value
             end
         end
         V = { [__COUNT_KEY__] = 0 }
         if P[__FIELD_vararg__] then
-            local first = #params + 1
-            if incoming[__COUNT_KEY__] > #params then
-                V[__COUNT_KEY__] = incoming[__COUNT_KEY__] - #params
+            local first = n + 1
+            if incoming[__COUNT_KEY__] > n then
+                V[__COUNT_KEY__] = incoming[__COUNT_KEY__] - n
             end
             for i = 1, V[__COUNT_KEY__] do
                 V[i] = incoming[first + i - 1]
@@ -548,23 +573,18 @@ make = function(P, U, inheritedEnv)
                 F = {}
                 st[base + 1] = F
             end
-            F.env = nativeGetfenv(1)
-            F.fn = wrapper
-            F.proto = P
-            F.line = nil
-            F.native = nil
+            F[1] = false
+            F[2] = wrapper
+            F[3] = P
+            F[4] = nil
+            F[5] = nil
             st.n = base + 1
             local R, V = bindParams(P, ...)
-            local r = pack(loop(P, U, F, R, V))
-            F.env = nil
-            F.fn = nil
-            F.proto = nil
-            F.line = nil
-            F.native = nil
-            st.n = base
-            return nativeUnpack(r, 1, r[__COUNT_KEY__])
+            return loop(P, U, F, R, V, st, base)
         end
-        nativeSetfenv(wrapper, inheritedEnv)
+        if inheritedEnv ~= rootEnv then
+            nativeSetfenv(wrapper, inheritedEnv)
+        end
     else
         wrapper = function(...)
             local st = stack()
@@ -574,21 +594,14 @@ make = function(P, U, inheritedEnv)
                 F = {}
                 st[base + 1] = F
             end
-            F.env = inheritedEnv
-            F.fn = wrapper
-            F.proto = P
-            F.line = nil
-            F.native = nil
+            F[1] = inheritedEnv
+            F[2] = wrapper
+            F[3] = P
+            F[4] = nil
+            F[5] = nil
             st.n = base + 1
             local R, V = bindParams(P, ...)
-            local r = pack(loop(P, U, F, R, V))
-            F.env = nil
-            F.fn = nil
-            F.proto = nil
-            F.line = nil
-            F.native = nil
-            st.n = base
-            return nativeUnpack(r, 1, r[__COUNT_KEY__])
+            return loop(P, U, F, R, V, st, base)
         end
     end
     fnProto[wrapper] = P
@@ -601,13 +614,14 @@ __ENTRY__
 end)(__PROTOTYPES__, ...)
 "##;
 
-pub fn build(layout: &Layout, version: LuaVersion, chunk: &str, host_wrapper: bool) -> String {
-    let ops = layout.operands;
-    let fetch = format!(
-        "a, b, c, d = I[{}], I[{}], I[{}], I[{}]",
-        ops[0], ops[1], ops[2], ops[3]
-    );
-    let dispatch = runtime_dispatch::build(layout, version);
+pub fn build(
+    layout: &Layout,
+    version: LuaVersion,
+    chunk: &str,
+    host_wrapper: bool,
+    weights: &[u64; 65],
+) -> String {
+    let dispatch = runtime_dispatch::build(layout, version, weights);
     let mut source = TEMPLATE.to_string();
     if host_wrapper {
         source = source.replacen(
@@ -622,7 +636,7 @@ pub fn build(layout: &Layout, version: LuaVersion, chunk: &str, host_wrapper: bo
         );
     }
     source = source
-        .replace("__FETCH_OPERANDS__", &fetch)
+        .replace("__FETCH_A__", &layout.operands[0].to_string())
         .replace("__DISPATCH__", &dispatch);
     let fields = layout.fields;
     source = source
@@ -640,5 +654,6 @@ pub fn build(layout: &Layout, version: LuaVersion, chunk: &str, host_wrapper: bo
     source
         .replace("__ENTRY__", entry)
         .replace("__CHUNK_SOURCE__", &crate::lex::escape(chunk.as_bytes()))
+        .replace("__LINE_BASE__", &layout.line_base.to_string())
         .replace("__COUNT_KEY__", &layout.count_key.to_string())
 }

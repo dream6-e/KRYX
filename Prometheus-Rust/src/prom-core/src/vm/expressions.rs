@@ -8,7 +8,7 @@ use super::compiler::Compiler;
 use super::opcodes::Op;
 use super::{n, KConst};
 
-fn bin_op(kind: &Kind) -> Option<Op> {
+pub(crate) fn bin_op(kind: &Kind) -> Option<Op> {
     Some(match kind {
         Kind::Add { .. } => Op::Add,
         Kind::Sub { .. } => Op::Sub,
@@ -28,7 +28,7 @@ fn bin_op(kind: &Kind) -> Option<Op> {
     })
 }
 
-fn un_op(kind: &Kind) -> Option<Op> {
+pub(crate) fn un_op(kind: &Kind) -> Option<Op> {
     Some(match kind {
         Kind::Not { .. } => Op::Not,
         Kind::Negate { .. } => Op::Neg,
@@ -37,7 +37,7 @@ fn un_op(kind: &Kind) -> Option<Op> {
     })
 }
 
-fn number_value(value: &Num) -> Result<f64, Error> {
+pub(crate) fn number_value(value: &Num) -> Result<f64, Error> {
     match value {
         Num::F(v) => Ok(*v),
         Num::Raw(raw) => {
@@ -226,12 +226,16 @@ impl<'a> Compiler<'a> {
                         }
                     }
                 }
-                let base = self.expression(base, 1)?[0];
-                let key = self.expression(index, 1)?[0];
+                let (base, base_tmp) = self.eval_operand(base)?;
+                let (key, key_tmp) = self.eval_operand(index)?;
                 let result = self.alloc();
                 self.emit(Op::GetTable, &[n(result), n(base), n(key)]);
-                self.free(key);
-                self.free(base);
+                if key_tmp {
+                    self.free(key);
+                }
+                if base_tmp {
+                    self.free(base);
+                }
                 Ok(result)
             }
             Kind::And { lhs, rhs } | Kind::Or { lhs, rhs } => {
@@ -297,19 +301,25 @@ impl<'a> Compiler<'a> {
             _ => {
                 if let Some(op) = bin {
                     let (lhs, rhs) = bin_ids.unwrap();
-                    let left = self.expression(lhs, 1)?[0];
-                    let right = self.expression(rhs, 1)?[0];
+                    let (left, left_tmp) = self.eval_operand(lhs)?;
+                    let (right, right_tmp) = self.eval_operand(rhs)?;
                     let result = self.alloc();
                     self.emit(op, &[n(result), n(left), n(right)]);
-                    self.free(right);
-                    self.free(left);
+                    if right_tmp {
+                        self.free(right);
+                    }
+                    if left_tmp {
+                        self.free(left);
+                    }
                     return Ok(result);
                 }
                 if let Some(op) = un {
-                    let source = self.expression(un_id.unwrap(), 1)?[0];
+                    let (source, source_tmp) = self.eval_operand(un_id.unwrap())?;
                     let result = self.alloc();
                     self.emit(op, &[n(result), n(source)]);
-                    self.free(source);
+                    if source_tmp {
+                        self.free(source);
+                    }
                     return Ok(result);
                 }
                 Err(Error::General(format!(
@@ -356,7 +366,7 @@ impl<'a> Compiler<'a> {
     }
 }
 
-fn two(kind: &Kind) -> Option<(NodeId, NodeId)> {
+pub(crate) fn two(kind: &Kind) -> Option<(NodeId, NodeId)> {
     Some(match kind {
         Kind::Add { lhs, rhs }
         | Kind::Sub { lhs, rhs }
@@ -376,7 +386,7 @@ fn two(kind: &Kind) -> Option<(NodeId, NodeId)> {
     })
 }
 
-fn one(kind: &Kind) -> Option<NodeId> {
+pub(crate) fn one(kind: &Kind) -> Option<NodeId> {
     Some(match kind {
         Kind::Not { rhs } | Kind::Negate { rhs } | Kind::Len { rhs } => *rhs,
         _ => return None,

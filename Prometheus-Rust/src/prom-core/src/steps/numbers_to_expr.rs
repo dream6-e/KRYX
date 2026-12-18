@@ -244,10 +244,18 @@ impl<'a> Gen<'a> {
                     }
                     let exp = val.abs().log10().floor();
                     let mantissa = val / 10f64.powf(exp);
-                    let text = format!("{}e{}", num::format_g(mantissa, 17), exp as i64);
-                    if num::tonumber(text.as_bytes()) != Some(val) {
-                        return ast.num(val);
+                    // shortest precision that still parses back to val
+                    let mut text = None;
+                    for prec in 1..=15 {
+                        let cand = format!("{}e{}", num::format_g(mantissa, prec), exp as i64);
+                        if num::tonumber(cand.as_bytes()) == Some(val) {
+                            text = Some(cand);
+                            break;
+                        }
                     }
+                    let Some(text) = text else {
+                        return ast.num(val);
+                    };
                     return ast.num_raw(text.into_bytes());
                 }
                 "normal" => return ast.num(val),
@@ -271,7 +279,7 @@ impl<'a> Gen<'a> {
     }
 
     fn gen_add(&mut self, ast: &mut Ast, val: f64, depth: usize) -> Option<NodeId> {
-        let val2 = self.rng.range(-(1 << 20), 1 << 20) as f64;
+        let val2 = self.rng.range(-999, 999) as f64;
         let diff = val - val2;
         if round_trip(diff) + round_trip(val2) != val {
             return None;
@@ -282,7 +290,7 @@ impl<'a> Gen<'a> {
     }
 
     fn gen_sub(&mut self, ast: &mut Ast, val: f64, depth: usize) -> Option<NodeId> {
-        let val2 = self.rng.range(-(1 << 20), 1 << 20) as f64;
+        let val2 = self.rng.range(-999, 999) as f64;
         let diff = val + val2;
         if round_trip(diff) - round_trip(val2) != val {
             return None;
@@ -293,8 +301,8 @@ impl<'a> Gen<'a> {
     }
 
     fn gen_mod(&mut self, ast: &mut Ast, val: f64, depth: usize) -> Option<NodeId> {
-        let rhs = val + self.rng.range(1, 1 << 24) as f64;
-        let mult = self.rng.range(1, 1 << 8) as f64;
+        let rhs = val + self.rng.range(1, 999) as f64;
+        let mult = self.rng.range(1, 16) as f64;
         let lhs = val + mult * rhs;
         if lua_mod(round_trip(lhs), round_trip(rhs)) != val {
             return None;
@@ -309,9 +317,17 @@ struct V<'a> {
     gen: Gen<'a>,
     threshold: f64,
     compact: bool,
+    skip: std::collections::HashSet<NodeId>,
 }
 
 impl Visitor for V<'_> {
+    fn pre(&mut self, _ast: &mut Ast, id: NodeId, _d: &mut VData) -> crate::visit::Act {
+        if self.skip.contains(&id) {
+            return crate::visit::Act::Skip;
+        }
+        crate::visit::Act::Continue
+    }
+
     fn post(&mut self, ast: &mut Ast, id: NodeId, _d: &mut VData) -> Option<Vec<NodeId>> {
         if let Kind::Number { value: Num::F(v) } = ast.node(id).kind.clone() {
             if self.gen.rng.f() <= self.threshold {
@@ -340,6 +356,10 @@ impl Step for NumbersToExpressions {
                 "Warning: Binary representation is only supported in Lua 5.2 and above!".into(),
             );
         }
+        let mut skip = std::collections::HashSet::new();
+        if let Some(rt) = ast.vm_runtime {
+            skip.extend(ast.collect(rt));
+        }
         let mut v = V {
             gen: Gen {
                 rng: ctx.rng,
@@ -351,6 +371,7 @@ impl Step for NumbersToExpressions {
             },
             threshold: self.threshold,
             compact: self.compact,
+            skip,
         };
         walk(ast, &mut v);
         Ok(None)

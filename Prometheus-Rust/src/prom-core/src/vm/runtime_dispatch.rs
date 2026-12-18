@@ -11,15 +11,20 @@ const BODIES: &[(Op, &str)] = &[
     (Op::Nil, "R[a] = nil"),
     (Op::Move, "R[a] = R[b]"),
     (Op::Clear, "R[a] = nil"),
-    (Op::Cell, "x = R[b]; R[a] = { x }"),
+    (Op::Cell, "x = R[b]
+R[a] = nil
+R[a] = { x }"),
     (Op::GetCell, "R[a] = R[b][1]"),
     (Op::SetCell, "R[a][1] = R[b]"),
     (Op::GetUp, "R[a] = U[b][1]"),
     (Op::SetUp, "U[a][1] = R[b]"),
-    (Op::Global, "R[a] = F.env[K[b]]"),
+    (Op::Global, "if nativeGetfenv and not F[1] then F[1] = nativeGetfenv(F[2]) end
+R[a] = nil
+R[a] = F[1][K[b]]"),
     (
         Op::GlobalV,
-        "x = F.env[K[b]]
+        "if nativeGetfenv and not F[1] then F[1] = nativeGetfenv(F[2]) end
+x = F[1][K[b]]
 if x == nativeGetfenv then x = S.getfenv
 elseif x == nativeSetfenv then x = S.setfenv
 elseif x == nativeLoadstring then x = S.loadstring
@@ -31,7 +36,8 @@ elseif x == nativeAssert then x = S.assert
 end
 R[a] = x",
     ),
-    (Op::SetGlobal, "F.env[K[a]] = R[b]"),
+    (Op::SetGlobal, "if nativeGetfenv and not F[1] then F[1] = nativeGetfenv(F[2]) end
+F[1][K[a]] = R[b]"),
     (
         Op::IterCheck,
         "x = R[a]
@@ -40,7 +46,11 @@ if y == \"number\" or y == \"string\" or y == \"boolean\" then
     nativeError(\"attempt to iterate over a \" .. y .. \" value\", 2)
 end",
     ),
-    (Op::GetTable, "R[a] = R[b][R[c]]"),
+    (
+        Op::GetTable,
+        "if a ~= b and a ~= c then R[a] = nil end
+R[a] = R[b][R[c]]",
+    ),
     (Op::GetSort, "R[a] = S.sort"),
     (
         Op::CheckMethod,
@@ -54,12 +64,18 @@ if x == nil then
 end",
     ),
     (Op::SetTable, "R[a][R[b]] = R[c]"),
-    (Op::Table, "R[a] = {}"),
+    (Op::Table, "R[a] = nil\nR[a] = {}"),
     (
         Op::Expand,
-        "x = R[c]
-for y = 1, x[__COUNT_KEY__] do
-    R[a][b + y - 1] = x[y]
+        "if type(c) == \"table\" then
+    for y = 1, #c do
+        R[a][b + y - 1] = R[c[y]]
+    end
+else
+    x = R[c]
+    for y = 1, x[__COUNT_KEY__] do
+        R[a][b + y - 1] = x[y]
+    end
 end",
     ),
     (
@@ -83,26 +99,29 @@ R[a] = x",
     (
         Op::Return,
         "x = R[a]
+F[1] = nil; F[2] = nil; F[3] = nil; st.n = base
 return nativeUnpack(x, 1, x[__COUNT_KEY__])",
     ),
     (
         Op::Closure,
         "x = (P[__FIELD_children__] or {})[b]
+local __c = x[__FIELD_captures__]
 y = {}
-for d = 1, #(x[__FIELD_captures__] or {}) do
-    local capture = (x[__FIELD_captures__] or {})[d]
-    if capture[1] == 0 then
-        y[d] = R[capture[2]]
-    else
-        y[d] = U[capture[2]]
+if __c then
+    for d = 1, #__c do
+        local cap = __c[d]
+        if cap < 0 then y[d] = U[-cap] else y[d] = R[cap] end
     end
 end
-R[a] = make(x, y, F.env)",
+if nativeGetfenv and not F[1] then F[1] = nativeGetfenv(F[2]) end
+R[a] = make(x, y, F[1])",
     ),
     (Op::Jmp, "pc = a"),
     (Op::JFalse, "x = R[a]; R[a] = nil; if not x then pc = b end"),
     (Op::JTrue, "x = R[a]; R[a] = nil; if x then pc = b end"),
     (Op::Add, "R[a] = R[b] + R[c]"),
+    (Op::AddSub, "R[a] = R[b] + R[c]
+R[a] = R[a] - R[d]"),
     (Op::Sub, "R[a] = R[b] - R[c]"),
     (Op::Mul, "R[a] = R[b] * R[c]"),
     (Op::Div, "R[a] = R[b] / R[c]"),
@@ -141,6 +160,24 @@ else
     R[a] = R[b] >= R[c]
 end",
     ),
+    (
+        Op::ForNext,
+        "if c == 0 then
+    x = R[a] + 1
+    R[a] = x
+    if x <= R[b] then pc = d end
+else
+    x = R[a] + R[c]
+    R[a] = x
+    if x ~= x then
+    elseif R[c] ~= R[c] then
+    elseif R[c] > 0 then
+        if x <= R[b] then pc = d end
+    else
+        if x >= R[b] then pc = d end
+    end
+end",
+    ),
 ];
 
 fn static_body(op: Op, version: LuaVersion) -> Option<&'static str> {
@@ -158,10 +195,16 @@ fn indent(source: &str, prefix: &str) -> String {
     )
 }
 
-fn emit(entries: &[(i64, String)], first: usize, last: usize, depth: usize) -> String {
+fn emit_tree(
+    entries: &[(i64, String, u64)],
+    choice: &[Vec<usize>],
+    first: usize,
+    last: usize,
+    depth: usize,
+) -> String {
     let prefix = "    ".repeat(depth);
     if first == last {
-        let (id, body) = &entries[first - 1];
+        let (id, body, _) = &entries[first];
         return format!(
             "{}if opcode == {} then\n{}\n{}else\n{}    badop(opcode)\n{}end",
             prefix,
@@ -172,33 +215,203 @@ fn emit(entries: &[(i64, String)], first: usize, last: usize, depth: usize) -> S
             prefix
         );
     }
-    let middle = (first + last) / 2;
-    let split = entries[middle - 1].0;
+    let middle = choice[first][last];
+    let split = entries[middle].0;
     format!(
         "{}if opcode <= {} then\n{}\n{}else\n{}\n{}end",
         prefix,
         split,
-        emit(entries, first, middle, depth + 1),
+        emit_tree(entries, choice, first, middle, depth + 1),
         prefix,
-        emit(entries, middle + 1, last, depth + 1),
+        emit_tree(entries, choice, middle + 1, last, depth + 1),
         prefix
     )
 }
 
-pub fn build(layout: &Layout, version: LuaVersion) -> String {
-    let mut entries: Vec<(i64, String)> = Vec::new();
+fn emit(entries: &[(i64, String, u64)]) -> String {
+    let count = entries.len();
+    let mut prefix = vec![0u64; count + 1];
+    for (i, entry) in entries.iter().enumerate() {
+        prefix[i + 1] = prefix[i].saturating_add(entry.2.max(1));
+    }
+    let mut cost = vec![vec![0u64; count]; count];
+    let mut height = vec![vec![0usize; count]; count];
+    let mut choice = vec![vec![0usize; count]; count];
+    for len in 1..=count {
+        for first in 0..=count - len {
+            let last = first + len - 1;
+            let sum = prefix[last + 1] - prefix[first];
+            if first == last {
+                cost[first][last] = sum;
+                height[first][last] = 1;
+                choice[first][last] = first;
+                continue;
+            }
+            let mut best_cost = u64::MAX;
+            let mut best_height = usize::MAX;
+            let mut best_split = first;
+            for split in first..last {
+                let c = sum
+                    .saturating_add(cost[first][split])
+                    .saturating_add(cost[split + 1][last]);
+                let h = 1 + height[first][split].max(height[split + 1][last]);
+                if c < best_cost || (c == best_cost && h < best_height) {
+                    best_cost = c;
+                    best_height = h;
+                    best_split = split;
+                }
+            }
+            cost[first][last] = best_cost;
+            height[first][last] = best_height;
+            choice[first][last] = best_split;
+        }
+    }
+    emit_tree(entries, &choice, 0, count - 1, 0)
+}
+
+// opcodes that can raise an error or run user code need the exact line state
+pub fn line_sensitive(op: Op) -> bool {
+    !matches!(
+        op,
+        Op::Load
+            | Op::Nil
+            | Op::Move
+            | Op::Clear
+            | Op::ClearS
+            | Op::Jmp
+            | Op::JTrue
+            | Op::JFalse
+            | Op::ForCheck
+            | Op::ForNext
+            | Op::Vararg
+            | Op::Table
+            | Op::GetSort
+            | Op::Return0
+            | Op::Return1
+            | Op::Return2
+            | Op::Return3
+    )
+}
+
+// operand slots read by each handler, as bits a=1, b=2, c=4, d=8
+fn operand_mask(op: Op) -> u8 {
+    match op {
+        Op::Load
+        | Op::Move
+        | Op::Cell
+        | Op::GetCell
+        | Op::SetCell
+        | Op::GetUp
+        | Op::SetUp
+        | Op::Global
+        | Op::GlobalV
+        | Op::SetGlobal
+        | Op::JFalse
+        | Op::JTrue
+        | Op::Not
+        | Op::Neg
+        | Op::Len
+        | Op::Closure
+        | Op::TailCall
+        | Op::TailCall1
+        | Op::TailCall2
+        | Op::TailCall3 => 0b0011,
+        Op::Nil
+        | Op::Clear
+        | Op::IterCheck
+        | Op::GetSort
+        | Op::Table
+        | Op::Vararg
+        | Op::Jmp
+        | Op::Return
+        | Op::ClearS
+        | Op::Return1
+        | Op::TailCall0 => 0b0001,
+        Op::GetTable
+        | Op::CheckMethod
+        | Op::SetTable
+        | Op::Expand
+        | Op::Args
+        | Op::Take
+        | Op::Add
+        | Op::Sub
+        | Op::Mul
+        | Op::Div
+        | Op::IDiv
+        | Op::Mod
+        | Op::Pow
+        | Op::Concat
+        | Op::Lt
+        | Op::Le
+        | Op::Gt
+        | Op::Ge
+        | Op::Eq
+        | Op::Ne
+        | Op::ForPrep
+        | Op::Return3 => 0b0111,
+        Op::Call
+        | Op::ForCheck
+        | Op::ForNext
+        | Op::AddSub
+        | Op::Call1
+        | Op::Call2
+        | Op::Call3
+        | Op::IterNext => 0b1111,
+        Op::Call0 => 0b1011,
+        Op::Return0 => 0,
+        Op::Return2 => 0b0011,
+    }
+}
+
+fn fetch_code(layout: &Layout, op: Op) -> String {
+    // a is fetched for every instruction in the loop; handlers fetch b, c and
+    // d only when they actually read them
+    let mask = operand_mask(op);
+    let names = ["a", "b", "c", "d"];
+    let mut used = Vec::new();
+    for (i, name) in names.iter().enumerate().take(4).skip(1) {
+        if mask & (1 << i) != 0 {
+            used.push(format!("{} = I[{}]", name, layout.operands[i]));
+        }
+    }
+    if used.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{}
+",
+            used.join("; ")
+        )
+    }
+}
+
+fn line_code(_layout: &Layout, _op: Op) -> String {
+    // Lines travel in their own per-instruction field (`layout.fields.iline`);
+    // `loop` refreshes the line state once per step, so handlers stay small.
+    String::new()
+}
+
+pub fn build(layout: &Layout, version: LuaVersion, weights: &[u64; 65]) -> String {
+    let mut entries: Vec<(i64, String, u64)> = Vec::new();
     for op in ALL {
         let body = runtime_calls::body(op)
             .or_else(|| static_body(op, version).map(|b| b.to_string()))
             .unwrap_or_else(|| {
                 panic!("Missing VM handler for opcode {}", super::opcodes::name(op))
             });
-        entries.push((layout.ids[&op], body));
+        let full = format!(
+            "{}{}{}",
+            fetch_code(layout, op),
+            line_code(layout, op),
+            body
+        );
+        let weight = weights.get(op as usize).copied().unwrap_or(1).max(1);
+        entries.push((layout.ids[&op], full, weight));
     }
-    entries.sort_by_key(|(id, _)| *id);
+    entries.sort_by_key(|(id, _, _)| *id);
     for i in 1..entries.len() {
         assert!(entries[i - 1].0 < entries[i].0, "Duplicate VM opcode ID");
     }
     assert!(!entries.is_empty(), "No VM opcodes registered");
-    emit(&entries, 1, entries.len(), 0)
+    emit(&entries)
 }

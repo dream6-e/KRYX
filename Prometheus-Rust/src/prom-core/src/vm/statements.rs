@@ -5,7 +5,7 @@ use crate::Error;
 
 use super::compiler::Compiler;
 use super::opcodes::Op;
-use super::{l, n, KConst};
+use super::{l, n, Arg, KConst};
 
 pub(crate) struct LoopRec {
     node: NodeId,
@@ -41,6 +41,9 @@ impl<'a> Compiler<'a> {
         }
         let count = self.ast.scopes[scope as usize].variables.len();
         for id in 1..=count as u32 {
+            if self.skip_clear.contains(&(scope, id)) {
+                continue;
+            }
             let local = self.local_register(scope, id);
             self.emit(Op::Clear, &[n(local)]);
         }
@@ -137,9 +140,11 @@ impl<'a> Compiler<'a> {
     fn compile_while(&mut self, node: NodeId, cond: NodeId, body: NodeId) -> Result<(), Error> {
         let record = self.loop_record(node, None);
         let check = self.position();
+        self.enter_loop();
         let condition = self.expression(cond, 1)?[0];
         let exit = self.emit(Op::JFalse, &[n(condition), n(0)]);
         self.block(body, true)?;
+        self.leave_loop();
         let continue_target = self.position();
         self.emit(Op::Jmp, &[n(check)]);
         let clear_at = self.position();
@@ -158,6 +163,7 @@ impl<'a> Compiler<'a> {
             .scope
             .ok_or_else(|| Error::General("vm: block has no scope".into()))?;
         let start = self.position();
+        self.enter_loop();
         self.block(body, false)?;
         let condition_at = self.position();
         let condition = self.expression(cond, 1)?[0];
@@ -170,6 +176,7 @@ impl<'a> Compiler<'a> {
         self.cleanup(body_scope);
         let end = self.position();
         self.finish_loop(record, end, condition_at);
+        self.leave_loop();
         Ok(())
     }
 
@@ -185,7 +192,6 @@ impl<'a> Compiler<'a> {
         let control = self.list(&[init, fin, inc], Some(3))?;
         self.emit(Op::ForPrep, &[n(control[0]), n(control[1]), n(control[2])]);
         let record = self.loop_record(node, None);
-        let check = self.position();
         let ok = self.alloc();
         self.emit(
             Op::ForCheck,
@@ -197,19 +203,33 @@ impl<'a> Compiler<'a> {
             .node(node)
             .scope
             .ok_or_else(|| Error::General("vm: for has no scope".into()))?;
-        self.init_variable(scope, id, Some(control[0]));
+        let control_value = control[0];
+        let step_one = match &self.ast.node(inc).kind {
+            Kind::Number { value } => super::expressions::number_value(value)
+                .map(|v| v == 1.0)
+                .unwrap_or(false),
+            _ => false,
+        };
+        let body_start = self.position();
+        self.enter_loop();
+        if !self.is_captured(scope, id) && !self.body_writes_local(body, scope, id) {
+            // read-only loop variable: alias the control value register
+            self.alias_local(scope, id, control_value);
+        } else {
+            self.init_variable(scope, id, Some(control_value));
+        }
         self.block(body, true)?;
+        self.leave_loop();
         let advance = self.position();
-        let next_value = self.alloc();
-        self.emit(Op::Add, &[n(next_value), n(control[0]), n(control[2])]);
-        self.emit(Op::Move, &[n(control[0]), n(next_value)]);
-        self.emit(Op::Clear, &[n(next_value)]);
-        self.emit(Op::Jmp, &[n(check)]);
+        let step_arg = if step_one { 0 } else { control[2] };
+        self.emit(
+            Op::ForNext,
+            &[n(control[0]), n(control[1]), n(step_arg), n(body_start)],
+        );
         let end = self.position();
         self.patch(exit, 2, end);
         self.finish_loop(record, end, advance);
         self.free(ok);
-        self.free(next_value);
         for reg in control {
             self.free(reg);
         }
@@ -235,35 +255,38 @@ impl<'a> Compiler<'a> {
             .node(node)
             .scope
             .ok_or_else(|| Error::General("vm: for has no scope".into()))?;
-        // two loop variables: take the iterator results straight into a
-        // register pair instead of packing them into a table
+        // two loop variables: the iterator call, loop test, control update and
+        // variable writes happen in one instruction
         if ids.len() == 2 {
-            let (first, second) = self.alloc_pair();
-            self.emit(
-                Op::Call2,
-                &[n(first), n(iterator), l(&[state, control]), n(2)],
-            );
-            let nilreg = self.alloc();
-            let ended = self.alloc();
-            let temps = vec![first, second, nilreg, ended];
-            self.emit(Op::Nil, &[n(nilreg)]);
-            self.emit(Op::Eq, &[n(ended), n(first), n(nilreg)]);
-            let exit = self.emit(Op::JTrue, &[n(ended), n(0)]);
-            self.emit(Op::Move, &[n(control), n(first)]);
-            self.init_variable(scope, ids[0], Some(first));
-            self.init_variable(scope, ids[1], Some(second));
-            for reg in &temps {
-                self.emit(Op::Clear, &[n(*reg)]);
-            }
+            let var0 = self.local_register(scope, ids[0]);
+            let var1 = self.local_register(scope, ids[1]);
+            let sv0 = if self.is_captured(scope, ids[0]) {
+                -(var0 as i64)
+            } else {
+                var0 as i64
+            };
+            let sv1 = if self.is_captured(scope, ids[1]) {
+                -(var1 as i64)
+            } else {
+                var1 as i64
+            };
+            let list = Arg::L(vec![0, sv0, sv1, 0]);
+            self.skip_clear.insert((scope, ids[0]));
+            self.skip_clear.insert((scope, ids[1]));
+            let exit = self.emit(Op::IterNext, &[n(iterator), n(state), n(control), list]);
+            let body_start = self.position();
+            self.enter_loop();
             self.block(body, true)?;
+            self.leave_loop();
             let continue_target = self.position();
-            self.emit(Op::Jmp, &[n(check)]);
+            let back = Arg::L(vec![0, sv0, sv1, body_start]);
+            let back_exit = self.emit(Op::IterNext, &[n(iterator), n(state), n(control), back]);
             let end = self.position();
-            self.patch(exit, 2, end);
+            self.patch_list(exit, 4, 1, end);
+            self.patch_list(back_exit, 4, 1, end);
             self.finish_loop(record, end, continue_target);
-            for reg in temps {
-                self.free(reg);
-            }
+            self.emit(Op::Clear, &[n(var0)]);
+            self.emit(Op::Clear, &[n(var1)]);
             for reg in values {
                 self.free(reg);
             }
@@ -292,7 +315,9 @@ impl<'a> Compiler<'a> {
         for reg in &temps {
             self.emit(Op::Clear, &[n(*reg)]);
         }
+        self.enter_loop();
         self.block(body, true)?;
+        self.leave_loop();
         let continue_target = self.position();
         self.emit(Op::Jmp, &[n(check)]);
         let end = self.position();
@@ -334,6 +359,45 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_assignment(&mut self, lhs: Vec<NodeId>, rhs: Vec<NodeId>) -> Result<(), Error> {
+        if lhs.len() == 1 && rhs.len() == 1 {
+            match self.ast.node(lhs[0]).kind.clone() {
+                Kind::AssignVar { .. } | Kind::AssignGlobal { .. } => {
+                    let node = self.ast.node(lhs[0]);
+                    let scope = node.scope.unwrap_or(self.ast.global_scope);
+                    let id = node.id;
+                    if self.plain_local(scope, id) {
+                        let dst = self.plain_local_register(scope, id);
+                        if self.expression_into(rhs[0], dst)? {
+                            return Ok(());
+                        }
+                    } else {
+                        let (value, owned) = self.eval_operand(rhs[0])?;
+                        self.write_variable(scope, id, value);
+                        if owned {
+                            self.free(value);
+                        }
+                        return Ok(());
+                    }
+                }
+                Kind::AssignIndex { base, index, .. } => {
+                    let (base_reg, base_owned) = self.eval_operand(base)?;
+                    let (key_reg, key_owned) = self.eval_operand(index)?;
+                    let (value, value_owned) = self.eval_operand(rhs[0])?;
+                    self.emit(Op::SetTable, &[n(base_reg), n(key_reg), n(value)]);
+                    if value_owned {
+                        self.free(value);
+                    }
+                    if key_owned {
+                        self.free(key_reg);
+                    }
+                    if base_owned {
+                        self.free(base_reg);
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         let mut targets = Vec::new();
         for target in &lhs {
             targets.push(self.assignment_target(*target)?);
@@ -357,6 +421,20 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_compound(&mut self, op: CompoundOp, lhs: NodeId, rhs: NodeId) -> Result<(), Error> {
+        if let Kind::AssignVar { .. } = self.ast.node(lhs).kind {
+            let node = self.ast.node(lhs);
+            let scope = node.scope.unwrap_or(self.ast.global_scope);
+            let id = node.id;
+            if self.plain_local(scope, id) {
+                let dst = self.plain_local_register(scope, id);
+                let (value, owned) = self.eval_operand(rhs)?;
+                self.emit(compound_op(op), &[n(dst), n(dst), n(value)]);
+                if owned {
+                    self.free(value);
+                }
+                return Ok(());
+            }
+        }
         let target = self.assignment_target(lhs)?;
         let old = self.alloc();
         match target {
@@ -389,12 +467,18 @@ impl<'a> Compiler<'a> {
         ids: Vec<u32>,
         exprs: Vec<NodeId>,
     ) -> Result<(), Error> {
-        let values = self.list(&exprs, Some(ids.len()))?;
         let scope = self
             .ast
             .node(node)
             .scope
             .ok_or_else(|| Error::General("vm: declaration has no scope".into()))?;
+        if ids.len() == 1 && exprs.len() == 1 && self.plain_local(scope, ids[0]) {
+            let dst = self.plain_local_register(scope, ids[0]);
+            if self.expression_into(exprs[0], dst)? {
+                return Ok(());
+            }
+        }
+        let values = self.list(&exprs, Some(ids.len()))?;
         for (i, id) in ids.iter().enumerate() {
             self.init_variable(scope, *id, Some(values[i]));
         }
