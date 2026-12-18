@@ -601,8 +601,8 @@ P[meta] = nil                         -- 元数据用完即删
 | Minify | 323 B | 323 B（无 VM） |
 | Cff / Vmify | 19,207 B | 22,275 B |
 | Weak | 24,332 B | 26,946 B |
-| Medium | 41,799 B | 55,346 B（Luau 56,125 B） |
-| Strong | 48,917 B | 55,871 B（Luau 56,509 B） |
+| Medium | 41,799 B | 54,845 B（Luau 55,594 B） |
+| Strong | 48,917 B | 55,690 B（Luau 56,507 B） |
 
 > 小样例这五行的「现在」列已按**合并上游 V1.1 之后**的版本重新测量（见 §16）；
 > 上表 12.6 KB 大样例的数字是合并前的量级参考（样例本体不在仓库里）。
@@ -703,8 +703,8 @@ Luraph 版式做的：Ascii85 载荷不是 `local A=[[…]]` 这样的独立变�
 
 | 产物 | 未压缩 | `Medium` | `Packed` |
 |------|-------|---------|---------|
-| examples/medium（Lua51） | 246 B | 55,346 B | **25,745 B**（-53%） |
-| examples/medium（Luau） | 246 B | 56,125 B | **26,025 B**（-53%） |
+| examples/medium（Lua51） | 246 B | 54,845 B | **25,775 B**（-53%） |
+| examples/medium（Luau） | 246 B | 55,594 B | **26,000 B**（-53%） |
 | 12.6 KB 大样例 | 12,556 B | 177,434 B | **115,955 B**（-35%） |
 
 > examples/medium 两行按当前版本（已合并上游 V1.1）重新生成；「12.6 KB 大样例」两列是合并前的
@@ -830,13 +830,21 @@ leakD-rs --preset Packed --seed 42 --nocolors --Lua51 --out out.lua in.lua
   列，列键每产物随机，行号折进操作码列存负值）。实测（`VM-SoA-实验报告.md`）：
   运行期常驻内存 −25~28%（2 万条指令 3.57 MB → 2.56 MB）、一次完整 GC 的标记时间 −30%、
   取指 −10%，端到端 −3%~+3%（两种解释器方向不一致，算打平）；
-  产物文本 +0.5~1.1%（Medium 54,720 → 55,346 B、Packed 25,615 → 25,745 B），
+  产物文本 +0.5~1.1%（Medium 54,720 → 55,346 B、Packed 25,615 → 25,745 B；
+  之后平坦化的派发树又把这 500 B 左右赚回来，见下一条），
   来自 `handler` 取指从 `I[3]` 变成 `cb[ipc]` 与 `unseal` 多出的建列代码；
 * 控制流平坦化的版式已改成「返回值式状态机」：`local function step(o, a, b) ... return <下一状态>, a, b end`
   + `local o = <随机 5 位数>; while o do o, a, b = step(o, a, b) end`；`return` 的实参先打包成
   `{n = select("#", ...), ...}`，整机跑完后用 `unpack(t, 1, t.n)` 还原（函数正常走完不留返回值时
   不还原，保持隐式 `return`）；局部量超过 60 个（Lua 5.1 的 upvalue 上限）时回落到「原地分发」的旧版式；
-* `examples/medium`（seed 42）：Medium 55,346 B（Luau 56,125 B）、Packed 25,745 B（Luau 26,025 B），
+* 平坦化的二分派发树改成「状态值放表里」：`local t = {<随机递增的 N 个整数>}; local S = t[1]`，
+  每个结点比较 `if S <= t[k] then`、每个叶子只留自己的语句并 `S = t[k + 1]`。
+  这样阈值不再以字面量出现（要 dump 表才知道），叶子上的 `if S == k then ... end` 判等也可以
+  整段删掉 —— 二分下降结束时位置已经唯一。实测 `examples/medium`：Medium 55,346 → 54,845 B、
+  Strong 55,871 → 55,690 B、bench 夹具 67,218 → 66,726 B（约 −0.5~−1%），运行时间不变
+  （7.0 → 7.0 ms）。注意 VM 自己的操作码派发（`vm/runtime_dispatch.rs::emit_tree`）还是老形状：
+  它的叶子判等同时是 `badop()` 非法操作码的出口，砍掉会改变损坏字节码的行为，这一轮没动；
+* `examples/medium`（seed 42）：Medium 54,845 B（Luau 55,594 B）、Packed 25,775 B（Luau 26,000 B），
   两个解释器输出都是 `deobf baby ez`。
 
 体积的净效果：VM 运行期因为新指令和权重分派变大（`Cff`/`Vmify`/`Medium` 各涨约 2–3 KB）；

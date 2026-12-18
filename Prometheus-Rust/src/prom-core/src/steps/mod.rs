@@ -475,7 +475,7 @@ fn rewrite_syms(ast: &mut Ast, root: NodeId, map: &std::collections::HashMap<Sym
 
 // Fallback for bodies where a step function would need too many upvalues
 // (Lua 5.1 allows 60): keep everything in one function and dispatch in place.
-fn flatten_method_legacy(ast: &mut Ast, body: NodeId) {
+fn flatten_method_legacy(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng) {
     let stmts = match ast.kind(body).clone() {
         Kind::Block { stmts } => stmts,
         _ => return,
@@ -484,12 +484,6 @@ fn flatten_method_legacy(ast: &mut Ast, body: NodeId) {
         return;
     }
     let state = ast.fresh_sym();
-    let one = ast.num(1.0);
-    let state_decl = ast.add(Kind::LocalDecl {
-        syms: vec![state],
-        exprs: vec![one],
-        ids: Vec::new(),
-    });
     let mut hoisted = Vec::new();
     let mut cases: Vec<(Option<NodeId>, bool)> = Vec::new();
     for s in stmts {
@@ -558,19 +552,49 @@ fn flatten_method_legacy(ast: &mut Ast, body: NodeId) {
     if cases.is_empty() {
         return;
     }
+    // dispatch state values live in one flat table: the tree compares against
+    // `T[k]` instead of a bare literal, so the split positions cannot be read
+    // off the source, and each leaf only has to run its own statement (the
+    // descent has already picked exactly one leaf, so no equality test).
+    let total = cases.len();
+    let mut values: Vec<i64> = Vec::with_capacity(total);
+    let mut v = rng.range(11, 601);
+    for i in 0..total {
+        if i > 0 {
+            v += rng.range(3, 71);
+        }
+        values.push(v);
+    }
+    let table = ast.fresh_sym();
+    let mut entries: Vec<NodeId> = Vec::with_capacity(total);
+    for val in values.iter().copied() {
+        let n = ast.num(val as f64);
+        entries.push(ast.add(Kind::TableEntry { value: n }));
+    }
+    let tbl = ast.add(Kind::Table { entries });
+    let tbl_decl = ast.add(Kind::LocalDecl {
+        syms: vec![table],
+        exprs: vec![tbl],
+        ids: Vec::new(),
+    });
+    hoisted.push(tbl_decl);
+    let base = ast.var(table);
+    let one = ast.num(1.0);
+    let init = ast.index_bracket(base, one);
+    let state_decl = ast.add(Kind::LocalDecl {
+        syms: vec![state],
+        exprs: vec![init],
+        ids: Vec::new(),
+    });
     fn leaf(
         ast: &mut Ast,
         state: crate::ast::SymId,
+        table: crate::ast::SymId,
         idx: usize,
         case: Option<NodeId>,
         terminal: bool,
         total: usize,
-        cases: &[(Option<NodeId>, bool)],
     ) -> NodeId {
-        let _ = cases;
-        let lhs = ast.add(Kind::Var { sym: state });
-        let rhs = ast.num((idx + 1) as f64);
-        let cond = ast.add(Kind::Eq { lhs, rhs });
         let mut body_stmts = Vec::new();
         if let Some(c) = case {
             body_stmts.push(c);
@@ -580,7 +604,9 @@ fn flatten_method_legacy(ast: &mut Ast, body: NodeId) {
             let rhs = if idx + 1 == total {
                 ast.num(0.0)
             } else {
-                ast.num((idx + 2) as f64)
+                let base = ast.var(table);
+                let key = ast.num((idx + 2) as f64);
+                ast.index_bracket(base, key)
             };
             let next = ast.add(Kind::Assign {
                 lhs: vec![lhs],
@@ -588,32 +614,28 @@ fn flatten_method_legacy(ast: &mut Ast, body: NodeId) {
             });
             body_stmts.push(next);
         }
-        let body = ast.block(body_stmts);
-        ast.add(Kind::If {
-            cond,
-            body,
-            elseifs: Vec::new(),
-            elsebody: None,
-        })
+        ast.block(body_stmts)
     }
 
     fn tree(
         ast: &mut Ast,
         state: crate::ast::SymId,
+        table: crate::ast::SymId,
         cases: &[(Option<NodeId>, bool)],
         l: usize,
         r: usize,
     ) -> NodeId {
         if r - l == 1 {
             let (case, terminal) = cases[l];
-            let node = leaf(ast, state, l, case, terminal, cases.len(), cases);
-            return ast.block(vec![node]);
+            return leaf(ast, state, table, l, case, terminal, cases.len());
         }
         let mid = (l + r) / 2;
-        let left = tree(ast, state, cases, l, mid);
-        let right = tree(ast, state, cases, mid, r);
+        let left = tree(ast, state, table, cases, l, mid);
+        let right = tree(ast, state, table, cases, mid, r);
         let lhs = ast.add(Kind::Var { sym: state });
-        let rhs = ast.num(mid as f64);
+        let base = ast.var(table);
+        let key = ast.num(mid as f64);
+        let rhs = ast.index_bracket(base, key);
         let cond = ast.add(Kind::Le { lhs, rhs });
         let ifnode = ast.add(Kind::If {
             cond,
@@ -625,7 +647,7 @@ fn flatten_method_legacy(ast: &mut Ast, body: NodeId) {
     }
 
     let cases_ref = cases.clone();
-    let tree_block = tree(ast, state, &cases_ref, 0, cases.len());
+    let tree_block = tree(ast, state, table, &cases_ref, 0, cases.len());
     let lhs = ast.add(Kind::Var { sym: state });
     let zero = ast.num(0.0);
     let done_cond = ast.add(Kind::Eq { lhs, rhs: zero });
@@ -760,7 +782,7 @@ fn flatten_method(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng) {
     // cannot thread would cost one, so fall back to the in place dispatcher
     let upvalue_estimate = touched.len().saturating_sub(threaded.len());
     if upvalue_estimate > 45 {
-        flatten_method_legacy(ast, body);
+        flatten_method_legacy(ast, body, rng);
         return;
     }
     let params: Vec<SymId> = threaded.iter().map(|_| ast.fresh_sym()).collect();
