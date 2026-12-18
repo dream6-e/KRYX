@@ -91,8 +91,8 @@ fn sanity_check(rng: &mut Rng) -> String {
                 ));
                 s.push_str("            else\n");
                 s.push_str(
-                "                local function f() pcall(f); pcall(f) end; pcall(f)\n",
-            );
+                    "                local function f() pcall(f); pcall(f) end; pcall(f)\n",
+                );
                 s.push_str("            end\n");
             }
         }
