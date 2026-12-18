@@ -142,6 +142,18 @@ impl Unparser {
         " "
     }
 
+    // a block that closes right after another block closes (`end end end`):
+    // put a `;` between the ends instead of a space, so runs of nested `end`s
+    // stay separated the same way statements are
+    fn end_sep(&self, out: &str, leading: &str, tabs: usize) -> String {
+        let sep = self.ws_if2(leading, Some(&self.tabs(tabs, true)));
+        if !self.pretty && sep == " " && out.ends_with("end") {
+            ";".to_string()
+        } else {
+            sep
+        }
+    }
+
     fn tabs(&self, i: usize, needed: bool) -> String {
         if self.pretty {
             "\t".repeat(i)
@@ -343,7 +355,8 @@ impl Unparser {
                 out.push_str(&self.ws_if(&body_code, Some(&self.newline(true))));
                 out.push_str(&body_code);
                 out.push_str(&self.newline(false));
-                out.push_str(&self.ws_if2(&body_code, Some(&self.tabs(tabs, true))));
+                let sep = self.end_sep(&out, &body_code, tabs);
+                out.push_str(&sep);
                 out.push_str("end");
             }
             Kind::While { body, cond } => {
@@ -357,7 +370,8 @@ impl Unparser {
                 out.push_str(&self.ws_if(&body_code, Some(&self.newline(true))));
                 out.push_str(&body_code);
                 out.push_str(&self.newline(false));
-                out.push_str(&self.ws_if2(&body_code, Some(&self.tabs(tabs, true))));
+                let sep = self.end_sep(&out, &body_code, tabs);
+                out.push_str(&sep);
                 out.push_str("end");
             }
             Kind::Repeat { cond, body } => {
@@ -401,7 +415,8 @@ impl Unparser {
                 out.push_str(&self.ws_if(&body_code, Some(&self.newline(true))));
                 out.push_str(&body_code);
                 out.push_str(&self.newline(false));
-                out.push_str(&self.ws_if2(&body_code, Some(&self.tabs(tabs, true))));
+                let sep = self.end_sep(&out, &body_code, tabs);
+                out.push_str(&sep);
                 out.push_str("end");
             }
             Kind::ForIn {
@@ -436,7 +451,8 @@ impl Unparser {
                 out.push_str(&self.ws_if(&body_code, Some(&self.newline(true))));
                 out.push_str(&body_code);
                 out.push_str(&self.newline(false));
-                out.push_str(&self.ws_if2(&body_code, Some(&self.tabs(tabs, true))));
+                let sep = self.end_sep(&out, &body_code, tabs);
+                out.push_str(&sep);
                 out.push_str("end");
             }
             Kind::If {
@@ -479,7 +495,8 @@ impl Unparser {
                     last_body = bc;
                 }
                 out.push_str(&self.newline(false));
-                out.push_str(&self.ws_if2(&last_body, Some(&self.tabs(tabs, true))));
+                let sep = self.end_sep(&out, &last_body, tabs);
+                out.push_str(&sep);
                 out.push_str("end");
             }
             Kind::FuncDecl {
@@ -507,7 +524,8 @@ impl Unparser {
                 out.push_str(&self.newline(false));
                 out.push_str(&body_code);
                 out.push_str(&self.newline(false));
-                out.push_str(&self.ws_if2(&body_code, Some(&self.tabs(tabs, true))));
+                let sep = self.end_sep(&out, &body_code, tabs);
+                out.push_str(&sep);
                 out.push_str("end");
             }
             Kind::LocalFuncDecl { sym, args, body } => {
@@ -524,7 +542,8 @@ impl Unparser {
                 out.push_str(&self.newline(false));
                 out.push_str(&body_code);
                 out.push_str(&self.newline(false));
-                out.push_str(&self.ws_if2(&body_code, Some(&self.tabs(tabs, true))));
+                let sep = self.end_sep(&out, &body_code, tabs);
+                out.push_str(&sep);
                 out.push_str("end");
             }
             Kind::Class {
@@ -597,7 +616,8 @@ impl Unparser {
                             code.push_str(&self.newline(false));
                             code.push_str(&body_code);
                             code.push_str(&self.newline(false));
-                            code.push_str(&self.ws_if2(&body_code, Some(&self.tabs(inner, true))));
+                            let sep = self.end_sep(&code, &body_code, inner);
+                            code.push_str(&sep);
                             code.push_str("end");
                             self.tag(code, m, ast)
                         }
@@ -1013,9 +1033,9 @@ impl Unparser {
                 out.push_str(&self.newline(false));
                 out.push_str(&body_code);
                 out.push_str(&self.newline(false));
-                out.push_str(
-                    &self.ws_if2(&body_code, Some(&self.tabs(tabbing.unwrap_or(0), true))),
-                );
+                let t = tabbing.unwrap_or(0);
+                let sep = self.end_sep(&out, &body_code, t);
+                out.push_str(&sep);
                 out.push_str("end");
                 Ok(out)
             }

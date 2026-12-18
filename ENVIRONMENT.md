@@ -601,8 +601,8 @@ P[meta] = nil                         -- 元数据用完即删
 | Minify | 323 B | 323 B（无 VM） |
 | Cff / Vmify | 19,207 B | 22,275 B |
 | Weak | 24,332 B | 26,946 B |
-| Medium | 41,799 B | 51,924 B（Luau 52,588 B） |
-| Strong | 48,917 B | 52,449 B（Luau 53,188 B） |
+| Medium | 41,799 B | 52,433 B（Luau 53,120 B） |
+| Strong | 48,917 B | 52,864 B（Luau 53,985 B） |
 
 > 小样例这五行的「现在」列已按**合并上游 V1.1 之后**的版本重新测量（见 §16）；
 > 上表 12.6 KB 大样例的数字是合并前的量级参考（样例本体不在仓库里）。
@@ -703,8 +703,8 @@ Luraph 版式做的：Ascii85 载荷不是 `local A=[[…]]` 这样的独立变�
 
 | 产物 | 未压缩 | `Medium` | `Packed` |
 |------|-------|---------|---------|
-| examples/medium（Lua51） | 246 B | 51,924 B | **25,030 B**（-52%） |
-| examples/medium（Luau） | 246 B | 52,588 B | **25,305 B**（-52%） |
+| examples/medium（Lua51） | 246 B | 52,433 B | **25,175 B**（-52%） |
+| examples/medium（Luau） | 246 B | 53,120 B | **25,505 B**（-52%） |
 | 12.6 KB 大样例 | 12,556 B | 177,434 B | **115,955 B**（-35%） |
 
 > examples/medium 两行按当前版本（已合并上游 V1.1）重新生成；「12.6 KB 大样例」两列是合并前的
@@ -848,7 +848,10 @@ leakD-rs --preset Packed --seed 42 --nocolors --Lua51 --out out.lua in.lua
   「删叶子判等」即可拿回全部体积收益且不损失性能 —— 这一步是可逆的取舍，不是硬约束；
   注意 VM 自己的操作码派发（`vm/runtime_dispatch.rs::emit_tree`）还是老形状：
   它的叶子判等同时是 `badop()` 非法操作码的出口，砍掉会改变损坏字节码的行为，这一轮没动；
-* `examples/medium`（seed 42）：Medium 51,924 B（Luau 52,588 B）、Packed 25,030 B（Luau 25,305 B），
+* 连续收尾的 `end` 也用 `;` 隔开（`end;end;end` 而不是 `end end end`），和语句之间保持一致；
+  反篡改失败分支里的空转死循环 `while true do end` 换成了自递归 `local function f() pcall(f); pcall(f) end; pcall(f)`
+  （每层再拉两个自己，pcall 吃掉 C 栈溢出，所以进程被占死而不是报错退出；实测 lua5.1/luau 都跑满 5 秒被杀）；
+* `examples/medium`（seed 42）：Medium 52,433 B（Luau 53,120 B）、Packed 25,175 B（Luau 25,505 B），
   两个解释器输出都是 `deobf baby ez`。
 
 体积的净效果：VM 运行期因为新指令和权重分派变大（`Cff`/`Vmify`/`Medium` 各涨约 2–3 KB）；
