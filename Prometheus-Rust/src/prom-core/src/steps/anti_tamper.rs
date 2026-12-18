@@ -63,7 +63,9 @@ fn sanity_check(rng: &mut Rng) -> String {
         if i == 0 {
             s.push_str("        if i == 0 then\n");
             s.push_str(&format!("            if valid ~= '{}' then\n", primary));
-            s.push_str("                while true do end\n");
+            s.push_str(
+                "                local function f() pcall(f); pcall(f) end; pcall(f)\n",
+            );
             s.push_str("            end\n");
             s.push_str(&format!("            valid = {};\n", tf(answers[0])));
         } else if i == 1 {
@@ -88,7 +90,9 @@ fn sanity_check(rng: &mut Rng) -> String {
                     tf(answers[index as usize - 1])
                 ));
                 s.push_str("            else\n");
-                s.push_str("                while true do end\n");
+                s.push_str(
+                "                local function f() pcall(f); pcall(f) end; pcall(f)\n",
+            );
                 s.push_str("            end\n");
             }
         }
