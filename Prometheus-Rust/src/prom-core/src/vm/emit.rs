@@ -1,0 +1,165 @@
+// emit scattered data, startup reconstruction, and a generated interpreter.
+
+use crate::ast::{Ast, Kind, NodeId};
+use crate::lex::LuaVersion;
+use crate::parse::Parser;
+use crate::rng::Rng;
+use crate::Error;
+
+use super::data;
+use super::layout::Layout;
+use super::runtime;
+use super::Proto;
+
+fn body_of(ast: &Ast, id: NodeId) -> Result<NodeId, Error> {
+    match &ast.node(id).kind {
+        Kind::Top { body } => Ok(*body),
+        _ => Err(Error::General("vm: expected a top node".into())),
+    }
+}
+
+fn stmts_of(ast: &Ast, id: NodeId) -> Result<Vec<NodeId>, Error> {
+    match &ast.node(id).kind {
+        Kind::Block { stmts } => Ok(stmts.clone()),
+        _ => Err(Error::General("vm: expected a block".into())),
+    }
+}
+
+fn collect_weights(proto: &super::Proto, out: &mut [u64; 65]) {
+    let count = proto.code.len();
+    let mut depth = vec![0u32; count + 1];
+    for (index, ins) in proto.code.iter().enumerate() {
+        let pc = index + 1;
+        let target = match ins.op {
+            super::Op::Jmp => ins.args.first().map(|a| a.num()),
+            super::Op::JTrue | super::Op::JFalse => ins.args.get(1).map(|a| a.num()),
+            super::Op::ForNext => ins.args.get(3).map(|a| a.num()),
+            super::Op::IterNext => match ins.args.get(3) {
+                Some(super::Arg::L(list)) => {
+                    if list.len() > 3 && list[3] > 0 {
+                        Some(list[3])
+                    } else {
+                        list.first().copied()
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(target) = target {
+            if target >= 1 && target <= pc as i64 {
+                let start = target as usize;
+                for d in &mut depth[start..=pc] {
+                    *d += 1;
+                }
+            }
+        }
+    }
+    for (index, ins) in proto.code.iter().enumerate() {
+        let d = depth[index + 1].min(6);
+        let weight = 1u64 << (d * 4);
+        let slot = ins.op as usize;
+        if slot < out.len() {
+            out[slot] = out[slot].saturating_add(weight);
+        }
+    }
+    for child in &proto.children {
+        collect_weights(child, out);
+    }
+}
+
+fn opcode_weights(proto: &super::Proto) -> [u64; 65] {
+    let mut weights = [0u64; 65];
+    collect_weights(proto, &mut weights);
+    weights
+}
+
+pub fn run(ast: &mut Ast, proto: Proto, rng: &mut Rng, version: LuaVersion) -> Result<(), Error> {
+    let layout = Layout::new(rng);
+    let weights = opcode_weights(&proto);
+    let (data_source, tables, root) = data::encode(&proto, &layout, rng);
+    let initializer = format!("rebuild({},{},{})", data_source, tables, root);
+    let chunk = ast
+        .sources
+        .first()
+        .map(|s| {
+            s.path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&s.path)
+                .to_string()
+        })
+        .unwrap_or_else(|| "?".to_string());
+    let runtime_source = runtime::build(&layout, version, &chunk, ast.host_wrapper, &weights)
+        .replacen("__PROTOTYPES__", &initializer, 1);
+    let source = format!("{}{}", data::rebuild(&layout), runtime_source);
+    let bytes = source.as_bytes().to_vec();
+    let src = ast.source_internal("VM", bytes.clone());
+    let top = Parser::parse_fragment(ast, &bytes, src, version)?;
+
+    let body = body_of(ast, top)?;
+    let stmts = stmts_of(ast, body)?;
+    let last = *stmts
+        .last()
+        .ok_or_else(|| Error::General("vm: runtime template has no body".into()))?;
+    let return_args = match &ast.node(last).kind {
+        Kind::Return { args } => args.clone(),
+        _ => {
+            return Err(Error::General(
+                "vm: runtime template is not a return".into(),
+            ))
+        }
+    };
+    let invocation = *return_args
+        .first()
+        .ok_or_else(|| Error::General("vm: runtime template has no invocation".into()))?;
+    let (runtime_node, outer_args) = match &ast.node(invocation).kind {
+        Kind::Call { base, args } => (*base, args.clone()),
+        _ => {
+            return Err(Error::General(
+                "vm: runtime invocation is not a call".into(),
+            ))
+        }
+    };
+    let rebuild = *outer_args
+        .first()
+        .ok_or_else(|| Error::General("vm: runtime invocation has no rebuild".into()))?;
+    let data_node = match &ast.node(rebuild).kind {
+        Kind::Call { args, .. } => *args
+            .first()
+            .ok_or_else(|| Error::General("vm: rebuild has no data".into()))?,
+        _ => return Err(Error::General("vm: rebuild is not a call".into())),
+    };
+    if !matches!(ast.node(runtime_node).kind, Kind::FuncLit { .. }) {
+        return Err(Error::General("vm: runtime is not a function".into()));
+    }
+    if !matches!(ast.node(data_node).kind, Kind::Table { .. }) {
+        return Err(Error::General("vm: data is not a table".into()));
+    }
+    ast.vm_runtime = Some(runtime_node);
+    ast.vm_data = Some(data_node);
+    crate::bind::analyze(ast)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emit_generates_a_parsed_runtime() {
+        let (mut ast, _) = crate::parse_str(
+            b"local a = 1\nreturn function(x) return x + a end",
+            LuaVersion::Lua51,
+        )
+        .unwrap();
+        let proto = crate::vm::compile(&mut ast).unwrap();
+        let mut rng = Rng::new(99);
+        run(&mut ast, proto, &mut rng, LuaVersion::Lua51).unwrap();
+        let runtime = ast.vm_runtime.expect("runtime node");
+        let data = ast.vm_data.expect("data node");
+        assert!(matches!(ast.node(runtime).kind, Kind::FuncLit { .. }));
+        assert!(matches!(ast.node(data).kind, Kind::Table { .. }));
+        assert!(matches!(ast.node(ast.root).kind, Kind::Top { .. }));
+    }
+}

@@ -1,0 +1,31 @@
+# Vendored copy of the `rand` crate (tag 0.8.8 of rust-random/rand).
+# Only the offline-relevant parts are kept: no registry-only optional
+# dependencies (serde / getrandom / libc), no benches, no dev-dependencies.
+[package]
+name = "rand"
+version = "0.8.8"
+authors = ["The Rand Project Developers", "The Rust Project Developers"]
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/rust-random/rand"
+description = "Random number generators and other randomness functionality."
+keywords = ["random", "rng"]
+categories = ["algorithms", "no-std"]
+autobenches = false
+edition = "2018"
+
+[features]
+default = ["std", "std_rng"]
+nightly = []
+std = ["rand_core/std", "alloc", "rand_chacha?/std"]
+alloc = ["rand_core/alloc"]
+std_rng = ["rand_chacha"]
+small_rng = []
+min_const_gen = []
+log = []
+serde1 = []
+getrandom = []
+
+[dependencies]
+rand_core = { path = "../rand_core", version = "0.6.0", default-features = false }
+rand_chacha = { path = "../rand_chacha", version = "0.3.0", default-features = false, optional = true }

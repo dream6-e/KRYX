@@ -1,0 +1,18 @@
+# Offline stand-in for the `stacker` crate (crates.io 0.1.x).
+#
+# The real crate pulls in `psm` (hand written assembly + a C build script) and
+# hence `cc` / `ar_archive_writer` / `object` / `windows-sys`.  Those crates are
+# not reachable from this sandbox (crates.io is not on the network allowlist),
+# so `stacker::grow` is reimplemented with safe std APIs: the closure simply
+# runs on a scoped thread that was spawned with the requested stack size.
+[package]
+name = "stacker"
+version = "0.1.25"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Offline replacement for stacker::grow built on std::thread::scope"
+repository = "https://github.com/dream6-e/KRYX"
+
+[lib]
+name = "stacker"
+path = "src/lib.rs"
