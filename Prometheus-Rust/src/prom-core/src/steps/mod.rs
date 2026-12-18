@@ -681,10 +681,36 @@ fn flatten_method_legacy(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng)
 //       if X < t then ... end             -- the branches are not in source order
 //       ...                               -- every branch ends with
 //   end                                   --   return <next state>, p1, p2, ...
-//   local X = <random state>
+//   local X = <rank of the first case>
 //   while X do X, a, b = S(X, a, b) end
 //   return H(R, 1, R.n)                   -- only when the body returns values
-fn flatten_method(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng) {
+// Fisher-Yates over a Park-Miller LCG, mirrored by the init block the artifact
+// emits, so the compiler and the artifact agree on the rank permutation while
+// the permutation itself never appears in the output.
+fn lcg_perm(n: usize, seed: i64) -> Vec<usize> {
+    let mut perm: Vec<usize> = (0..n).collect();
+    if n < 2 {
+        return perm;
+    }
+    let mut x = seed.rem_euclid(2_147_483_647).max(1);
+    let mut i = n - 1;
+    while i >= 1 {
+        x = (x * 48271) % 2_147_483_647;
+        let j = (x % (i as i64 + 1)) as usize;
+        perm.swap(i, j);
+        i -= 1;
+    }
+    perm
+}
+
+fn flatten_method(
+    ast: &mut Ast,
+    body: NodeId,
+    rng: &mut crate::rng::Rng,
+    store: SymId,
+    slot: &mut usize,
+    inits: &mut Vec<NodeId>,
+) {
     let stmts = match ast.kind(body).clone() {
         Kind::Block { stmts } => stmts,
         _ => return,
@@ -795,18 +821,20 @@ fn flatten_method(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng) {
     }
 
     let n = cases.len();
-    // random state numbers, at most five digits, never zero (zero ends the loop)
-    let mut states: Vec<i64> = Vec::with_capacity(n);
-    let mut used = std::collections::HashSet::new();
-    while states.len() < n {
-        let v = rng.range(1024, 99999);
-        if used.insert(v) {
-            states.push(v);
-        }
+    // The dispatcher runs on *ranks* 1..n: small integers, so the tree compares
+    // against literal bounds and no threshold table has to be read per step.
+    // The case bodies sit at shuffled ranks, and the successor of a rank lives
+    // in `store`, which the artifact rebuilds at load time from a seed -- neither
+    // the edge set nor the source order is written out anywhere.
+    let seed = rng.range(1, 2_147_483_646);
+    let perm = lcg_perm(n, seed);
+    let mut body_of_rank = vec![0usize; n];
+    for k in 0..n {
+        body_of_rank[perm[k]] = k;
     }
-    // the dispatch tree is ordered by value, so the source order is not visible
-    let mut order: Vec<(i64, usize)> = states.iter().copied().zip(0..n).collect();
-    order.sort_by_key(|(v, _)| *v);
+    let base = *slot;
+    *slot += n + 1;
+    let tt = ast.fresh_sym();
 
     let xp = ast.fresh_sym();
     let xo = ast.fresh_sym();
@@ -854,31 +882,214 @@ fn flatten_method(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng) {
         }
     }
 
-    // the dispatch bounds live in one flat table (sorted state values), so the
-    // tree compares against `t[k]` instead of a literal, and the leaves no
-    // longer need their own `if X == <state>` test
-    let table = ast.fresh_sym();
-    let mut entries: Vec<NodeId> = Vec::with_capacity(n);
-    for &(state, _) in order.iter() {
-        let v = ast.num(state as f64);
-        entries.push(ast.add(Kind::TableEntry { value: v }));
+    // `store` (rank -> rank of the next case, shared by every machine in the
+    // file) and the local `T` (case -> rank) are rebuilt by the artifact at load
+    // time: `lcg_perm` mirrors this pass exactly, so both sides agree on the
+    // ranks without a single state value being printed.
+    let init_sym = ast.fresh_sym();
+    let it = ast.fresh_sym();
+    let it2 = ast.fresh_sym();
+    let jj = ast.fresh_sym();
+    let kk = ast.fresh_sym();
+    let mut init: Vec<NodeId> = Vec::new();
+    {
+        let empty_t = ast.add(Kind::Table { entries: Vec::new() });
+        let decl = ast.add(Kind::LocalDecl {
+            syms: vec![tt],
+            exprs: vec![empty_t],
+            ids: Vec::new(),
+        });
+        init.push(decl);
+        let s = ast.num(seed as f64);
+        let decl = ast.add(Kind::LocalDecl {
+            syms: vec![init_sym],
+            exprs: vec![s],
+            ids: Vec::new(),
+        });
+        init.push(decl);
     }
-    let tbl = ast.add(Kind::Table { entries });
-    let tbl_decl = ast.add(Kind::LocalDecl {
-        syms: vec![table],
-        exprs: vec![tbl],
-        ids: Vec::new(),
-    });
-
-    // position of every case inside the sorted table, so a leaf can address the
-    // state of the *next statement* without writing its value out literally
-    let mut rank = vec![0usize; n];
-    for (pos, &(_, idx)) in order.iter().enumerate() {
-        rank[idx] = pos;
+    {
+        // for i = 0, n - 1 do T[i] = i end;
+        let tbase = ast.var(tt);
+        let ikey = ast.var(it);
+        let lhs = ast.add(Kind::AssignIndex {
+            base: tbase,
+            index: ikey,
+            dot: false,
+        });
+        let ival = ast.var(it);
+        let a = ast.add(Kind::Assign {
+            lhs: vec![lhs],
+            rhs: vec![ival],
+        });
+        let body = ast.block(vec![a]);
+        let (i0, i1, i2) = (ast.num(0.0), ast.num((n.max(1) - 1) as f64), ast.num(1.0));
+        init.push(ast.add(Kind::For {
+            sym: it,
+            init: i0,
+            fin: i1,
+            inc: i2,
+            body,
+            id: 0,
+        }));
+    }
+    {
+        // for i = n - 1, 1, -1 do
+        //   x = (x * 48271) % 2147483647;
+        //   local j = x % (i + 1);
+        //   T[i], T[j] = T[j], T[i];
+        // end;
+        let xvar = ast.var(init_sym);
+        let c48271 = ast.num(48271.0);
+        let mul = ast.add(Kind::Mul {
+            lhs: xvar,
+            rhs: c48271,
+        });
+        let mprime = ast.num(2_147_483_647.0);
+        let m = ast.add(Kind::Mod {
+            lhs: mul,
+            rhs: mprime,
+        });
+        let xlhs = ast.add(Kind::AssignVar { sym: init_sym });
+        let setx = ast.add(Kind::Assign {
+            lhs: vec![xlhs],
+            rhs: vec![m],
+        });
+        let ivar = ast.var(it2);
+        let one = ast.num(1.0);
+        let add = ast.add(Kind::Add {
+            lhs: ivar,
+            rhs: one,
+        });
+        let xread = ast.var(init_sym);
+        let jm = ast.add(Kind::Mod {
+            lhs: xread,
+            rhs: add,
+        });
+        let setj = ast.add(Kind::LocalDecl {
+            syms: vec![jj],
+            exprs: vec![jm],
+            ids: Vec::new(),
+        });
+        let b1 = ast.var(tt);
+        let k1 = ast.var(it2);
+        let l1 = ast.add(Kind::AssignIndex {
+            base: b1,
+            index: k1,
+            dot: false,
+        });
+        let b2 = ast.var(tt);
+        let k2 = ast.var(jj);
+        let l2 = ast.add(Kind::AssignIndex {
+            base: b2,
+            index: k2,
+            dot: false,
+        });
+        let b3 = ast.var(tt);
+        let k3 = ast.var(jj);
+        let r1 = ast.add(Kind::Index {
+            base: b3,
+            index: k3,
+            dot: false,
+        });
+        let b4 = ast.var(tt);
+        let k4 = ast.var(it2);
+        let r2 = ast.add(Kind::Index {
+            base: b4,
+            index: k4,
+            dot: false,
+        });
+        let swap = ast.add(Kind::Assign {
+            lhs: vec![l1, l2],
+            rhs: vec![r1, r2],
+        });
+        let body = ast.block(vec![setx, setj, swap]);
+        let (i0, i1, i2) = (
+            ast.num((n.max(1) - 1) as f64),
+            ast.num(1.0),
+            ast.num(-1.0),
+        );
+        init.push(ast.add(Kind::For {
+            sym: it2,
+            init: i0,
+            fin: i1,
+            inc: i2,
+            body,
+            id: 0,
+        }));
+    }
+    {
+        // for k = 0, n - 1 do J[T[k] + 1] = T[(k + 1) % n] + 1 end;
+        let tb = ast.var(tt);
+        let kv = ast.var(kk);
+        let t_index = ast.add(Kind::Index {
+            base: tb,
+            index: kv,
+            dot: false,
+        });
+        let one_a = ast.num(1.0);
+        let key = ast.add(Kind::Add {
+            lhs: t_index,
+            rhs: one_a,
+        });
+        let jb = ast.var(store);
+        let offset = ast.num(base as f64);
+        let slotkey = ast.add(Kind::Add {
+            lhs: key,
+            rhs: offset,
+        });
+        let lhs = ast.add(Kind::AssignIndex {
+            base: jb,
+            index: slotkey,
+            dot: false,
+        });
+        let kv2 = ast.var(kk);
+        let one_b = ast.num(1.0);
+        let k1 = ast.add(Kind::Add {
+            lhs: kv2,
+            rhs: one_b,
+        });
+        let nm = ast.num(n.max(1) as f64);
+        let wrap = ast.add(Kind::Mod {
+            lhs: k1,
+            rhs: nm,
+        });
+        let tb2 = ast.var(tt);
+        let t_next = ast.add(Kind::Index {
+            base: tb2,
+            index: wrap,
+            dot: false,
+        });
+        let one_c = ast.num(1.0);
+        let val = ast.add(Kind::Add {
+            lhs: t_next,
+            rhs: one_c,
+        });
+        let a = ast.add(Kind::Assign {
+            lhs: vec![lhs],
+            rhs: vec![val],
+        });
+        let body = ast.block(vec![a]);
+        let (i0, i1, i2) = (ast.num(0.0), ast.num((n.max(1) - 1) as f64), ast.num(1.0));
+        init.push(ast.add(Kind::For {
+            sym: kk,
+            init: i0,
+            fin: i1,
+            inc: i2,
+            body,
+            id: 0,
+        }));
     }
 
+    {
+        let body = ast.block(std::mem::take(&mut init));
+        inits.push(ast.add(Kind::Do { body }));
+    }
+
+    // one leaf per rank, body = the case that was shuffled onto that rank
     let mut leaves: Vec<(i64, NodeId)> = Vec::with_capacity(n);
-    for &(state, idx) in order.iter() {
+    for r in 0..n {
+        let idx = body_of_rank[r];
         let (case, terminal) = cases[idx];
         let mut body_stmts: Vec<NodeId> = Vec::new();
         if let Some(c) = case {
@@ -888,21 +1099,23 @@ fn flatten_method(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng) {
         if terminal || idx + 1 >= n {
             args.push(ast.nil());
         } else {
-            args.push(ast.num(states[idx + 1] as f64));
+            // next rank from the table the artifact rebuilt at load time
+            let st = ast.var(store);
+            let key = ast.num((base + r + 1) as f64);
+            args.push(ast.index_bracket(st, key));
         }
         args.extend(param_vars.iter().copied());
         if vararg_body {
             args.push(ast.vararg());
         }
         body_stmts.push(ast.add(Kind::Return { args }));
-        leaves.push((state, ast.block(body_stmts)));
+        leaves.push(((r + 1) as i64, ast.block(body_stmts)));
     }
 
     fn tree(
         ast: &mut Ast,
         rng: &mut crate::rng::Rng,
         xp: SymId,
-        table: SymId,
         leaves: &[(i64, NodeId)],
         l: usize,
         r: usize,
@@ -911,23 +1124,23 @@ fn flatten_method(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng) {
             return leaves[l].1;
         }
         let mid = l + (r - l) / 2;
-        let left = tree(ast, rng, xp, table, leaves, l, mid);
-        let right = tree(ast, rng, xp, table, leaves, mid, r);
+        let left = tree(ast, rng, xp, leaves, l, mid);
+        let right = tree(ast, rng, xp, leaves, mid, r);
         let style = rng.range(1, 3);
-        let tmid = {
-            let base = ast.var(table);
-            let key = ast.num(mid as f64);
-            ast.index_bracket(base, key)
-        };
         let x = ast.var(xp);
+        // leaves are laid out by rank, so the split is the literal boundary
         let cond = match style {
-            1 => ast.add(Kind::Le { lhs: x, rhs: tmid }),
-            2 => ast.add(Kind::Ge { lhs: tmid, rhs: x }),
+            1 => {
+                let mid_n = ast.num(mid as f64);
+                ast.add(Kind::Le { lhs: x, rhs: mid_n })
+            }
+            2 => {
+                let mid_n = ast.num(mid as f64);
+                ast.add(Kind::Ge { lhs: mid_n, rhs: x })
+            }
             _ => {
-                let base = ast.var(table);
-                let key = ast.num((mid + 1) as f64);
-                let rhs = ast.index_bracket(base, key);
-                ast.add(Kind::Lt { lhs: x, rhs })
+                let next = ast.num((mid + 1) as f64);
+                ast.add(Kind::Lt { lhs: x, rhs: next })
             }
         };
         let ifn = ast.add(Kind::If {
@@ -939,7 +1152,7 @@ fn flatten_method(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng) {
         ast.block(vec![ifn])
     }
 
-    let step_tree = tree(ast, rng, xp, table, &leaves, 0, n);
+    let step_tree = tree(ast, rng, xp, &leaves, 0, n);
     let mut step_args: Vec<NodeId> = vec![ast.var(xp)];
     step_args.extend(params.iter().map(|p| ast.var(*p)));
     if vararg_body {
@@ -1002,16 +1215,14 @@ fn flatten_method(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng) {
             body: pack_body,
         }));
     }
-    out.push(tbl_decl);
     out.push(step_fn);
 
     let state_decl = {
-        let base = ast.var(table);
-        let key = ast.num((rank[0] + 1) as f64);
-        let init = ast.index_bracket(base, key);
+        // case 0 starts the machine, at whatever rank it was shuffled onto
+        let start = ast.num((perm[0] + 1) as f64);
         ast.add(Kind::LocalDecl {
             syms: vec![xo],
-            exprs: vec![init],
+            exprs: vec![start],
             ids: Vec::new(),
         })
     };
@@ -1083,11 +1294,33 @@ pub(crate) fn flatten_dispatch(ast: &mut Ast, rng: &mut crate::rng::Rng) {
             _ => {}
         }
     }
+    // one table for every machine in the file: the edges are rebuilt once, when
+    // the chunk loads, and each step reads `store[<literal>]`
+    let store = ast.fresh_sym();
+    let mut inits: Vec<NodeId> = Vec::new();
+    let mut slot = 0usize;
     for b in fns {
-        flatten_method(ast, b, rng);
+        flatten_method(ast, b, rng, store, &mut slot, &mut inits);
     }
     if let Kind::Top { body } = ast.node(ast.root).kind {
-        flatten_method(ast, body, rng);
+        flatten_method(ast, body, rng, store, &mut slot, &mut inits);
+    }
+    if !inits.is_empty() {
+        let empty = ast.add(Kind::Table { entries: Vec::new() });
+        let decl = ast.add(Kind::LocalDecl {
+            syms: vec![store],
+            exprs: vec![empty],
+            ids: Vec::new(),
+        });
+        let mut prelude: Vec<NodeId> = vec![decl];
+        prelude.extend(inits);
+        if let Kind::Top { body } = ast.node_mut(ast.root).kind {
+            if let Kind::Block { stmts } = &mut ast.node_mut(body).kind {
+                let mut all = prelude;
+                all.extend(std::mem::take(stmts));
+                *stmts = all;
+            }
+        }
     }
 }
 
