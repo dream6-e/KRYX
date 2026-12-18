@@ -589,12 +589,12 @@ fn flatten_method_legacy(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng)
     fn leaf(
         ast: &mut Ast,
         state: crate::ast::SymId,
-        table: crate::ast::SymId,
+        values: &[i64],
         idx: usize,
         case: Option<NodeId>,
         terminal: bool,
-        total: usize,
     ) -> NodeId {
+        let total = values.len();
         let mut body_stmts = Vec::new();
         if let Some(c) = case {
             body_stmts.push(c);
@@ -604,9 +604,7 @@ fn flatten_method_legacy(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng)
             let rhs = if idx + 1 == total {
                 ast.num(0.0)
             } else {
-                let base = ast.var(table);
-                let key = ast.num((idx + 2) as f64);
-                ast.index_bracket(base, key)
+                ast.num(values[idx + 1] as f64)
             };
             let next = ast.add(Kind::Assign {
                 lhs: vec![lhs],
@@ -621,17 +619,18 @@ fn flatten_method_legacy(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng)
         ast: &mut Ast,
         state: crate::ast::SymId,
         table: crate::ast::SymId,
+        values: &[i64],
         cases: &[(Option<NodeId>, bool)],
         l: usize,
         r: usize,
     ) -> NodeId {
         if r - l == 1 {
             let (case, terminal) = cases[l];
-            return leaf(ast, state, table, l, case, terminal, cases.len());
+            return leaf(ast, state, values, l, case, terminal);
         }
         let mid = (l + r) / 2;
-        let left = tree(ast, state, table, cases, l, mid);
-        let right = tree(ast, state, table, cases, mid, r);
+        let left = tree(ast, state, table, values, cases, l, mid);
+        let right = tree(ast, state, table, values, cases, mid, r);
         let lhs = ast.add(Kind::Var { sym: state });
         let base = ast.var(table);
         let key = ast.num(mid as f64);
@@ -647,7 +646,7 @@ fn flatten_method_legacy(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng)
     }
 
     let cases_ref = cases.clone();
-    let tree_block = tree(ast, state, table, &cases_ref, 0, cases.len());
+    let tree_block = tree(ast, state, table, &values, &cases_ref, 0, cases.len());
     let lhs = ast.add(Kind::Var { sym: state });
     let zero = ast.num(0.0);
     let done_cond = ast.add(Kind::Eq { lhs, rhs: zero });
@@ -855,6 +854,29 @@ fn flatten_method(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng) {
         }
     }
 
+    // the dispatch bounds live in one flat table (sorted state values), so the
+    // tree compares against `t[k]` instead of a literal, and the leaves no
+    // longer need their own `if X == <state>` test
+    let table = ast.fresh_sym();
+    let mut entries: Vec<NodeId> = Vec::with_capacity(n);
+    for &(state, _) in order.iter() {
+        let v = ast.num(state as f64);
+        entries.push(ast.add(Kind::TableEntry { value: v }));
+    }
+    let tbl = ast.add(Kind::Table { entries });
+    let tbl_decl = ast.add(Kind::LocalDecl {
+        syms: vec![table],
+        exprs: vec![tbl],
+        ids: Vec::new(),
+    });
+
+    // position of every case inside the sorted table, so a leaf can address the
+    // state of the *next statement* without writing its value out literally
+    let mut rank = vec![0usize; n];
+    for (pos, &(_, idx)) in order.iter().enumerate() {
+        rank[idx] = pos;
+    }
+
     let mut leaves: Vec<(i64, NodeId)> = Vec::with_capacity(n);
     for &(state, idx) in order.iter() {
         let (case, terminal) = cases[idx];
@@ -862,38 +884,25 @@ fn flatten_method(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng) {
         if let Some(c) = case {
             body_stmts.push(c);
         }
-        let next = if terminal || idx + 1 >= n {
-            None
-        } else {
-            Some(states[idx + 1])
-        };
         let mut args: Vec<NodeId> = Vec::new();
-        match next {
-            Some(v) => args.push(ast.num(v as f64)),
-            None => args.push(ast.nil()),
+        if terminal || idx + 1 >= n {
+            args.push(ast.nil());
+        } else {
+            args.push(ast.num(states[idx + 1] as f64));
         }
         args.extend(param_vars.iter().copied());
         if vararg_body {
             args.push(ast.vararg());
         }
         body_stmts.push(ast.add(Kind::Return { args }));
-        let lhs = ast.var(xp);
-        let rhs = ast.num(state as f64);
-        let cond = ast.add(Kind::Eq { lhs, rhs });
-        let b = ast.block(body_stmts);
-        let ifn = ast.add(Kind::If {
-            cond,
-            body: b,
-            elseifs: Vec::new(),
-            elsebody: None,
-        });
-        leaves.push((state, ast.block(vec![ifn])));
+        leaves.push((state, ast.block(body_stmts)));
     }
 
     fn tree(
         ast: &mut Ast,
         rng: &mut crate::rng::Rng,
         xp: SymId,
+        table: SymId,
         leaves: &[(i64, NodeId)],
         l: usize,
         r: usize,
@@ -902,37 +911,35 @@ fn flatten_method(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng) {
             return leaves[l].1;
         }
         let mid = l + (r - l) / 2;
-        let left = tree(ast, rng, xp, leaves, l, mid);
-        let right = tree(ast, rng, xp, leaves, mid, r);
-        let bound = (leaves[mid - 1].0 + leaves[mid].0) as f64 / 2.0;
+        let left = tree(ast, rng, xp, table, leaves, l, mid);
+        let right = tree(ast, rng, xp, table, leaves, mid, r);
         let style = rng.range(1, 3);
-        let (cond, tblock, fblock) = match style {
-            1 => {
-                let x = ast.var(xp);
-                let b = ast.num(bound);
-                (ast.add(Kind::Lt { lhs: x, rhs: b }), left, right)
-            }
-            2 => {
-                let b = ast.num(bound);
-                let x = ast.var(xp);
-                (ast.add(Kind::Gt { lhs: b, rhs: x }), left, right)
-            }
+        let tmid = {
+            let base = ast.var(table);
+            let key = ast.num(mid as f64);
+            ast.index_bracket(base, key)
+        };
+        let x = ast.var(xp);
+        let cond = match style {
+            1 => ast.add(Kind::Le { lhs: x, rhs: tmid }),
+            2 => ast.add(Kind::Ge { lhs: tmid, rhs: x }),
             _ => {
-                let x = ast.var(xp);
-                let b = ast.num(bound);
-                (ast.add(Kind::Gt { lhs: x, rhs: b }), right, left)
+                let base = ast.var(table);
+                let key = ast.num((mid + 1) as f64);
+                let rhs = ast.index_bracket(base, key);
+                ast.add(Kind::Lt { lhs: x, rhs })
             }
         };
         let ifn = ast.add(Kind::If {
             cond,
-            body: tblock,
+            body: left,
             elseifs: Vec::new(),
-            elsebody: Some(fblock),
+            elsebody: Some(right),
         });
         ast.block(vec![ifn])
     }
 
-    let step_tree = tree(ast, rng, xp, &leaves, 0, n);
+    let step_tree = tree(ast, rng, xp, table, &leaves, 0, n);
     let mut step_args: Vec<NodeId> = vec![ast.var(xp)];
     step_args.extend(params.iter().map(|p| ast.var(*p)));
     if vararg_body {
@@ -995,10 +1002,13 @@ fn flatten_method(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng) {
             body: pack_body,
         }));
     }
+    out.push(tbl_decl);
     out.push(step_fn);
 
     let state_decl = {
-        let init = ast.num(states[0] as f64);
+        let base = ast.var(table);
+        let key = ast.num((rank[0] + 1) as f64);
+        let init = ast.index_bracket(base, key);
         ast.add(Kind::LocalDecl {
             syms: vec![xo],
             exprs: vec![init],
