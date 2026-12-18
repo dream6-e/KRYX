@@ -21,11 +21,11 @@ impl Step for Vmify {
 
     fn apply(&mut self, ast: &mut Ast, ctx: &mut StepCtx) -> Result<Option<Ast>, Error> {
         if ast.line_mode {
-            crate::steps::flatten_dispatch(ast);
+            crate::steps::flatten_dispatch(ast, ctx.rng);
             return Ok(None);
         }
         if crate::steps::has_class(ast) {
-            crate::steps::flatten_dispatch(ast);
+            crate::steps::flatten_dispatch(ast, ctx.rng);
             return Ok(None);
         }
         let proto = crate::vm::compile(ast)?;

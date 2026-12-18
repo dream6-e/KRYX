@@ -243,7 +243,7 @@ impl Step for WrapInFunction {
             && crate::steps::ast_uses(ast, &[b"coroutine"])
         {
             if !ast.dispatched {
-                crate::steps::flatten_dispatch(ast);
+                crate::steps::flatten_dispatch(ast, ctx.rng);
             }
             return Ok(None);
         }

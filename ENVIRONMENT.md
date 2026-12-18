@@ -428,7 +428,8 @@ Medium 77,832 → 78,067 B、Strong 104,897 → 105,122 B。
 产物里的样子：
 
 ```lua
-local n=0x1;while true do if n==0x1 then return s[c+0x70c7]end;if n==0 then break end end
+local function j(z)if z==0x17D5d then B=e(g[n+0XFDDa]);return nil end end
+local p=97629;while p do p=j(p)end
 local k=314e-2;local Q=0xfF;local N=-0x2a;local P=0xB664d3
 ```
 
@@ -595,8 +596,8 @@ P[meta] = nil         -- 元数据用完即删
 | Minify | 323 B | 323 B（无 VM） |
 | Cff / Vmify | 19,207 B | 22,197 B |
 | Weak | 24,332 B | 26,592 B |
-| Medium | 41,799 B | 44,377 B（Luau 44,754 B） |
-| Strong | 48,917 B | 44,245 B |
+| Medium | 41,799 B | 54,720 B（Luau 55,480 B） |
+| Strong | 48,917 B | 55,353 B（Luau 56,061 B） |
 
 > 小样例这五行的「现在」列已按**合并上游 V1.1 之后**的版本重新测量（见 §16）；
 > 上表 12.6 KB 大样例的数字是合并前的量级参考（样例本体不在仓库里）。
@@ -697,8 +698,8 @@ Luraph 版式做的：Ascii85 载荷不是 `local A=[[…]]` 这样的独立变�
 
 | 产物 | 未压缩 | `Medium` | `Packed` |
 |------|-------|---------|---------|
-| examples/medium（Lua51） | 246 B | 44,377 B | **21,800 B**（-51%） |
-| examples/medium（Luau） | 246 B | 44,754 B | **21,995 B**（-51%） |
+| examples/medium（Lua51） | 246 B | 54,720 B | **25,615 B**（-53%） |
+| examples/medium（Luau） | 246 B | 55,480 B | **25,825 B**（-53%） |
 | 12.6 KB 大样例 | 12,556 B | 177,434 B | **115,955 B**（-35%） |
 
 > examples/medium 两行按当前版本（已合并上游 V1.1）重新生成；「12.6 KB 大样例」两列是合并前的
@@ -709,10 +710,12 @@ Luraph 版式做的：Ascii85 载荷不是 `local A=[[…]]` 这样的独立变�
 
 | 产物 | Medium | Packed |
 |------|--------|--------|
-| examples/medium（lua5.1） | 5.2 ms | 30.7 ms |
+| examples/medium（lua5.1） | 7.0 ms | 37.4 ms |
 | 12.6 KB 大样例（lua5.1） | 61.5 ms | 221.0 ms |
 
-也就是说：小产物省一半体积、多 ~27 ms；大产物省三分之一、多 ~159 ms。
+也就是说：小产物省一半体积、多 ~30 ms；大产物省三分之一、多 ~159 ms。
+（examples/medium 这行是按当前版本重测的，运行期因为平坦化改用返回值式状态机比上一版慢约 35%；
+12.6 KB 大样例那一行仍是上一版测量值，样例本体不在仓库里。）
 纯 Lua 解压是逐 bit 的，成本随产物线性增长 —— 这与 §13 的字节码解码（20 ms 量级）是两笔独立开销。
 
 ### 15.5 装载器加固：`loadstring` 被 hook 时喂垃圾
@@ -818,9 +821,18 @@ leakD-rs --preset Packed --seed 42 --nocolors --Lua51 --out out.lua in.lua
 * `cargo test -p prom-core`：31 passed，仍只有既有的 `num::g_format_basics` 失败（与合并前一致）；
 * `verify.sh`（Minify/Weak/Cff/Vmify/Medium/Strong × 4 fixtures × Lua 5.1/Luau）：**48/48**；
 * `PRESETS=Packed verify.sh`：**8/8**；
-* `examples/medium`（seed 42）：Medium 44,377 B（Luau 44,754 B）、Packed 21,800 B（Luau 21,995 B），
+* 控制流平坦化的版式已改成「返回值式状态机」：`local function step(o, a, b) ... return <下一状态>, a, b end`
+  + `local o = <随机 5 位数>; while o do o, a, b = step(o, a, b) end`；`return` 的实参先打包成
+  `{n = select("#", ...), ...}`，整机跑完后用 `unpack(t, 1, t.n)` 还原（函数正常走完不留返回值时
+  不还原，保持隐式 `return`）；局部量超过 60 个（Lua 5.1 的 upvalue 上限）时回落到「原地分发」的旧版式；
+* `examples/medium`（seed 42）：Medium 54,720 B（Luau 55,480 B）、Packed 25,615 B（Luau 25,825 B），
   两个解释器输出都是 `deobf baby ez`。
 
-体积的净效果：VM 运行期因为新指令和权重分派变大（`Cff`/`Vmify`/`Medium` 各涨约 2–3 KB），
-但 `Pack` 之后反而更小（21,800 B，-51%），`Strong` 也从 50,662 B 降到 44,245 B
-（主要是 `NumbersToExpressions` 的精度/随机量改进加上 `HoistVmStrings` 的压缩收益）。
+体积的净效果：VM 运行期因为新指令和权重分派变大（`Cff`/`Vmify`/`Medium` 各涨约 2–3 KB）；
+控制流平坦化改成**返回值式状态机**（`while o do o, a, b = step(o, a, b) end`，每个分支
+`return <下一状态>, <局部量快照>`）之后，因为每个分支都要把线程化的局部量再写一遍，
+`Medium` 从 44,377 B 涨到 54,720 B、`Strong` 从 44,245 B 涨到 55,353 B（约 +23%），
+`Pack` 整包压缩后是 25,615 B（-53%）。这是本轮主动换版式付出的体积代价，
+换来的是样本那种「状态由返回值携带」的形态：状态号是随机的 5 位数（不是顺序的 1/2/3），
+分支按状态值排成二叉比较树，局部量只在分支里被引用、且不被闭包捕获时才进快照；
+捕获给闭包的局部量继续留在函数帧里共享（否则闭包会看到过期的副本）。

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use crate::ast::{Ast, Kind, NodeId};
+use crate::ast::{Ast, Kind, NodeId, SymId};
 use crate::pipeline::{ConfVal, Config, StepSpec};
 use crate::rng::Rng;
 use crate::Error;
@@ -291,7 +291,191 @@ pub mod watermark;
 pub mod watermark_check;
 pub mod wrap_in_function;
 
-fn flatten_method(ast: &mut Ast, body: NodeId) {
+// syms referenced by the given statements (closures included)
+fn referenced_syms(ast: &Ast, roots: &[NodeId]) -> std::collections::HashSet<SymId> {
+    let mut out = std::collections::HashSet::new();
+    for root in roots {
+        for n in ast.collect(*root) {
+            match ast.kind(n) {
+                Kind::Var { sym } | Kind::AssignVar { sym } => {
+                    out.insert(*sym);
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+// syms a closure inside these statements captures: those must keep sharing one
+// variable, so they stay upvalues instead of becoming step parameters
+fn closure_syms(ast: &Ast, roots: &[NodeId]) -> std::collections::HashSet<SymId> {
+    let mut fns = Vec::new();
+    for root in roots {
+        for n in ast.collect(*root) {
+            if matches!(
+                ast.kind(n),
+                Kind::FuncLit { .. }
+                    | Kind::FuncDecl { .. }
+                    | Kind::LocalFuncDecl { .. }
+                    | Kind::ClassMethod { .. }
+            ) {
+                fns.push(n);
+            }
+        }
+    }
+    let mut out = std::collections::HashSet::new();
+    for f in fns {
+        for n in ast.collect(f) {
+            match ast.kind(n) {
+                Kind::Var { sym } | Kind::AssignVar { sym } => {
+                    out.insert(*sym);
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+// `return` anywhere inside the flattened statements has to leave the step
+// function, so it becomes "store the values, then report the end state"
+fn lower_returns(
+    ast: &mut Ast,
+    block: NodeId,
+    ret_sym: SymId,
+    pack_sym: SymId,
+    params: &[NodeId],
+    vararg: bool,
+) {
+    let stmts = match ast.kind(block).clone() {
+        Kind::Block { stmts } => stmts,
+        _ => return,
+    };
+    let mut out: Vec<NodeId> = Vec::with_capacity(stmts.len());
+    for s in stmts {
+        match ast.kind(s).clone() {
+            Kind::Return { args } => {
+                let sp = ast.span(s);
+                let call = {
+                    let p = ast.var(pack_sym);
+                    ast.call(p, args)
+                };
+                let lhs = ast.add(Kind::AssignVar { sym: ret_sym });
+                let store = ast.add(Kind::Assign {
+                    lhs: vec![lhs],
+                    rhs: vec![call],
+                });
+                ast.node_mut(store).span = sp;
+                let mut rargs: Vec<NodeId> = vec![ast.nil()];
+                rargs.extend(params.iter().copied());
+                if vararg {
+                    rargs.push(ast.vararg());
+                }
+                let ret = ast.add(Kind::Return { args: rargs });
+                ast.node_mut(ret).span = sp;
+                out.push(store);
+                out.push(ret);
+            }
+            Kind::If {
+                cond,
+                body,
+                elseifs,
+                elsebody,
+            } => {
+                lower_returns(ast, body, ret_sym, pack_sym, params, vararg);
+                for e in elseifs.iter() {
+                    lower_returns(ast, e.body, ret_sym, pack_sym, params, vararg);
+                }
+                if let Some(eb) = elsebody {
+                    lower_returns(ast, eb, ret_sym, pack_sym, params, vararg);
+                }
+                let _ = cond;
+                out.push(s);
+            }
+            Kind::While { .. }
+            | Kind::For { .. }
+            | Kind::ForIn { .. }
+            | Kind::Repeat { .. }
+            | Kind::Do { .. } => {
+                let mut kids = Vec::new();
+                ast.children(s, &mut kids);
+                for k in kids {
+                    lower_returns(ast, k, ret_sym, pack_sym, params, vararg);
+                }
+                out.push(s);
+            }
+            _ => out.push(s),
+        }
+    }
+    if let Kind::Block { stmts } = &mut ast.node_mut(block).kind {
+        *stmts = out;
+    }
+}
+
+fn contains_return(ast: &Ast, root: NodeId) -> bool {
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        match ast.kind(n) {
+            Kind::Return { .. } => return true,
+            Kind::FuncLit { .. }
+            | Kind::FuncDecl { .. }
+            | Kind::LocalFuncDecl { .. }
+            | Kind::ClassMethod { .. } => continue,
+            _ => {}
+        }
+        let mut kids = Vec::new();
+        ast.children(n, &mut kids);
+        stack.extend(kids.iter().copied());
+    }
+    false
+}
+
+// `...` cannot cross a non vararg helper, so a body that reads varargs keeps a
+// vararg step function (the super power of `return x, a, ...`).
+fn uses_vararg(ast: &Ast, root: NodeId) -> bool {
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        match ast.kind(n) {
+            Kind::Vararg => return true,
+            Kind::FuncLit { .. }
+            | Kind::FuncDecl { .. }
+            | Kind::LocalFuncDecl { .. }
+            | Kind::ClassMethod { .. } => continue,
+            _ => {}
+        }
+        let mut kids = Vec::new();
+        ast.children(n, &mut kids);
+        stack.extend(kids.iter().copied());
+    }
+    false
+}
+
+fn rewrite_syms(ast: &mut Ast, root: NodeId, map: &std::collections::HashMap<SymId, SymId>) {
+    for n in ast.collect(root) {
+        match ast.kind(n).clone() {
+            Kind::Var { sym } => {
+                if let Some(new) = map.get(&sym).copied() {
+                    if let Kind::Var { sym } = &mut ast.node_mut(n).kind {
+                        *sym = new;
+                    }
+                }
+            }
+            Kind::AssignVar { sym } => {
+                if let Some(new) = map.get(&sym).copied() {
+                    if let Kind::AssignVar { sym } = &mut ast.node_mut(n).kind {
+                        *sym = new;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// Fallback for bodies where a step function would need too many upvalues
+// (Lua 5.1 allows 60): keep everything in one function and dispatch in place.
+fn flatten_method_legacy(ast: &mut Ast, body: NodeId) {
     let stmts = match ast.kind(body).clone() {
         Kind::Block { stmts } => stmts,
         _ => return,
@@ -469,7 +653,389 @@ fn flatten_method(ast: &mut Ast, body: NodeId) {
     }
 }
 
-pub(crate) fn flatten_dispatch(ast: &mut Ast) {
+
+// Control flow flattening in the "multi return state machine" shape:
+//
+//   local function S(X, p1, p2, ...)      -- one branch per original statement
+//       if X < t then ... end             -- the branches are not in source order
+//       ...                               -- every branch ends with
+//   end                                   --   return <next state>, p1, p2, ...
+//   local X = <random state>
+//   while X do X, a, b = S(X, a, b) end
+//   return H(R, 1, R.n)                   -- only when the body returns values
+fn flatten_method(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng) {
+    let stmts = match ast.kind(body).clone() {
+        Kind::Block { stmts } => stmts,
+        _ => return,
+    };
+    if stmts.is_empty() {
+        return;
+    }
+    let mut hoisted = Vec::new();
+    let mut locals: Vec<SymId> = Vec::new();
+    let mut cases: Vec<(Option<NodeId>, bool)> = Vec::new();
+    for s in stmts {
+        match ast.kind(s).clone() {
+            Kind::Nop => {}
+            Kind::LocalDecl { syms, exprs, .. } => {
+                let d = ast.add(Kind::LocalDecl {
+                    syms: syms.clone(),
+                    exprs: Vec::new(),
+                    ids: Vec::new(),
+                });
+                let sp = ast.span(s);
+                ast.node_mut(d).span = sp;
+                hoisted.push(d);
+                locals.extend(syms.iter().copied());
+                if !exprs.is_empty() {
+                    let lhs: Vec<NodeId> = syms
+                        .iter()
+                        .map(|x| ast.add(Kind::AssignVar { sym: *x }))
+                        .collect();
+                    let node = ast.add(Kind::Assign { lhs, rhs: exprs });
+                    ast.node_mut(node).span = sp;
+                    cases.push((Some(node), false));
+                }
+            }
+            Kind::LocalFuncDecl { .. } => {
+                // Keep the declaration form: Luau derives function debug names
+                // from `local function f` declarations, not from assignments.
+                // The body has already been flattened in place.
+                hoisted.push(s);
+            }
+            Kind::Class {
+                modifier,
+                open,
+                name,
+                target: _,
+                sym,
+                super_,
+                members,
+            } if sym.is_some() && modifier != crate::ast::ClassModifier::None => {
+                let sym = sym.unwrap();
+                let d = ast.add(Kind::LocalDecl {
+                    syms: vec![sym],
+                    exprs: Vec::new(),
+                    ids: Vec::new(),
+                });
+                let sp = ast.span(s);
+                ast.node_mut(d).span = sp;
+                hoisted.push(d);
+                locals.push(sym);
+                let target = Some(ast.add(Kind::Var { sym }));
+                let node = ast.add(Kind::Class {
+                    modifier: crate::ast::ClassModifier::None,
+                    open,
+                    name,
+                    target,
+                    sym: None,
+                    super_,
+                    members,
+                });
+                ast.node_mut(node).span = sp;
+                cases.push((Some(node), false));
+            }
+            Kind::Return { .. } => cases.push((Some(s), true)),
+            _ => cases.push((Some(s), false)),
+        }
+    }
+    if cases.is_empty() {
+        return;
+    }
+
+    // only locals the statements actually touch travel through the step tuple,
+    // and never one that a closure inside those statements captures
+    let case_nodes: Vec<NodeId> = cases.iter().filter_map(|(c, _)| *c).collect();
+    let touched = referenced_syms(ast, &case_nodes);
+    // any closure in the body keeps sharing the outer variable, whether it
+    // sits in a statement or in one of the hoisted `local function` decls
+    let captured = closure_syms(ast, &[body]);
+    let mut threaded: Vec<SymId> = Vec::new();
+    for s in locals.iter().copied() {
+        if touched.contains(&s) && !captured.contains(&s) && !threaded.contains(&s) {
+            threaded.push(s);
+        }
+    }
+    // a step function may only hold 60 upvalues in Lua 5.1: every local we
+    // cannot thread would cost one, so fall back to the in place dispatcher
+    let upvalue_estimate = touched.len().saturating_sub(threaded.len());
+    if upvalue_estimate > 45 {
+        flatten_method_legacy(ast, body);
+        return;
+    }
+    let params: Vec<SymId> = threaded.iter().map(|_| ast.fresh_sym()).collect();
+    if !params.is_empty() {
+        let map: std::collections::HashMap<SymId, SymId> =
+            threaded.iter().copied().zip(params.iter().copied()).collect();
+        let nodes: Vec<NodeId> = cases.iter().filter_map(|(c, _)| *c).collect();
+        for n in nodes {
+            rewrite_syms(ast, n, &map);
+        }
+    }
+
+    let n = cases.len();
+    // random state numbers, at most five digits, never zero (zero ends the loop)
+    let mut states: Vec<i64> = Vec::with_capacity(n);
+    let mut used = std::collections::HashSet::new();
+    while states.len() < n {
+        let v = rng.range(1024, 99999);
+        if used.insert(v) {
+            states.push(v);
+        }
+    }
+    // the dispatch tree is ordered by value, so the source order is not visible
+    let mut order: Vec<(i64, usize)> = states.iter().copied().zip(0..n).collect();
+    order.sort_by_key(|(v, _)| *v);
+
+    let xp = ast.fresh_sym();
+    let xo = ast.fresh_sym();
+    let step_sym = ast.fresh_sym();
+    let param_vars: Vec<NodeId> = params.iter().map(|p| ast.var(*p)).collect();
+    let vararg_body = case_nodes.iter().any(|c| uses_vararg(ast, *c));
+    let has_return = case_nodes.iter().any(|c| contains_return(ast, *c));
+    let ret_sym = ast.fresh_sym();
+    let pack_sym = ast.fresh_sym();
+    let unpack_sym = ast.fresh_sym();
+    if has_return {
+        // a `return` stores its values and ends the machine: the bare form
+        // becomes the store itself, nested ones are rewritten in place
+        for (case, terminal) in cases.iter_mut() {
+            let Some(c) = *case else { continue };
+            if *terminal {
+                let Kind::Return { args } = ast.kind(c).clone() else {
+                    continue;
+                };
+                let sp = ast.span(c);
+                let call = {
+                    let p = ast.var(pack_sym);
+                    ast.call(p, args)
+                };
+                let lhs = ast.add(Kind::AssignVar { sym: ret_sym });
+                let store = ast.add(Kind::Assign {
+                    lhs: vec![lhs],
+                    rhs: vec![call],
+                });
+                ast.node_mut(store).span = sp;
+                *case = Some(store);
+            } else {
+                // the case is a single statement: wrap it so nested returns
+                // (inside `if`/loops) are rewritten around it
+                let sp = ast.span(c);
+                let blk = ast.add(Kind::Block { stmts: vec![c] });
+                ast.node_mut(blk).span = sp;
+                lower_returns(ast, blk, ret_sym, pack_sym, &param_vars, vararg_body);
+                let stmts = match ast.kind(blk).clone() {
+                    Kind::Block { stmts } => stmts,
+                    _ => vec![c],
+                };
+                *case = Some(if stmts.len() == 1 { stmts[0] } else { blk });
+            }
+        }
+    }
+
+    let mut leaves: Vec<(i64, NodeId)> = Vec::with_capacity(n);
+    for &(state, idx) in order.iter() {
+        let (case, terminal) = cases[idx];
+        let mut body_stmts: Vec<NodeId> = Vec::new();
+        if let Some(c) = case {
+            body_stmts.push(c);
+        }
+        let next = if terminal || idx + 1 >= n {
+            None
+        } else {
+            Some(states[idx + 1])
+        };
+        let mut args: Vec<NodeId> = Vec::new();
+        match next {
+            Some(v) => args.push(ast.num(v as f64)),
+            None => args.push(ast.nil()),
+        }
+        args.extend(param_vars.iter().copied());
+        if vararg_body {
+            args.push(ast.vararg());
+        }
+        body_stmts.push(ast.add(Kind::Return { args }));
+        let lhs = ast.var(xp);
+        let rhs = ast.num(state as f64);
+        let cond = ast.add(Kind::Eq { lhs, rhs });
+        let b = ast.block(body_stmts);
+        let ifn = ast.add(Kind::If {
+            cond,
+            body: b,
+            elseifs: Vec::new(),
+            elsebody: None,
+        });
+        leaves.push((state, ast.block(vec![ifn])));
+    }
+
+    fn tree(
+        ast: &mut Ast,
+        rng: &mut crate::rng::Rng,
+        xp: SymId,
+        leaves: &[(i64, NodeId)],
+        l: usize,
+        r: usize,
+    ) -> NodeId {
+        if r - l == 1 {
+            return leaves[l].1;
+        }
+        let mid = l + (r - l) / 2;
+        let left = tree(ast, rng, xp, leaves, l, mid);
+        let right = tree(ast, rng, xp, leaves, mid, r);
+        let bound = (leaves[mid - 1].0 + leaves[mid].0) as f64 / 2.0;
+        let style = rng.range(1, 3);
+        let (cond, tblock, fblock) = match style {
+            1 => {
+                let x = ast.var(xp);
+                let b = ast.num(bound);
+                (ast.add(Kind::Lt { lhs: x, rhs: b }), left, right)
+            }
+            2 => {
+                let b = ast.num(bound);
+                let x = ast.var(xp);
+                (ast.add(Kind::Gt { lhs: b, rhs: x }), left, right)
+            }
+            _ => {
+                let x = ast.var(xp);
+                let b = ast.num(bound);
+                (ast.add(Kind::Gt { lhs: x, rhs: b }), right, left)
+            }
+        };
+        let ifn = ast.add(Kind::If {
+            cond,
+            body: tblock,
+            elseifs: Vec::new(),
+            elsebody: Some(fblock),
+        });
+        ast.block(vec![ifn])
+    }
+
+    let step_tree = tree(ast, rng, xp, &leaves, 0, n);
+    let mut step_args: Vec<NodeId> = vec![ast.var(xp)];
+    step_args.extend(params.iter().map(|p| ast.var(*p)));
+    if vararg_body {
+        step_args.push(ast.vararg());
+    }
+    let step_fn = ast.add(Kind::LocalFuncDecl {
+        sym: step_sym,
+        args: step_args,
+        body: step_tree,
+    });
+
+    let mut out = hoisted;
+    if has_return {
+        // the return values are packed so the driver can hand them back out
+        out.push(ast.add(Kind::LocalDecl {
+            syms: vec![ret_sym],
+            exprs: Vec::new(),
+            ids: Vec::new(),
+        }));
+        let table_unpack = {
+            let t = ast.global("table");
+            ast.index_str(t, "unpack")
+        };
+        let unpack_global = ast.global("unpack");
+        let either = ast.add(Kind::Or {
+            lhs: table_unpack,
+            rhs: unpack_global,
+        });
+        out.push(ast.add(Kind::LocalDecl {
+            syms: vec![unpack_sym],
+            exprs: vec![either],
+            ids: Vec::new(),
+        }));
+        let pack_table = {
+            let va = ast.vararg();
+            let select = ast.global("select");
+            let hash = ast.string("#");
+            let count = ast.call(select, vec![hash, va]);
+            let key = ast.string("n");
+            let keyed = ast.add(Kind::KeyedEntry {
+                key,
+                value: count,
+            });
+            let tail = ast.vararg();
+            let item = ast.add(Kind::TableEntry { value: tail });
+            ast.add(Kind::Table {
+                entries: vec![keyed, item],
+            })
+        };
+        let pack_body = {
+            let ret = ast.add(Kind::Return {
+                args: vec![pack_table],
+            });
+            ast.block(vec![ret])
+        };
+        let pack_args = vec![ast.vararg()];
+        out.push(ast.add(Kind::LocalFuncDecl {
+            sym: pack_sym,
+            args: pack_args,
+            body: pack_body,
+        }));
+    }
+    out.push(step_fn);
+
+    let state_decl = {
+        let init = ast.num(states[0] as f64);
+        ast.add(Kind::LocalDecl {
+            syms: vec![xo],
+            exprs: vec![init],
+            ids: Vec::new(),
+        })
+    };
+    out.push(state_decl);
+
+    let while_node = {
+        let mut lhs: Vec<NodeId> = vec![ast.add(Kind::AssignVar { sym: xo })];
+        let mut call_args: Vec<NodeId> = vec![ast.var(xo)];
+        for s in threaded.iter().copied() {
+            lhs.push(ast.add(Kind::AssignVar { sym: s }));
+            call_args.push(ast.var(s));
+        }
+        if vararg_body {
+            call_args.push(ast.vararg());
+        }
+        let call = {
+            let f = ast.var(step_sym);
+            ast.call(f, call_args)
+        };
+        let assign = ast.add(Kind::Assign {
+            lhs,
+            rhs: vec![call],
+        });
+        let body = ast.block(vec![assign]);
+        let cond = ast.var(xo);
+        ast.add(Kind::While { body, cond })
+    };
+    out.push(while_node);
+
+    if has_return {
+        // a body that falls off its end never filled the buffer: just end
+        let call = {
+            let h = ast.var(unpack_sym);
+            let r = ast.var(ret_sym);
+            let one = ast.num(1.0);
+            let buf = ast.var(ret_sym);
+            let len = ast.index_str(buf, "n");
+            ast.call(h, vec![r, one, len])
+        };
+        let ret = ast.add(Kind::Return { args: vec![call] });
+        let cond = ast.var(ret_sym);
+        let body = ast.block(vec![ret]);
+        out.push(ast.add(Kind::If {
+            cond,
+            body,
+            elseifs: Vec::new(),
+            elsebody: None,
+        }));
+    }
+
+    if let Kind::Block { stmts } = &mut ast.node_mut(body).kind {
+        *stmts = out;
+    }
+}
+
+pub(crate) fn flatten_dispatch(ast: &mut Ast, rng: &mut crate::rng::Rng) {
     if ast.dispatched || ast.line_mode {
         return;
     }
@@ -486,10 +1052,10 @@ pub(crate) fn flatten_dispatch(ast: &mut Ast) {
         }
     }
     for b in fns {
-        flatten_method(ast, b);
+        flatten_method(ast, b, rng);
     }
     if let Kind::Top { body } = ast.node(ast.root).kind {
-        flatten_method(ast, body);
+        flatten_method(ast, body, rng);
     }
 }
 

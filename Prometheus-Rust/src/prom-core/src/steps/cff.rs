@@ -29,11 +29,11 @@ impl Step for Cff {
 
     fn apply(&mut self, ast: &mut Ast, ctx: &mut StepCtx) -> Result<Option<Ast>, Error> {
         if ast.line_mode || ast.vm_runtime.is_some() {
-            crate::steps::flatten_dispatch(ast);
+            crate::steps::flatten_dispatch(ast, ctx.rng);
             return Ok(None);
         }
         if crate::steps::has_class(ast) {
-            crate::steps::flatten_dispatch(ast);
+            crate::steps::flatten_dispatch(ast, ctx.rng);
             return Ok(None);
         }
         if ast.vm_runtime.is_none() {
