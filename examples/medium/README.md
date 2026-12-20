@@ -6,10 +6,10 @@
 | 文件 | 说明 | 大小 |
 |---|---|---|
 | `input.lua` | 原始脚本（来自上游 `Prometheus-Rust/out/script.lua`） | 246 B |
-| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 50,043 B（20,343% 源体积） |
-| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 50,972 B |
-| `script.packed.lua` | `--preset Packed --seed 42 --Lua51` 产物（Medium + 整包压缩） | **24,530 B**（-51%） |
-| `script.packed.luau` | `--preset Packed --seed 42 --LuaU ` 产物（同上，Luau 目标） | **25,060 B**（-51%） |
+| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 50,569 B（20,557% 源体积） |
+| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 51,531 B |
+| `script.packed.lua` | `--preset Packed --seed 42 --Lua51` 产物（Medium + 整包压缩） | **25,055 B**（-50%） |
+| `script.packed.luau` | `--preset Packed --seed 42 --LuaU ` 产物（同上，Luau 目标） | **25,580 B**（-50%） |
 
 ## 复现命令
 
@@ -33,10 +33,10 @@ $BIN --preset Packed --seed 42 --nocolors --LuaU \
 同一条命令、同样的输入路径和 seed，输出逐字节一致：
 
 ```
-fb059c8dd0f048f9941f0141c05c3843154b781a584f95b99159f9f0e6db7c83  script.medium.lua
-ca752089155febc1fcdd611e709b75cdb16935e9b1a98349fe90313f6765b6a5  script.medium.luau
-1853404c26d164c0f2c993de72eb1f8b479267e5b49f62febad8ed849dfdacad  script.packed.lua
-0379ad00cc108de308c25a3698df336283c9c126222295b806a3546a4a66a084  script.packed.luau
+de18514460178ef31b1cbfe2a89148361260394576a0823803b2ec099617c18e  script.medium.lua
+8a1544621e6962c906d1b700f08880bb83801402cc181732d4a76d6f3879d7d5  script.medium.luau
+5d292ffdab8cadd0e8fae7a9fd65ec98dc099785cf8cbbcfcd411c73a113cfa6  script.packed.lua
+ef32a562d2080bb6c19dbdd6fe0e8c383ba30caf778ddfd9722348ae0107cf62  script.packed.luau
 ```
 
 > 产物第一行是固定的品牌头 `-- obfuscated by Prometheus0x5b`（已把上游的 LeakD 水印改成 Prometheus0x5b，见 `ENVIRONMENT.md` 第 7 节）。
@@ -125,6 +125,8 @@ return function(...)return f[p](...)end end end}):a())({L=_G,J=assert,D=coroutin
 > 负数是 `-0x2a`。每个候选都过 `tonumber` 往返校验，体积比"全部 hex"那版更小
 > （见 `ENVIRONMENT.md` 第 11 节）。该步骤生成且至少含两个十六进制位的字面量中，Luau 目标有 40% 概率随机插入 1–2 个 `_`；
 > Lua 5.1 不支持数字分隔符，因此保持不插入。
+>
+> 对直接变量/全局名的数字下标，约 50% 会随机输出为 `(name)[digits]` 而不是 `name[digits]`；读取和赋值索引都适用。
 
 > 语句之间现在统一用 `;` 分隔（`local a=1;local b=2;print(a,b)`），不再靠空格 / 换行区分：
 > 每条语句（除块内最后一条外）都补一个 `;`，所以 `(...)` 打头的语句也不会被读成上一条的调用。
@@ -152,8 +154,8 @@ chunkname 是 `Prometheus0x5b`）中间，整份产物就是"一个被压缩过�
 
 | 产物 | Medium | Packed |
 |---|---:|---:|
-| 本目录样例（Lua51） | 50,043 B | **24,530 B（-51%）** |
-| 本目录样例（Luau） | 50,972 B | **25,060 B（-51%）** |
+| 本目录样例（Lua51） | 50,569 B | **25,055 B（-50%）** |
+| 本目录样例（Luau） | 51,531 B | **25,580 B（-50%）** |
 | 12.6 KB 大样例 | 177,434 B | **115,955 B（-35%）** |
 
 启动（整份执行，lua5.1，min/7 次）：本样例 **7.7 ms（Medium）→ 38.1 ms（Packed）**；
@@ -177,11 +179,11 @@ chunkname 是 `Prometheus0x5b`）中间，整份产物就是"一个被压缩过�
 | 预设 | `input.lua` 产物（Lua51） | 说明 |
 |---|---:|---|
 | `Minify` | 323 B | 只压行/改名 |
-| `Cff` / `Vmify` | 22,275 B | 控制流平坦化 / 虚拟机化（含指令流加密） |
-| `Weak` | 26,946 B | 基础混淆 |
-| **`Medium`** | **50,043 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
-| `Strong` | 52,294 B | 最强 |
-| `Packed` | **24,530 B** | Medium + 整包 LZMA/Ascii85 压缩（跑起来先解压再执行） |
+| `Cff` / `Vmify` | 22,602 B | 控制流平坦化 / 虚拟机化（含指令流加密） |
+| `Weak` | 27,249 B | 基础混淆 |
+| **`Medium`** | **50,569 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
+| `Strong` | 50,801 B | 最强 |
+| `Packed` | **25,055 B** | Medium + 整包 LZMA/Ascii85 压缩（跑起来先解压再执行） |
 
 > 体积比"明文表记录"那版（321 / 18,353 / 22,902 / 39,758 / 46,802 B）大 1.5–3.5 KB，全部来自
 > **指令流加密**：字节码不再是一条条明文表记录，而是「打包 + 64 位非线性链式掩码 + 换表 base64」

@@ -986,7 +986,19 @@ impl Unparser {
                 };
                 let mut b = self.expression(ast, base, tabbing, rng)?;
                 let bk = ast.node(base).kind.clone();
-                if matches!(bk, Kind::Vararg)
+                // `dot` only changes string-key output; numeric keys still use brackets.
+                let maybe_parenthesize_name = !ast.node(base).paren
+                    && matches!(
+                        &bk,
+                        Kind::Var { .. }
+                            | Kind::Global { .. }
+                            | Kind::AssignVar { .. }
+                            | Kind::AssignGlobal { .. }
+                    )
+                    && matches!(ast.node(index).kind, Kind::Number { .. })
+                    && rng.f() < 0.5;
+                if maybe_parenthesize_name
+                    || matches!(bk, Kind::Vararg)
                     || self.prec(ast, base) > self.prec(ast, id)
                     || matches!(bk, Kind::Str { .. } | Kind::Number { .. } | Kind::Nil)
                 {
@@ -1412,4 +1424,49 @@ pub fn render(
     let code = output.concat();
     let map = SourceMap::build(ast, &origins, line, include_sources);
     Ok((code, map))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::Parser;
+
+    #[test]
+    fn parenthesizes_half_of_variable_numeric_indexes() {
+        let source = "local t = {}; t[13] = 1; return t[13]";
+        let mut parenthesized = 0usize;
+        let mut total = 0usize;
+
+        for seed in 1..=1024i64 {
+            let mut ast = Ast::new();
+            let sid = ast.source("test", Some(source.as_bytes().to_vec()), false);
+            ast.root =
+                Parser::parse_top(&mut ast, source.as_bytes(), sid, LuaVersion::Lua51, false)
+                    .unwrap();
+            if seed % 2 == 0 {
+                let indexes = ast.collect(ast.root);
+                for index in indexes {
+                    if let Kind::Index { dot, .. } | Kind::AssignIndex { dot, .. } =
+                        &mut ast.node_mut(index).kind
+                    {
+                        // `dot` is only a string-key formatting preference; numeric indexes
+                        // are still emitted with brackets either way.
+                        *dot = true;
+                    }
+                }
+            }
+
+            let mut unparser = Unparser::new(LuaVersion::Lua51, false, false, true);
+            unparser.literal_parens = 0.0;
+            let mut rng = Rng::new(seed);
+            let (output, _) = unparser.unparse(&mut ast, &mut rng).unwrap();
+            let count = output.matches(")[13]").count();
+            assert!(count <= 2, "{}", output);
+            parenthesized += count;
+            total += 2;
+        }
+
+        let rate = parenthesized as f64 / total as f64;
+        assert!((0.47..=0.53).contains(&rate), "parenthesized rate: {rate}");
+    }
 }
