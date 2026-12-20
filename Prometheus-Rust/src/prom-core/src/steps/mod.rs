@@ -709,6 +709,7 @@ fn flatten_method(
     rng: &mut crate::rng::Rng,
     store: SymId,
     init_helper: SymId,
+    init_method: &str,
     slot: &mut usize,
     inits: &mut Vec<NodeId>,
 ) {
@@ -889,7 +890,7 @@ fn flatten_method(
     let helper = ast.var(init_helper);
     let init_call = ast.add(Kind::PassSelfCallStmt {
         base: helper,
-        name: "run".to_string(),
+        name: init_method.to_string(),
         args: vec![n_arg, seed_arg, base_arg],
     });
     inits.push(init_call);
@@ -1086,7 +1087,14 @@ fn flatten_method(
     }
 }
 
-fn build_init_helper(ast: &mut Ast, store: SymId, sym: SymId) -> NodeId {
+fn random_init_method(rng: &mut Rng) -> String {
+    // An uppercase first letter keeps the colon-call name valid in both targets.
+    let first = (b'A' + rng.range(0, 25) as u8) as char;
+    let second = (b'a' + rng.range(0, 25) as u8) as char;
+    format!("{first}{second}")
+}
+
+fn build_init_helper(ast: &mut Ast, store: SymId, sym: SymId, method_name: &str) -> NodeId {
     let n_sym = ast.fresh_sym();
     let seed_sym = ast.fresh_sym();
     let base_sym = ast.fresh_sym();
@@ -1284,7 +1292,7 @@ fn build_init_helper(ast: &mut Ast, store: SymId, sym: SymId) -> NodeId {
         args: vec![self_arg, n_arg, seed_arg, base_arg],
         body,
     });
-    let method_key = ast.str_expr("run");
+    let method_key = ast.str_expr(method_name);
     let method_entry = ast.add(Kind::KeyedEntry {
         key: method_key,
         value: method,
@@ -1319,13 +1327,32 @@ pub(crate) fn flatten_dispatch(ast: &mut Ast, rng: &mut crate::rng::Rng) {
     // machine passes its size, seed, and table offset to the helper at load time.
     let store = ast.fresh_sym();
     let init_helper = ast.fresh_sym();
+    let init_method = random_init_method(rng);
     let mut inits: Vec<NodeId> = Vec::new();
     let mut slot = 0usize;
     for b in fns {
-        flatten_method(ast, b, rng, store, init_helper, &mut slot, &mut inits);
+        flatten_method(
+            ast,
+            b,
+            rng,
+            store,
+            init_helper,
+            &init_method,
+            &mut slot,
+            &mut inits,
+        );
     }
     if let Kind::Top { body } = ast.node(ast.root).kind {
-        flatten_method(ast, body, rng, store, init_helper, &mut slot, &mut inits);
+        flatten_method(
+            ast,
+            body,
+            rng,
+            store,
+            init_helper,
+            &init_method,
+            &mut slot,
+            &mut inits,
+        );
     }
     if !inits.is_empty() {
         let empty = ast.add(Kind::Table { entries: Vec::new() });
@@ -1334,7 +1361,7 @@ pub(crate) fn flatten_dispatch(ast: &mut Ast, rng: &mut crate::rng::Rng) {
             exprs: vec![empty],
             ids: Vec::new(),
         });
-        let helper = build_init_helper(ast, store, init_helper);
+        let helper = build_init_helper(ast, store, init_helper, &init_method);
         let mut prelude: Vec<NodeId> = vec![decl, helper];
         prelude.extend(inits);
         if let Kind::Top { body } = ast.node_mut(ast.root).kind {
