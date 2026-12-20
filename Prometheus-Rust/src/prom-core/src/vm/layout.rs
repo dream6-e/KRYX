@@ -22,6 +22,7 @@ pub struct Fields {
     pub line: i64,
     pub iline: i64,
     pub meta: i64,
+    pub jump_map: i64,
 }
 
 pub const ALPHABET: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/";
@@ -74,6 +75,7 @@ impl Layout {
             line: key(rng),
             iline: key(rng),
             meta: key(rng),
+            jump_map: key(rng),
         };
         // keyed digit alphabet: a permutation of the 64 symbols
         let mut symbols: Vec<u8> = ALPHABET.to_vec();
@@ -131,6 +133,7 @@ mod tests {
             a.fields.name,
             a.fields.line,
             a.fields.iline,
+            a.fields.jump_map,
         ];
         let unique: std::collections::HashSet<i64> = field_keys.iter().copied().collect();
         assert_eq!(unique.len(), field_keys.len());
@@ -138,6 +141,6 @@ mod tests {
         // a different seed assigns different opcode ids
         let c = Layout::new(&mut Rng::new(9876));
         assert_ne!(a.ids, c.ids);
-        assert_eq!(ALL.len(), 64);
+        assert_eq!(ALL.len(), 76);
     }
 }

@@ -3,11 +3,13 @@
 pub mod analysis;
 pub mod calls;
 pub mod compiler;
+pub mod control_flow;
 pub mod data;
 pub mod emit;
 pub mod expressions;
 pub mod expressions_tables;
 pub mod flatten;
+pub mod instruction_mutation;
 pub mod layout;
 pub mod opcodes;
 pub mod optimize;
@@ -75,6 +77,9 @@ pub struct Proto {
     pub max_register: u32,
     pub name: Option<String>,
     pub line: u32,
+    /// Per-prototype token-to-PC entries added by VM control-flow obfuscation.
+    #[doc(hidden)]
+    pub jump_map: Vec<(i64, i64)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

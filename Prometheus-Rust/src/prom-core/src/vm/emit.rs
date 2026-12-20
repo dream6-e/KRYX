@@ -7,7 +7,9 @@ use crate::rng::Rng;
 use crate::Error;
 
 use super::data;
+use super::instruction_mutation;
 use super::layout::Layout;
+use super::opcodes::Weights;
 use super::runtime;
 use super::Proto;
 
@@ -25,7 +27,7 @@ fn stmts_of(ast: &Ast, id: NodeId) -> Result<Vec<NodeId>, Error> {
     }
 }
 
-fn collect_weights(proto: &super::Proto, out: &mut [u64; 65]) {
+fn collect_weights(proto: &super::Proto, out: &mut Weights) {
     let count = proto.code.len();
     let mut depth = vec![0u32; count + 1];
     for (index, ins) in proto.code.iter().enumerate() {
@@ -68,15 +70,28 @@ fn collect_weights(proto: &super::Proto, out: &mut [u64; 65]) {
     }
 }
 
-fn opcode_weights(proto: &super::Proto) -> [u64; 65] {
-    let mut weights = [0u64; 65];
+fn opcode_weights(proto: &super::Proto) -> Weights {
+    let mut weights = [0u64; super::opcodes::WEIGHT_COUNT];
     collect_weights(proto, &mut weights);
     weights
 }
 
-pub fn run(ast: &mut Ast, proto: Proto, rng: &mut Rng, version: LuaVersion) -> Result<(), Error> {
+pub fn run(
+    ast: &mut Ast,
+    mut proto: Proto,
+    rng: &mut Rng,
+    version: LuaVersion,
+) -> Result<(), Error> {
+    // This pass runs on semantic VM instructions only: it does not touch the
+    // AST and keeps one instruction per instruction so control-flow addresses
+    // remain stable. The selected variants are then included in dispatch weights
+    // and receive randomized ids through the usual layout.
+    instruction_mutation::run(&mut proto, rng);
     let layout = Layout::new(rng);
+    // Keep dispatch weights based on the compiler's CFG, before bytecode
+    // addresses are shuffled and branch operands are tokenized.
     let weights = opcode_weights(&proto);
+    super::control_flow::run(&mut proto, rng);
     let (data_source, tables, root) = data::encode(&proto, &layout, rng);
     let initializer = format!("rebuild({},{},{})", data_source, tables, root);
     let chunk = ast

@@ -67,9 +67,24 @@ pub enum Op {
     Return3,
     IterNext,
     AddSub,
+    // One-to-one operand-layout variants used by the VM instruction mutator.
+    // They preserve the operation and operand evaluation order, but move the
+    // destination/source fields so the bytecode does not expose one fixed form.
+    LoadAlt,
+    MoveAlt,
+    GetTableAlt,
+    SetTableAlt,
+    AddAlt,
+    SubAlt,
+    MulAlt,
+    DivAlt,
+    ConcatAlt,
+    LtAlt,
+    EqAlt,
+    NotAlt,
 }
 
-pub const NAMES: [&str; 64] = [
+pub const NAMES: [&str; 76] = [
     "LOAD",
     "NIL",
     "MOVE",
@@ -134,9 +149,21 @@ pub const NAMES: [&str; 64] = [
     "RETURN3",
     "ITERNEXT",
     "ADDSUB",
+    "LOAD_ALT",
+    "MOVE_ALT",
+    "GETTABLE_ALT",
+    "SETTABLE_ALT",
+    "ADD_ALT",
+    "SUB_ALT",
+    "MUL_ALT",
+    "DIV_ALT",
+    "CONCAT_ALT",
+    "LT_ALT",
+    "EQ_ALT",
+    "NOT_ALT",
 ];
 
-pub const ALL: [Op; 64] = [
+pub const ALL: [Op; 76] = [
     Op::Load,
     Op::Nil,
     Op::Move,
@@ -201,7 +228,24 @@ pub const ALL: [Op; 64] = [
     Op::Return3,
     Op::IterNext,
     Op::AddSub,
+    Op::LoadAlt,
+    Op::MoveAlt,
+    Op::GetTableAlt,
+    Op::SetTableAlt,
+    Op::AddAlt,
+    Op::SubAlt,
+    Op::MulAlt,
+    Op::DivAlt,
+    Op::ConcatAlt,
+    Op::LtAlt,
+    Op::EqAlt,
+    Op::NotAlt,
 ];
+
+pub const OP_COUNT: usize = ALL.len();
+/// Opcode zero is unused; compiler IR discriminants are one-based.
+pub const WEIGHT_COUNT: usize = OP_COUNT + 1;
+pub type Weights = [u64; WEIGHT_COUNT];
 
 pub fn name(op: Op) -> &'static str {
     NAMES[op as usize - 1]
@@ -210,4 +254,21 @@ pub fn name(op: Op) -> &'static str {
 pub fn id(name: &str) -> Option<Op> {
     let i = NAMES.iter().position(|x| *x == name)?;
     Some(ALL[i])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opcode_names_round_trip_and_ids_are_one_based() {
+        assert_eq!(NAMES.len(), ALL.len());
+        assert_eq!(ALL.len(), 76);
+        for (index, op) in ALL.iter().enumerate() {
+            assert_eq!(*op as usize, index + 1);
+            assert_eq!(name(*op), NAMES[index]);
+            assert_eq!(id(NAMES[index]), Some(*op));
+            assert!((*op as usize) < WEIGHT_COUNT);
+        }
+    }
 }

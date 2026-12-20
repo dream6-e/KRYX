@@ -7,7 +7,7 @@ use crate::num;
 use crate::rng::Rng;
 
 use super::layout::Layout;
-use super::{Arg, KConst, Proto};
+use super::{Arg, KConst, Op, Proto};
 
 // startup reconstruction plus the instruction decoder. placeholders are filled by
 // rebuild() below so the same source works for every layout.
@@ -68,6 +68,7 @@ local function unseal(P, idx, K)
         cols[k] = {}
         code[COLS[k]] = cols[k]
     end
+    local jump_map = P[__JUMP_MAP__]
     for pc = 1, n do
         local f, l = {}, 0
         for gi = 1, #groups do
@@ -116,9 +117,31 @@ local function unseal(P, idx, K)
             end
             mask = (mask - mask % 2) / 2
         end
+        if jump_map then
+            local op = f[1] + 1
+            if op == __OP_JMP__ then
+                cols[1][pc] = jump_map[cols[1][pc]]
+            elseif op == __OP_JFALSE__ or op == __OP_JTRUE__ then
+                cols[2][pc] = jump_map[cols[2][pc]]
+            elseif op == __OP_FORNEXT__ then
+                cols[4][pc] = jump_map[cols[4][pc]]
+            elseif op == __OP_ITERNEXT__ then
+                local list = cols[4][pc]
+                if list then
+                    local decoded = {}
+                    for i = 1, #list do decoded[i] = list[i] end
+                    decoded[1] = jump_map[decoded[1]]
+                    if decoded[4] ~= 0 then
+                        decoded[4] = jump_map[decoded[4]]
+                    end
+                    cols[4][pc] = decoded
+                end
+            end
+        end
     end
     P[__CODE__] = code
     P[__META__] = nil
+    P[__JUMP_MAP__] = nil
     local ch = P[__CHILDREN__]
     if ch then
         for i = 1, #ch do
@@ -160,6 +183,12 @@ pub fn rebuild(layout: &Layout) -> String {
         .replace("__COL_B__", &layout.columns[2].to_string())
         .replace("__COL_C__", &layout.columns[3].to_string())
         .replace("__COL_D__", &layout.columns[4].to_string())
+        .replace("__JUMP_MAP__", &layout.fields.jump_map.to_string())
+        .replace("__OP_JMP__", &layout.ids[&Op::Jmp].to_string())
+        .replace("__OP_JFALSE__", &layout.ids[&Op::JFalse].to_string())
+        .replace("__OP_JTRUE__", &layout.ids[&Op::JTrue].to_string())
+        .replace("__OP_FORNEXT__", &layout.ids[&Op::ForNext].to_string())
+        .replace("__OP_ITERNEXT__", &layout.ids[&Op::IterNext].to_string())
 }
 
 #[derive(Clone)]
@@ -521,6 +550,16 @@ fn emit_proto(tables: &mut Vec<Table>, proto: &Proto, plan: &Plan, layout: &Layo
     meta.entries.insert(8, Val::Ref(groups));
     let meta = push_table(tables, meta);
 
+    let jump_map = if proto.jump_map.is_empty() {
+        None
+    } else {
+        let mut map = Table::default();
+        for (token, pc) in &proto.jump_map {
+            map.entries.insert(*token, num_val(*pc));
+        }
+        Some(push_table(tables, map))
+    };
+
     let constants = if proto.constants.is_empty() {
         None
     } else {
@@ -570,6 +609,11 @@ fn emit_proto(tables: &mut Vec<Table>, proto: &Proto, plan: &Plan, layout: &Layo
         Val::Scalar(KConst::Str(plan.text.clone().into_bytes())),
     );
     table.entries.insert(layout.fields.meta, Val::Ref(meta));
+    if let Some(jump_map) = jump_map {
+        table
+            .entries
+            .insert(layout.fields.jump_map, Val::Ref(jump_map));
+    }
     if let Some(children) = children {
         table
             .entries

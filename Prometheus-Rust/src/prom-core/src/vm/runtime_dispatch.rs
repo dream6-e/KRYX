@@ -3,13 +3,15 @@
 use crate::lex::LuaVersion;
 
 use super::layout::Layout;
-use super::opcodes::{Op, ALL};
+use super::opcodes::{Op, Weights, ALL};
 use super::runtime_calls;
 
 const BODIES: &[(Op, &str)] = &[
     (Op::Load, "R[a] = K[b]"),
+    (Op::LoadAlt, "R[b] = K[a]"),
     (Op::Nil, "R[a] = nil"),
     (Op::Move, "R[a] = R[b]"),
+    (Op::MoveAlt, "R[b] = R[a]"),
     (Op::Clear, "R[a] = nil"),
     (Op::Cell, "x = R[b]
 R[a] = nil
@@ -51,6 +53,11 @@ end",
         "if a ~= b and a ~= c then R[a] = nil end
 R[a] = R[b][R[c]]",
     ),
+    (
+        Op::GetTableAlt,
+        "if c ~= a and c ~= b then R[c] = nil end
+R[c] = R[a][R[b]]",
+    ),
     (Op::GetSort, "R[a] = S.sort"),
     (
         Op::CheckMethod,
@@ -64,6 +71,7 @@ if x == nil then
 end",
     ),
     (Op::SetTable, "R[a][R[b]] = R[c]"),
+    (Op::SetTableAlt, "R[c][R[a]] = R[b]"),
     (Op::Table, "R[a] = nil\nR[a] = {}"),
     (
         Op::Expand,
@@ -120,22 +128,30 @@ R[a] = make(x, y, F[1])",
     (Op::JFalse, "x = R[a]; R[a] = nil; if not x then pc = b end"),
     (Op::JTrue, "x = R[a]; R[a] = nil; if x then pc = b end"),
     (Op::Add, "R[a] = R[b] + R[c]"),
+    (Op::AddAlt, "R[c] = R[a] + R[b]"),
     (Op::AddSub, "R[a] = R[b] + R[c]
 R[a] = R[a] - R[d]"),
     (Op::Sub, "R[a] = R[b] - R[c]"),
+    (Op::SubAlt, "R[c] = R[a] - R[b]"),
     (Op::Mul, "R[a] = R[b] * R[c]"),
+    (Op::MulAlt, "R[c] = R[a] * R[b]"),
     (Op::Div, "R[a] = R[b] / R[c]"),
+    (Op::DivAlt, "R[c] = R[a] / R[b]"),
     (Op::IDiv, "R[a] = R[b] // R[c]"),
     (Op::Mod, "R[a] = R[b] % R[c]"),
     (Op::Pow, "R[a] = R[b] ^ R[c]"),
     (Op::Concat, "R[a] = R[b] .. R[c]"),
+    (Op::ConcatAlt, "R[c] = R[a] .. R[b]"),
     (Op::Lt, "R[a] = R[b] < R[c]"),
+    (Op::LtAlt, "R[c] = R[a] < R[b]"),
     (Op::Le, "R[a] = R[b] <= R[c]"),
     (Op::Gt, "R[a] = R[b] > R[c]"),
     (Op::Ge, "R[a] = R[b] >= R[c]"),
     (Op::Eq, "R[a] = R[b] == R[c]"),
+    (Op::EqAlt, "R[c] = R[a] == R[b]"),
     (Op::Ne, "R[a] = R[b] ~= R[c]"),
     (Op::Not, "R[a] = not R[b]"),
+    (Op::NotAlt, "R[b] = not R[a]"),
     (Op::Neg, "R[a] = -R[b]"),
     (Op::Len, "R[a] = #R[b]"),
     (
@@ -274,8 +290,10 @@ pub fn line_sensitive(op: Op) -> bool {
     !matches!(
         op,
         Op::Load
+            | Op::LoadAlt
             | Op::Nil
             | Op::Move
+            | Op::MoveAlt
             | Op::Clear
             | Op::ClearS
             | Op::Jmp
@@ -297,7 +315,9 @@ pub fn line_sensitive(op: Op) -> bool {
 fn operand_mask(op: Op) -> u8 {
     match op {
         Op::Load
+        | Op::LoadAlt
         | Op::Move
+        | Op::MoveAlt
         | Op::Cell
         | Op::GetCell
         | Op::SetCell
@@ -309,6 +329,7 @@ fn operand_mask(op: Op) -> u8 {
         | Op::JFalse
         | Op::JTrue
         | Op::Not
+        | Op::NotAlt
         | Op::Neg
         | Op::Len
         | Op::Closure
@@ -328,24 +349,33 @@ fn operand_mask(op: Op) -> u8 {
         | Op::Return1
         | Op::TailCall0 => 0b0001,
         Op::GetTable
+        | Op::GetTableAlt
         | Op::CheckMethod
         | Op::SetTable
+        | Op::SetTableAlt
         | Op::Expand
         | Op::Args
         | Op::Take
         | Op::Add
+        | Op::AddAlt
         | Op::Sub
+        | Op::SubAlt
         | Op::Mul
+        | Op::MulAlt
         | Op::Div
+        | Op::DivAlt
         | Op::IDiv
         | Op::Mod
         | Op::Pow
         | Op::Concat
+        | Op::ConcatAlt
         | Op::Lt
+        | Op::LtAlt
         | Op::Le
         | Op::Gt
         | Op::Ge
         | Op::Eq
+        | Op::EqAlt
         | Op::Ne
         | Op::ForPrep
         | Op::Return3 => 0b0111,
@@ -391,9 +421,34 @@ fn line_code(_layout: &Layout, _op: Op) -> String {
     String::new()
 }
 
-pub fn build(layout: &Layout, version: LuaVersion, weights: &[u64; 65]) -> String {
+fn is_mutation_variant(op: Op) -> bool {
+    matches!(
+        op,
+        Op::LoadAlt
+            | Op::MoveAlt
+            | Op::GetTableAlt
+            | Op::SetTableAlt
+            | Op::AddAlt
+            | Op::SubAlt
+            | Op::MulAlt
+            | Op::DivAlt
+            | Op::ConcatAlt
+            | Op::LtAlt
+            | Op::EqAlt
+            | Op::NotAlt
+    )
+}
+
+pub fn build(layout: &Layout, version: LuaVersion, weights: &Weights) -> String {
     let mut entries: Vec<(i64, String, u64)> = Vec::new();
     for op in ALL {
+        let weight = weights.get(op as usize).copied().unwrap_or(0);
+        // Mutated opcodes absent from this program need no runtime handler. This
+        // keeps dispatch depth and generated source size proportional to actual
+        // mutations rather than the full set of supported variants.
+        if weight == 0 && is_mutation_variant(op) {
+            continue;
+        }
         let body = runtime_calls::body(op)
             .or_else(|| static_body(op, version).map(|b| b.to_string()))
             .unwrap_or_else(|| {
@@ -405,8 +460,7 @@ pub fn build(layout: &Layout, version: LuaVersion, weights: &[u64; 65]) -> Strin
             line_code(layout, op),
             body
         );
-        let weight = weights.get(op as usize).copied().unwrap_or(1).max(1);
-        entries.push((layout.ids[&op], full, weight));
+        entries.push((layout.ids[&op], full, weight.max(1)));
     }
     entries.sort_by_key(|(id, _, _)| *id);
     for i in 1..entries.len() {
@@ -425,12 +479,24 @@ mod tests {
     #[test]
     fn dispatch_emits_random_large_opcode_ids() {
         let layout = Layout::new(&mut Rng::new(42));
-        let dispatch = build(&layout, LuaVersion::Lua51, &[1u64; 65]);
+        let weights = [1u64; super::super::opcodes::WEIGHT_COUNT];
+        let dispatch = build(&layout, LuaVersion::Lua51, &weights);
 
         assert!(!dispatch.contains("if opcode == 1 then"));
         assert!(!dispatch.contains("if opcode <= 1 then"));
         for op in ALL {
             assert!(dispatch.contains(&format!("if opcode == {} then", layout.ids[&op])));
         }
+    }
+
+    #[test]
+    fn dispatch_omits_mutation_handlers_not_used_by_the_prototype() {
+        let layout = Layout::new(&mut Rng::new(43));
+        let mut weights = [1u64; super::super::opcodes::WEIGHT_COUNT];
+        weights[Op::LoadAlt as usize] = 0;
+        let dispatch = build(&layout, LuaVersion::Lua51, &weights);
+
+        assert!(!dispatch.contains(&format!("if opcode == {} then", layout.ids[&Op::LoadAlt])));
+        assert!(dispatch.contains(&format!("if opcode == {} then", layout.ids[&Op::Load])));
     }
 }

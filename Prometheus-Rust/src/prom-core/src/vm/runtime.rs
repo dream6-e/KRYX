@@ -4,6 +4,7 @@
 use crate::lex::LuaVersion;
 
 use super::layout::Layout;
+use super::opcodes::Weights;
 use super::runtime_dispatch;
 
 const TEMPLATE: &str = r##"return (function(prototypes, ...)
@@ -616,7 +617,7 @@ pub fn build(
     version: LuaVersion,
     chunk: &str,
     host_wrapper: bool,
-    weights: &[u64; 65],
+    weights: &Weights,
 ) -> String {
     let dispatch = runtime_dispatch::build(layout, version, weights);
     let mut source = TEMPLATE.to_string();
@@ -638,7 +639,6 @@ pub fn build(
         .replace("__COL_B__", &layout.columns[2].to_string())
         .replace("__COL_C__", &layout.columns[3].to_string())
         .replace("__COL_D__", &layout.columns[4].to_string())
-
         .replace("__DISPATCH__", &dispatch);
     let fields = layout.fields;
     source = source
