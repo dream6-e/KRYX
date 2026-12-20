@@ -710,6 +710,8 @@ fn flatten_method(
     store: SymId,
     init_helper: SymId,
     init_method: &str,
+    pack_sym: SymId,
+    needs_pack: &mut bool,
     slot: &mut usize,
     inits: &mut Vec<NodeId>,
 ) {
@@ -844,9 +846,9 @@ fn flatten_method(
     let vararg_body = case_nodes.iter().any(|c| uses_vararg(ast, *c));
     let has_return = case_nodes.iter().any(|c| contains_return(ast, *c));
     let ret_sym = ast.fresh_sym();
-    let pack_sym = ast.fresh_sym();
     let unpack_sym = ast.fresh_sym();
     if has_return {
+        *needs_pack = true;
         // a `return` stores its values and ends the machine: the bare form
         // becomes the store itself, nested ones are rewritten in place
         for (case, terminal) in cases.iter_mut() {
@@ -994,34 +996,6 @@ fn flatten_method(
             syms: vec![unpack_sym],
             exprs: vec![either],
             ids: Vec::new(),
-        }));
-        let pack_table = {
-            let va = ast.vararg();
-            let select = ast.global("select");
-            let hash = ast.string("#");
-            let count = ast.call(select, vec![hash, va]);
-            let key = ast.string("n");
-            let keyed = ast.add(Kind::KeyedEntry {
-                key,
-                value: count,
-            });
-            let tail = ast.vararg();
-            let item = ast.add(Kind::TableEntry { value: tail });
-            ast.add(Kind::Table {
-                entries: vec![keyed, item],
-            })
-        };
-        let pack_body = {
-            let ret = ast.add(Kind::Return {
-                args: vec![pack_table],
-            });
-            ast.block(vec![ret])
-        };
-        let pack_args = vec![ast.vararg()];
-        out.push(ast.add(Kind::LocalFuncDecl {
-            sym: pack_sym,
-            args: pack_args,
-            body: pack_body,
         }));
     }
     out.push(step_fn);
@@ -1307,6 +1281,26 @@ fn build_init_helper(ast: &mut Ast, store: SymId, sym: SymId, method_name: &str)
     })
 }
 
+// Preserve vararg counts (including trailing nils) with one packer shared by all
+// flattened functions that return values.
+fn build_return_pack_helper(ast: &mut Ast, sym: SymId) -> NodeId {
+    let va = ast.vararg();
+    let select = ast.global("select");
+    let hash = ast.string("#");
+    let count = ast.call(select, vec![hash, va]);
+    let key = ast.string("n");
+    let keyed = ast.add(Kind::KeyedEntry { key, value: count });
+    let tail = ast.vararg();
+    let item = ast.add(Kind::TableEntry { value: tail });
+    let table = ast.add(Kind::Table {
+        entries: vec![keyed, item],
+    });
+    let ret = ast.add(Kind::Return { args: vec![table] });
+    let body = ast.block(vec![ret]);
+    let args = vec![ast.vararg()];
+    ast.add(Kind::LocalFuncDecl { sym, args, body })
+}
+
 pub(crate) fn flatten_dispatch(ast: &mut Ast, rng: &mut crate::rng::Rng) {
     if ast.dispatched || ast.line_mode {
         return;
@@ -1327,7 +1321,9 @@ pub(crate) fn flatten_dispatch(ast: &mut Ast, rng: &mut crate::rng::Rng) {
     // machine passes its size, seed, and table offset to the helper at load time.
     let store = ast.fresh_sym();
     let init_helper = ast.fresh_sym();
+    let pack_sym = ast.fresh_sym();
     let init_method = random_init_method(rng);
+    let mut needs_pack = false;
     let mut inits: Vec<NodeId> = Vec::new();
     let mut slot = 0usize;
     for b in fns {
@@ -1338,6 +1334,8 @@ pub(crate) fn flatten_dispatch(ast: &mut Ast, rng: &mut crate::rng::Rng) {
             store,
             init_helper,
             &init_method,
+            pack_sym,
+            &mut needs_pack,
             &mut slot,
             &mut inits,
         );
@@ -1350,6 +1348,8 @@ pub(crate) fn flatten_dispatch(ast: &mut Ast, rng: &mut crate::rng::Rng) {
             store,
             init_helper,
             &init_method,
+            pack_sym,
+            &mut needs_pack,
             &mut slot,
             &mut inits,
         );
@@ -1363,6 +1363,9 @@ pub(crate) fn flatten_dispatch(ast: &mut Ast, rng: &mut crate::rng::Rng) {
         });
         let helper = build_init_helper(ast, store, init_helper, &init_method);
         let mut prelude: Vec<NodeId> = vec![decl, helper];
+        if needs_pack {
+            prelude.push(build_return_pack_helper(ast, pack_sym));
+        }
         prelude.extend(inits);
         if let Kind::Top { body } = ast.node_mut(ast.root).kind {
             if let Kind::Block { stmts } = &mut ast.node_mut(body).kind {
