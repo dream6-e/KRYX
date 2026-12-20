@@ -7,9 +7,9 @@
 |---|---|---|
 | `input.lua` | 原始脚本（来自上游 `Prometheus-Rust/out/script.lua`） | 246 B |
 | `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 50,043 B（20,343% 源体积） |
-| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 50,834 B |
+| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 50,972 B |
 | `script.packed.lua` | `--preset Packed --seed 42 --Lua51` 产物（Medium + 整包压缩） | **24,530 B**（-51%） |
-| `script.packed.luau` | `--preset Packed --seed 42 --LuaU ` 产物（同上，Luau 目标） | **24,850 B**（-51%） |
+| `script.packed.luau` | `--preset Packed --seed 42 --LuaU ` 产物（同上，Luau 目标） | **25,060 B**（-51%） |
 
 ## 复现命令
 
@@ -34,9 +34,9 @@ $BIN --preset Packed --seed 42 --nocolors --LuaU \
 
 ```
 fb059c8dd0f048f9941f0141c05c3843154b781a584f95b99159f9f0e6db7c83  script.medium.lua
-18e44e28c4c6e1a85648982fe5d67a99dd7c7e9cb7bd2c1be2a4030b591e54b0  script.medium.luau
+ca752089155febc1fcdd611e709b75cdb16935e9b1a98349fe90313f6765b6a5  script.medium.luau
 1853404c26d164c0f2c993de72eb1f8b479267e5b49f62febad8ed849dfdacad  script.packed.lua
-6f6d012f12d30fe16534a9ece0fa4b38acbcb5683ea9251e26390587f9bd718d  script.packed.luau
+0379ad00cc108de308c25a3698df336283c9c126222295b806a3546a4a66a084  script.packed.luau
 ```
 
 > 产物第一行是固定的品牌头 `-- obfuscated by Prometheus0x5b`（已把上游的 LeakD 水印改成 Prometheus0x5b，见 `ENVIRONMENT.md` 第 7 节）。
@@ -123,7 +123,8 @@ return function(...)return f[p](...)end end end}):a())({L=_G,J=assert,D=coroutin
 > 数字常量现在 **约一半**写成 hex、**一半保持十进制**（`0x` / `0X` 与每个 A–F 字母的大小写都随机）：
 > `42` → `0x2A` / `0x2a` / 仍然是 `42`；`3.14` → `314e-2`、`1.5` → `15e-1`、`1000` → `1e3`；
 > 负数是 `-0x2a`。每个候选都过 `tonumber` 往返校验，体积比"全部 hex"那版更小
-> （见 `ENVIRONMENT.md` 第 11 节）。
+> （见 `ENVIRONMENT.md` 第 11 节）。该步骤生成且至少含两个十六进制位的字面量中，Luau 目标有 40% 概率随机插入 1–2 个 `_`；
+> Lua 5.1 不支持数字分隔符，因此保持不插入。
 
 > 语句之间现在统一用 `;` 分隔（`local a=1;local b=2;print(a,b)`），不再靠空格 / 换行区分：
 > 每条语句（除块内最后一条外）都补一个 `;`，所以 `(...)` 打头的语句也不会被读成上一条的调用。
@@ -152,7 +153,7 @@ chunkname 是 `Prometheus0x5b`）中间，整份产物就是"一个被压缩过�
 | 产物 | Medium | Packed |
 |---|---:|---:|
 | 本目录样例（Lua51） | 50,043 B | **24,530 B（-51%）** |
-| 本目录样例（Luau） | 50,834 B | **24,850 B（-51%）** |
+| 本目录样例（Luau） | 50,972 B | **25,060 B（-51%）** |
 | 12.6 KB 大样例 | 177,434 B | **115,955 B（-35%）** |
 
 启动（整份执行，lua5.1，min/7 次）：本样例 **7.7 ms（Medium）→ 38.1 ms（Packed）**；
