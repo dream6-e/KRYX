@@ -1,0 +1,68 @@
+lines: 4548, table definitions: 26 over 14 names
+  line    64 l(t) threshold i[4]: 4 states, entry 16480, chain 4/4
+      [0] 16480 -> 93760   o = (((((S * 0x9E3779b1) % 0x100000000 + K * 40503) + R 
+      [1] 93760 -> 52134   x = {};
+      [2] 52134 -> 23973   o = P(o);
+      [3] 23973 -> exit
+  line   118 n(b) threshold S[6]: 2 states, entry 47716, chain 2/2
+      [0] 47716 -> 13703   R[0x2] = R[0X2] + t[1];
+      [1] 13703 -> 44950   t = K[3892265];
+      [1] 13703 -> 44950
+  line   198 KR(S) threshold KK[18]: 2 states, entry 94889, chain 2/2
+      [0] 94889 -> 6327   v, z = {}, {};
+      [1] 6327 -> 34067   K[14136061] = r;
+      [1] 6327 -> 34067
+  line   372 P(t) threshold i[4]: 2 states, entry 93760, chain 2/2
+      [0] 93760 -> 13673   A(y[0x1], 0X1, l(S[1], S[0X2], y[0X2]));
+      [1] 13673 -> 61534   m(y[1], S);
+      [1] 13673 -> 61534
+  line   850 P(K) threshold i[4]: 2 states, entry 93760, chain 2/2
+      [0] 93760 -> 6516   t = n[R];
+      [1] 6516 -> exit   b = x(t);
+      [1] 6516 -> exit
+  line  1132 x(K) threshold y[5]: 5 states, entry 8880, chain 5/5
+      [0] 8880 -> 78934   R = RW and RW();
+      [1] 78934 -> 62627   b = o(RG);
+      [2] 62627 -> 50743   t = RA[R];
+      [4] 15333 -> exit
+  line  1183 S(b) threshold x[4]: 4 states, entry 25207, chain 4/4
+      [0] 25207 -> 51892   t = y(nil);
+      [1] 51892 -> 77626   o = (K[U] - R) + 1;
+      [2] 77626 -> 15510   t = y(nil);
+      [3] 15510 -> exit
+  line  1229 S(b) threshold x[4]: 2 states, entry ?, chain 0/2  <-- incomplete
+  line  1278 P(y) threshold i[4]: 3 states, entry ?, chain 0/3  <-- incomplete
+  line  1313 n(y) threshold S[4]: 4 states, entry 31960, chain 4/4
+      [0] 31960 -> 91542   o = x(RS(K, ...));
+      [1] 91542 -> 83461   o = x(RS(K, R, ...));
+      [2] 83461 -> 96287   b = #K;
+      [3] 96287 -> exit
+  line  1366 i(R) threshold n[8]: 2 states, entry 99318, chain 2/2
+      [0] 99318 -> 50378   y = S(KD(K));
+      [1] 50378 -> exit   y = S(RR(Ko, 2));
+      [1] 50378 -> exit
+  line  1453 S(b) threshold x[4]: 2 states, entry 77626, chain 2/2
+      [0] 77626 -> 46931   o[b][1] = R;
+      [1] 46931 -> 37614   o = Rc();
+      [1] 46931 -> 37614
+  line  1535 n(b) threshold S[6]: 3 states, entry ?, chain 0/3  <-- incomplete
+  line  1582 l(b) threshold P[10]: 3 states, entry ?, chain 0/3  <-- incomplete
+  line  1676 P(K) threshold i[8]: 6 states, entry ?, chain 0/6  <-- incomplete
+  line  1760 i(R) threshold n[4]: 3 states, entry 87510, chain 3/3
+      [0] 87510 -> 7182   o = b[d];
+      [1] 7182 -> 77708   x = RP(Ro(K, ...));
+      [2] 77708 -> exit   y = S(Kj(x, 1, x[-6431509]));
+      [2] 77708 -> exit
+  line  1821 P(b) threshold i[4]: 3 states, entry ?, chain 0/3  <-- incomplete
+  line  1872 x(R) threshold y[5]: 2 states, entry ?, chain 0/2  <-- incomplete
+  line  1935 k(t) threshold A[14]: 7 states, entry ?, chain 0/7  <-- incomplete
+  line  2168 l(K) threshold P[10]: 7 states, entry ?, chain 0/7  <-- incomplete
+  line  3742 i(R) threshold n[8]: 3 states, entry ?, chain 0/3  <-- incomplete
+  line  3831 n(y) threshold S[6]: 3 states, entry ?, chain 0/3  <-- incomplete
+  line  3862 m(b) threshold l[12]: 2 states, entry ?, chain 0/2  <-- incomplete
+  line  3960 A(o) threshold m[12]: 8 states, entry 84230, chain 8/8
+      [0] 84230 -> 32445   S[4] = nil;
+      [1] 32445 -> 6729   S[5] = nil;
+      [2] 6729 -> 30352   y[U] = x + 1;
+      [7] 83609 -> 41580
+dispatch machines: 24, fully linear: 12, cases recovered: 40

@@ -1,0 +1,71 @@
+### layouts @ lua5.1
+== real 395 instructions
+layout        build ms    mem KB    ns/instr     rel    gc ms
+aos-tables        0.10      68.3       102.9    1.00    1.159
+soa-arrays        0.14      43.0        91.9    0.89    1.123
+soa-noline        0.07      40.5        97.6    0.95    1.280
+packed-1.5        0.09      16.2       150.6    1.46    1.071
+soa-opa           0.06      32.4       113.8    1.11    1.246
+soa-shard4        0.11      41.9       159.2    1.55    1.095
+== synth 5k instructions
+layout        build ms    mem KB    ns/instr     rel    gc ms
+aos-tables        1.15     888.1       107.9    1.00    1.295
+soa-arrays        2.02     680.5        98.5    0.91    1.215
+soa-noline        0.74     640.5        98.1    0.91    1.158
+packed-1.5        0.52     256.2       152.0    1.41    1.105
+soa-opa           0.66     512.4       118.3    1.10    1.195
+soa-shard4        0.98     641.9       158.9    1.47    1.191
+== synth 20k instructions
+layout        build ms    mem KB    ns/instr     rel    gc ms
+aos-tables      126.10    3567.6       108.5    1.00    1.874
+soa-arrays       22.89    2720.5        97.7    0.90    1.410
+soa-noline        3.00    2560.5        97.7    0.90    1.389
+packed-1.5        2.12    1024.2       150.4    1.39    1.242
+soa-opa           2.71    2048.4       118.3    1.09    1.230
+soa-shard4        3.97    2561.9       156.2    1.44    1.248
+
+### layouts @ luau
+== real 395 instructions
+layout        build ms    mem KB    ns/instr     rel    gc ms
+aos-tables        0.08      62.0        63.7    1.00    0.478
+soa-arrays        0.14      43.0        56.9    0.89    0.481
+soa-noline        0.04      41.0        57.9    0.91    0.476
+packed-1.5        0.05      16.0       108.1    1.70    0.455
+soa-opa           0.04      32.0        79.0    1.24    0.452
+soa-shard4        0.06      42.0        93.0    1.46    0.460
+== synth 5k instructions
+layout        build ms    mem KB    ns/instr     rel    gc ms
+aos-tables       19.64     809.0        76.4    1.00    0.548
+soa-arrays        8.60     673.0        70.6    0.92    0.493
+soa-noline        0.31     641.0        70.4    0.92    0.496
+packed-1.5        0.29     256.0       124.0    1.62    0.464
+soa-opa           0.33     512.0        92.0    1.20    0.475
+soa-shard4        0.52     642.0       107.6    1.41    0.482
+== synth 20k instructions
+layout        build ms    mem KB    ns/instr     rel    gc ms
+aos-tables       18.44    3222.0        87.1    1.00    0.818
+soa-arrays        6.71    2689.0        76.9    0.88    0.611
+soa-noline        1.54    2561.0        78.0    0.90    0.595
+packed-1.5        1.30    1024.0       129.5    1.49    0.508
+soa-opa           1.35    2048.0        99.4    1.14    0.612
+soa-shard4        2.06    2562.0       114.0    1.31    0.608
+
+### mini VM @ lua5.1
+mini VM: 1000006 dynamic instructions
+aos-tables          78.45 ms    78.4 ns/instr  (result 200000)
+soa-arrays          76.54 ms    76.5 ns/instr  (result 200000)
+packed             123.10 ms   123.1 ns/instr  (result 200000)
+closure-table       86.94 ms    86.9 ns/instr  (result 200000)
+chain-sorted        73.97 ms    74.0 ns/instr  (result 200000)
+tree-balanced       70.43 ms    70.4 ns/instr  (result 200000)
+soa/aos = 0.976  packed/aos = 1.569  closure/aos = 1.108  sorted-chain/aos = 0.943  tree/aos = 0.898
+
+### mini VM @ luau
+mini VM: 1000006 dynamic instructions
+aos-tables          41.24 ms    41.2 ns/instr  (result 200000)
+soa-arrays          42.23 ms    42.2 ns/instr  (result 200000)
+packed              81.35 ms    81.3 ns/instr  (result 200000)
+closure-table       49.40 ms    49.4 ns/instr  (result 200000)
+chain-sorted        37.34 ms    37.3 ns/instr  (result 200000)
+tree-balanced       36.37 ms    36.4 ns/instr  (result 200000)
+soa/aos = 1.024  packed/aos = 1.972  closure/aos = 1.198  sorted-chain/aos = 0.905  tree/aos = 0.882
