@@ -6,10 +6,10 @@
 | 文件 | 说明 | 大小 |
 |---|---|---|
 | `input.lua` | 原始脚本（来自上游 `Prometheus-Rust/out/script.lua`） | 246 B |
-| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 51,566 B（20,962% 源体积） |
-| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 52,220 B |
-| `script.packed.lua` | `--preset Packed --seed 42 --Lua51` 产物（Medium + 整包压缩） | **24,540 B**（-52%） |
-| `script.packed.luau` | `--preset Packed --seed 42 --LuaU ` 产物（同上，Luau 目标） | **24,855 B**（-52%） |
+| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 50,043 B（20,343% 源体积） |
+| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 50,834 B |
+| `script.packed.lua` | `--preset Packed --seed 42 --Lua51` 产物（Medium + 整包压缩） | **24,530 B**（-51%） |
+| `script.packed.luau` | `--preset Packed --seed 42 --LuaU ` 产物（同上，Luau 目标） | **24,850 B**（-51%） |
 
 ## 复现命令
 
@@ -33,10 +33,10 @@ $BIN --preset Packed --seed 42 --nocolors --LuaU \
 同一条命令、同样的输入路径和 seed，输出逐字节一致：
 
 ```
-fff98a59c14d9b631515ce89075e16ab07f4318a25fdfd0ac3ecad1c6f2c0828  script.medium.lua
-4c42fde646a82839ff303d10d78397b7717e49ecf23f97e6fe016c09ad495042  script.medium.luau
-49ca9e6619f190bbf38f051ab6a73af2d162fa3a4015635c8d35802f8d0d8dc8  script.packed.lua
-bf4f5fba0a7174d518f21b2c2589610b761c9d70aaeeb0e34dc47570b0c278a3  script.packed.luau
+fb059c8dd0f048f9941f0141c05c3843154b781a584f95b99159f9f0e6db7c83  script.medium.lua
+18e44e28c4c6e1a85648982fe5d67a99dd7c7e9cb7bd2c1be2a4030b591e54b0  script.medium.luau
+1853404c26d164c0f2c993de72eb1f8b479267e5b49f62febad8ed849dfdacad  script.packed.lua
+6f6d012f12d30fe16534a9ece0fa4b38acbcb5683ea9251e26390587f9bd718d  script.packed.luau
 ```
 
 > 产物第一行是固定的品牌头 `-- obfuscated by Prometheus0x5b`（已把上游的 LeakD 水印改成 Prometheus0x5b，见 `ENVIRONMENT.md` 第 7 节）。
@@ -100,7 +100,8 @@ return function(...)return f[p](...)end end end}):a())({L=_G,J=assert,D=coroutin
 > `local p=97629;while p do p=j(p)end` 把状态连同变量一起接回来。状态号是**随机 5 位数**、
 > 分支按状态值排成二叉比较树（`if 368815e-1 > z then if z < 89415e-1 then ...`），
 > 所以源码顺序和状态顺序完全对不上；函数里的 `return` 先把实参打包成
-> `{n=L("#",...),...}`，整机跑完再 `unpack(t,1,t.n)` 还原。
+> `{n=L("#",...),...}`，整机跑完再 `unpack(t,1,t.n)` 还原。这个 vararg pack helper 在整个 dispatcher 内共享，
+> 仅当至少一个被展平函数有返回路径时生成一次，同时保留尾部 `nil` 的数量。
 > 只有被分支引用、且没被闭包捕获的局部量才进快照（闭包捕获的继续留在帧里共享）。
 
 > 变量名现在是 **1–2 个随机大小写字母**（`L`、`f`、`J`、`D`…），不会再出现 `b6`、`D6` 这种带数字的名字；
@@ -150,8 +151,8 @@ chunkname 是 `Prometheus0x5b`）中间，整份产物就是"一个被压缩过�
 
 | 产物 | Medium | Packed |
 |---|---:|---:|
-| 本目录样例（Lua51） | 51,566 B | **24,540 B（-52%）** |
-| 本目录样例（Luau） | 52,220 B | **24,855 B（-52%）** |
+| 本目录样例（Lua51） | 50,043 B | **24,530 B（-51%）** |
+| 本目录样例（Luau） | 50,834 B | **24,850 B（-51%）** |
 | 12.6 KB 大样例 | 177,434 B | **115,955 B（-35%）** |
 
 启动（整份执行，lua5.1，min/7 次）：本样例 **7.7 ms（Medium）→ 38.1 ms（Packed）**；
@@ -177,9 +178,9 @@ chunkname 是 `Prometheus0x5b`）中间，整份产物就是"一个被压缩过�
 | `Minify` | 323 B | 只压行/改名 |
 | `Cff` / `Vmify` | 22,275 B | 控制流平坦化 / 虚拟机化（含指令流加密） |
 | `Weak` | 26,946 B | 基础混淆 |
-| **`Medium`** | **51,566 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
+| **`Medium`** | **50,043 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
 | `Strong` | 52,294 B | 最强 |
-| `Packed` | **24,540 B** | Medium + 整包 LZMA/Ascii85 压缩（跑起来先解压再执行） |
+| `Packed` | **24,530 B** | Medium + 整包 LZMA/Ascii85 压缩（跑起来先解压再执行） |
 
 > 体积比"明文表记录"那版（321 / 18,353 / 22,902 / 39,758 / 46,802 B）大 1.5–3.5 KB，全部来自
 > **指令流加密**：字节码不再是一条条明文表记录，而是「打包 + 64 位非线性链式掩码 + 换表 base64」
