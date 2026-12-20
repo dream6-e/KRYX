@@ -415,3 +415,22 @@ pub fn build(layout: &Layout, version: LuaVersion, weights: &[u64; 65]) -> Strin
     assert!(!entries.is_empty(), "No VM opcodes registered");
     emit(&entries)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rng::Rng;
+    use crate::vm::layout::Layout;
+
+    #[test]
+    fn dispatch_emits_random_large_opcode_ids() {
+        let layout = Layout::new(&mut Rng::new(42));
+        let dispatch = build(&layout, LuaVersion::Lua51, &[1u64; 65]);
+
+        assert!(!dispatch.contains("if opcode == 1 then"));
+        assert!(!dispatch.contains("if opcode <= 1 then"));
+        for op in ALL {
+            assert!(dispatch.contains(&format!("if opcode == {} then", layout.ids[&op])));
+        }
+    }
+}

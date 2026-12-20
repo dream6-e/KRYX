@@ -162,7 +162,6 @@ pub fn rebuild(layout: &Layout) -> String {
         .replace("__COL_D__", &layout.columns[4].to_string())
 }
 
-
 #[derive(Clone)]
 enum Val {
     Scalar(KConst),
@@ -190,7 +189,6 @@ fn list_table(tables: &mut Vec<Table>, regs: &[i64]) -> usize {
     }
     push_table(tables, table)
 }
-
 
 // ---- packed + masked instruction text -------------------------------------
 //
@@ -276,9 +274,17 @@ fn plan_proto(proto: &Proto, layout: &Layout) -> Plan {
         rows.push(row);
     }
     let list_count = lists.len() as i64;
-    // opcode field: `ids[op] - 1` spans 0..=ALL.len()-1, one radix of slack
-    let op_radix = crate::vm::opcodes::ALL.len() as i64 + 1;
-    let mut radices = vec![op_radix, 5, if lists.is_empty() { 1 } else { 16 }, 1, 1, 1, 1];
+    // opcode field: `ids[op] - 1`; line_base is above the largest generated ID.
+    let op_radix = layout.line_base;
+    let mut radices = vec![
+        op_radix,
+        5,
+        if lists.is_empty() { 1 } else { 16 },
+        1,
+        1,
+        1,
+        1,
+    ];
     let mut biases = vec![0i64; 4];
     let mut ranges = vec![0i64; 4];
     for k in 0..4 {
@@ -734,6 +740,8 @@ mod tests {
             ..Default::default()
         };
         let layout = Layout::new(&mut Rng::new(11));
+        let plan = plan_proto(&proto, &layout);
+        assert_eq!(plan.radices[0], layout.line_base);
         let (data, count, root) = encode(&proto, &layout, &mut Rng::new(12));
         assert!(count >= 3);
         assert!(root >= 1 && root <= count);

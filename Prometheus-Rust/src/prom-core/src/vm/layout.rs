@@ -6,6 +6,9 @@ use crate::rng::Rng;
 
 use super::opcodes::{Op, ALL};
 
+const OPCODE_ID_MIN: i64 = 100_000;
+const OPCODE_ID_MAX: i64 = 1_000_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fields {
     pub code: i64,
@@ -21,8 +24,7 @@ pub struct Fields {
     pub meta: i64,
 }
 
-pub const ALPHABET: &[u8; 64] =
-    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/";
+pub const ALPHABET: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/";
 
 pub struct Layout {
     pub ids: HashMap<Op, i64>,
@@ -30,8 +32,7 @@ pub struct Layout {
     pub columns: [i64; 5],
     pub fields: Fields,
     pub count_key: i64,
-    /// First line number that can be folded into an operand (kept in sync with
-    /// upstream V1.1, which stores `-(v + line_base * line)` in slot 1).
+    /// Radix above every opcode ID; also used to fold line numbers into opcodes.
     pub line_base: i64,
     // keyed digit alphabet for the packed code text
     pub alpha: String,
@@ -39,11 +40,16 @@ pub struct Layout {
 
 impl Layout {
     pub fn new(rng: &mut Rng) -> Layout {
-        let mut shuffled: Vec<i64> = (1..=ALL.len() as i64).collect();
-        rng.shuffle(&mut shuffled);
         let mut ids = HashMap::new();
-        for (i, op) in ALL.iter().enumerate() {
-            ids.insert(*op, shuffled[i]);
+        let mut opcode_ids = HashSet::new();
+        for op in ALL.iter() {
+            let id = loop {
+                let candidate = rng.range(OPCODE_ID_MIN, OPCODE_ID_MAX);
+                if opcode_ids.insert(candidate) {
+                    break candidate;
+                }
+            };
+            ids.insert(*op, id);
         }
         let mut used = HashSet::new();
         let mut key = |rng: &mut Rng| loop {
@@ -75,7 +81,7 @@ impl Layout {
         let alpha = String::from_utf8(symbols).unwrap();
         // counted tuples also contain positive array indices, keep metadata negative
         let count_key = -rng.range(1024, 16777215);
-        let line_base = ALL.len() as i64 + 1;
+        let line_base = ids.values().copied().max().expect("VM opcode IDs") + 1;
         Layout {
             ids,
             columns,
@@ -93,7 +99,7 @@ mod tests {
     use crate::rng::Rng;
 
     #[test]
-    fn layout_is_seeded_and_permutes_ids() {
+    fn layout_is_seeded_and_randomizes_large_ids() {
         let a = Layout::new(&mut Rng::new(1234));
         let b = Layout::new(&mut Rng::new(1234));
         for op in ALL {
@@ -103,10 +109,14 @@ mod tests {
         assert_eq!(a.fields, b.fields);
         assert_eq!(a.count_key, b.count_key);
         assert_eq!(a.line_base, b.line_base);
-        assert!(a.line_base > ALL.len() as i64);
         let mut ids: Vec<i64> = a.ids.values().copied().collect();
         ids.sort();
-        assert_eq!(ids, (1..=ALL.len() as i64).collect::<Vec<_>>());
+        assert_eq!(ids.len(), ALL.len());
+        assert!(ids
+            .iter()
+            .all(|id| (OPCODE_ID_MIN..=OPCODE_ID_MAX).contains(id)));
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(a.line_base, ids[ids.len() - 1] + 1);
         let unique: std::collections::HashSet<i64> = a.columns.iter().copied().collect();
         assert_eq!(unique.len(), a.columns.len());
         let field_keys = [
@@ -125,10 +135,9 @@ mod tests {
         let unique: std::collections::HashSet<i64> = field_keys.iter().copied().collect();
         assert_eq!(unique.len(), field_keys.len());
         assert!(a.count_key < 0);
-        // a different seed permutes the opcode ids differently
+        // a different seed assigns different opcode ids
         let c = Layout::new(&mut Rng::new(9876));
         assert_ne!(a.ids, c.ids);
         assert_eq!(ALL.len(), 64);
     }
-
 }
