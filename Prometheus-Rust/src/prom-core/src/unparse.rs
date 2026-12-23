@@ -1053,7 +1053,11 @@ impl Unparser {
             }
             Kind::Table { entries } => {
                 if entries.is_empty() {
-                    return Ok("{}".into());
+                    return Ok(if rng.f() < 0.5 {
+                        "({})".to_string()
+                    } else {
+                        "{}".to_string()
+                    });
                 }
                 let inline = entries.len() <= 3;
                 let table_tabbing = tabbing.unwrap_or(0) + 1;
@@ -1464,6 +1468,33 @@ mod tests {
             assert!(count <= 2, "{}", output);
             parenthesized += count;
             total += 2;
+        }
+
+        let rate = parenthesized as f64 / total as f64;
+        assert!((0.47..=0.53).contains(&rate), "parenthesized rate: {rate}");
+    }
+
+    #[test]
+    fn parenthesizes_half_of_empty_tables() {
+        let source = "local a = {}; local b = {}; local c = {}; local d = {}; return {}";
+        let table_count = 5usize;
+        let mut parenthesized = 0usize;
+        let mut total = 0usize;
+
+        for seed in 1..=1024i64 {
+            let mut ast = Ast::new();
+            let sid = ast.source("test", Some(source.as_bytes().to_vec()), false);
+            ast.root =
+                Parser::parse_top(&mut ast, source.as_bytes(), sid, LuaVersion::Lua51, false)
+                    .unwrap();
+
+            let mut unparser = Unparser::new(LuaVersion::Lua51, false, false, true);
+            let mut rng = Rng::new(seed);
+            let (output, _) = unparser.unparse(&mut ast, &mut rng).unwrap();
+            let count = output.matches("({})").count();
+            assert!(count <= table_count, "{}", output);
+            parenthesized += count;
+            total += table_count;
         }
 
         let rate = parenthesized as f64 / total as f64;
