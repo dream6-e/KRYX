@@ -6,10 +6,10 @@
 | 文件 | 说明 | 大小 |
 |---|---|---|
 | `input.lua` | 原始脚本（来自上游 `Prometheus-Rust/out/script.lua`） | 246 B |
-| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 51,330 B（20,866% 源体积） |
-| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 52,280 B |
-| `script.packed.lua` | `--preset Packed --seed 42 --Lua51` 产物（Medium + 整包压缩） | **25,470 B**（-50%） |
-| `script.packed.luau` | `--preset Packed --seed 42 --LuaU ` 产物（同上，Luau 目标） | **25,885 B**（-50%） |
+| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 51,338 B（20,869% 源体积） |
+| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 52,302 B |
+| `script.packed.lua` | `--preset Packed --seed 42 --Lua51` 产物（Medium + 整包压缩） | **25,455 B**（-50%） |
+| `script.packed.luau` | `--preset Packed --seed 42 --LuaU ` 产物（同上，Luau 目标） | **25,930 B**（-50%） |
 
 ## 复现命令
 
@@ -33,11 +33,13 @@ $BIN --preset Packed --seed 42 --nocolors --LuaU \
 同一条命令、同样的输入路径和 seed，输出逐字节一致：
 
 ```
-cdcf5caec38a07642cee522667d3eefee0849a1ed3b325d62580e9a9417ccc8b  script.medium.lua
-0f27aa452c636beb8b0bb91db0b429e8f10dc38b581c6d010b47f622c37015e2  script.medium.luau
-360dd938f80cff7b1691c4d7fc15f46824e75e34b74d018a4e8eaa6af3d53738  script.packed.lua
-651d4453671f4006aa409f30bf604adb1626a2c3f5e34c54c908c3926655aa0a  script.packed.luau
+d7e2ef7568e76fe65c139c5744348e886281df8866e7d1126e836c7f04726bc5  script.medium.lua
+f5cda593d89d287e84634949ccc68ba20d61b7f0d3caf28f3e39e420cbd0335e  script.medium.luau
+99e2e7306c5000a351571458c7d281e043bafd253a7146760e381830b900720e  script.packed.lua
+0c9bbf1591e4185f6da3a1c6d37b93a4fcaa5ca1d412eb5dcdb12ad764e3149a  script.packed.luau
 ```
+
+> AST 生成的空表字面量会按 seed 以约 50% 概率输出为 `({})`，否则保留 `{}`；Packed 外层解码器是固定模板，不适用此变体。相同 seed 仍可逐字节复现。
 
 > 产物第一行是固定的品牌头 `-- obfuscated by Prometheus0x5b`（已把上游的 LeakD 水印改成 Prometheus0x5b，见 `ENVIRONMENT.md` 第 7 节）。
 
@@ -154,11 +156,11 @@ chunkname 是 `Prometheus0x5b`）中间，整份产物就是"一个被压缩过�
 
 | 产物 | Medium | Packed |
 |---|---:|---:|
-| 本目录样例（Lua51） | 51,330 B | **25,470 B（-50%）** |
-| 本目录样例（Luau） | 52,280 B | **25,885 B（-50%）** |
+| 本目录样例（Lua51） | 51,338 B | **25,455 B（-50%）** |
+| 本目录样例（Luau） | 52,302 B | **25,930 B（-50%）** |
 | 12.6 KB 大样例 | 177,434 B | **115,955 B（-35%）** |
 
-启动（整份执行，lua5.1，min/7 次，本次刷新后重测）：本样例 **7.3 ms（Medium）→ 40.1 ms（Packed）**；
+启动（整份执行，lua5.1，min/7 次，本次刷新后重测）：本样例 **7.4 ms（Medium）→ 39.1 ms（Packed）**；
 12.6 KB 大样例的 61.5 → 221.0 ms 是上一版测量值（样例本体不在仓库里，这一轮没重测）。
 返回值式状态机每个分支多一次函数调用、还要把局部量快照当返回值传一遍，本样例比旧版式慢约 35%。
 纯 Lua 解压是逐 bit 的，这部分开销和 `ENVIRONMENT.md` 第 13 节的字节码解码是两笔独立成本。
@@ -179,10 +181,10 @@ chunkname 是 `Prometheus0x5b`）中间，整份产物就是"一个被压缩过�
 | 预设 | `input.lua` 产物（Lua51） | 说明 |
 |---|---:|---|
 | `Minify` | 323 B | 只压行/改名 |
-| `Cff` / `Vmify` | 23,561 B | 控制流平坦化 / 虚拟机化（含指令流加密与 seed 驱动的指令变异） |
-| `Weak` | 28,435 B | 基础混淆 |
-| **`Medium`** | **51,330 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
-| `Strong` | 51,594 B | 最强 |
-| `Packed` | **25,470 B** | Medium + 整包 LZMA/Ascii85 压缩（跑起来先解压再执行） |
+| `Cff` / `Vmify` | 23,593 B | 控制流平坦化 / 虚拟机化（含指令流加密与 seed 驱动的指令变异） |
+| `Weak` | 28,486 B | 基础混淆 |
+| **`Medium`** | **51,338 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
+| `Strong` | 51,622 B | 最强 |
+| `Packed` | **25,455 B** | Medium + 整包 LZMA/Ascii85 压缩（跑起来先解压再执行） |
 
 > VM 指令流以「打包 + 64 位非线性链式掩码 + 换表 base64」形式输出，运行时由 `unseal()` 解回指令数组；本次更新还加入 seed 驱动的指令布局变体和 VM 控制流变异。这个样例只有 15 条指令，解码器和调度器等固定开销占比偏高，高熵密文也不易被 Packed 的 LZMA 再压缩。12.6 KB 输入的历史尺寸（Medium 373,543 → 177,466 B，−52%）来自上一版测量，本次没有重新生成/测量该大样例，不代表当前版本数据。细节见 `ENVIRONMENT.md` 第 13 节。
