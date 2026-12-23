@@ -473,6 +473,13 @@ fn rewrite_syms(ast: &mut Ast, root: NodeId, map: &std::collections::HashMap<Sym
     }
 }
 
+// The dispatcher state is intentionally visible as `_` in generated output.
+fn dispatcher_state_sym(ast: &mut Ast) -> SymId {
+    let sym = ast.sym("_");
+    ast.syms[sym as usize].keep_name = true;
+    sym
+}
+
 // Fallback for bodies where a step function would need too many upvalues
 // (Lua 5.1 allows 60): keep everything in one function and dispatch in place.
 fn flatten_method_legacy(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng) {
@@ -483,7 +490,7 @@ fn flatten_method_legacy(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng)
     if stmts.is_empty() {
         return;
     }
-    let state = ast.fresh_sym();
+    let state = dispatcher_state_sym(ast);
     let mut hoisted = Vec::new();
     let mut cases: Vec<(Option<NodeId>, bool)> = Vec::new();
     for s in stmts {
@@ -839,8 +846,8 @@ fn flatten_method(
     let base = *slot;
     *slot += n + 1;
 
-    let xp = ast.fresh_sym();
-    let xo = ast.fresh_sym();
+    let xp = dispatcher_state_sym(ast);
+    let xo = dispatcher_state_sym(ast);
     let step_sym = ast.fresh_sym();
     let param_vars: Vec<NodeId> = params.iter().map(|p| ast.var(*p)).collect();
     let vararg_body = case_nodes.iter().any(|c| uses_vararg(ast, *c));
@@ -1407,4 +1414,48 @@ pub fn make(spec: &StepSpec) -> Result<Box<dyn Step>, Error> {
         }
     };
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lex::LuaVersion;
+    use crate::names::{GenKind, NameGen};
+    use crate::parse::Parser;
+    use crate::unparse::Unparser;
+
+    #[test]
+    fn dispatcher_state_stays_underscore_after_renaming() {
+        let source = "local value = 1; value = value + 1; value = value + 2; value = value + 3; return value";
+        let mut ast = Ast::new();
+        let source_id = ast.source("test", Some(source.as_bytes().to_vec()), false);
+        ast.root = Parser::parse_top(
+            &mut ast,
+            source.as_bytes(),
+            source_id,
+            LuaVersion::Lua51,
+            false,
+        )
+        .unwrap();
+
+        let mut rng = Rng::new(17);
+        flatten_dispatch(&mut ast, &mut rng);
+        crate::bind::analyze(&mut ast).unwrap();
+
+        let mut gen = NameGen::new(GenKind::Letters);
+        gen.prepare(&mut rng);
+        crate::names::rename(
+            &mut ast,
+            &gen,
+            "",
+            crate::lex::conventions(LuaVersion::Lua51).keywords,
+        )
+        .unwrap();
+
+        let mut unparser = Unparser::new(LuaVersion::Lua51, false, false, true);
+        let (output, _) = unparser.unparse(&mut ast, &mut rng).unwrap();
+        assert!(output.contains("local _"), "{output}");
+        assert!(output.contains("while _ do"), "{output}");
+        assert!(output.contains("_<") || output.contains(">=_"), "{output}");
+    }
 }
