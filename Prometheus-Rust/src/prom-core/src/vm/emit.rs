@@ -27,6 +27,26 @@ fn stmts_of(ast: &Ast, id: NodeId) -> Result<Vec<NodeId>, Error> {
     }
 }
 
+// The binary-search dispatcher and its bad-op path share this local state.
+fn keep_dispatch_state_name(ast: &mut Ast, first_runtime_sym: usize) -> Result<(), Error> {
+    let mut state = None;
+    for (id, sym) in ast.syms.iter().enumerate().skip(first_runtime_sym) {
+        if sym.name == "opcode" {
+            if state.replace(id as u32).is_some() {
+                return Err(Error::General(
+                    "vm: runtime has multiple opcode state symbols".into(),
+                ));
+            }
+        }
+    }
+    let state =
+        state.ok_or_else(|| Error::General("vm: runtime has no opcode state symbol".into()))?;
+    let symbol = &mut ast.syms[state as usize];
+    symbol.name = "_".into();
+    symbol.keep_name = true;
+    Ok(())
+}
+
 fn collect_weights(proto: &super::Proto, out: &mut Weights) {
     let count = proto.code.len();
     let mut depth = vec![0u32; count + 1];
@@ -110,7 +130,9 @@ pub fn run(
     let source = format!("{}{}", data::rebuild(&layout), runtime_source);
     let bytes = source.as_bytes().to_vec();
     let src = ast.source_internal("VM", bytes.clone());
+    let first_runtime_sym = ast.syms.len();
     let top = Parser::parse_fragment(ast, &bytes, src, version)?;
+    keep_dispatch_state_name(ast, first_runtime_sym)?;
 
     let body = body_of(ast, top)?;
     let stmts = stmts_of(ast, body)?;
@@ -176,5 +198,30 @@ mod tests {
         assert!(matches!(ast.node(runtime).kind, Kind::FuncLit { .. }));
         assert!(matches!(ast.node(data).kind, Kind::Table { .. }));
         assert!(matches!(ast.node(ast.root).kind, Kind::Top { .. }));
+
+        let state = ast
+            .syms
+            .iter()
+            .position(|sym| sym.name == "_" && sym.keep_name)
+            .expect("protected VM opcode state");
+        let mut names_rng = Rng::new(100);
+        let mut generator = crate::names::NameGen::new(crate::names::GenKind::Letters);
+        generator.prepare(&mut names_rng);
+        crate::names::rename(
+            &mut ast,
+            &generator,
+            "",
+            crate::lex::conventions(LuaVersion::Lua51).keywords,
+        )
+        .unwrap();
+        assert_eq!(ast.syms[state].name, "_");
+
+        let mut unparser = crate::unparse::Unparser::new(LuaVersion::Lua51, false, false, false);
+        let (output, _) = unparser.unparse(&mut ast, &mut names_rng).unwrap();
+        let compact: String = output.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.contains("if_<="),
+            "VM threshold dispatch must use `_`"
+        );
     }
 }
