@@ -11,8 +11,10 @@
 //! test (`op < thr` / `op == w`) is disguised per node (reversed,
 //! scaled, column-aliased, band-masked or bxor-self-inverse forms --
 //! never bare `op < t` / `op == w` or plain +/- shifts) and the
-//! P/Q/K/C/D constants are drawn per build so the outer comparison
-//! holds exactly when the core test holds.
+//! P/Q/K/C/D judgement constants -- like the bxor core keys and
+//! scaled products -- are all random five-digit magic numbers
+//! (10000..=99999), drawn per node so the outer comparison holds
+//! exactly when the core test holds.
 //!
 //! Outer shape mirrors the dismantled vm.lua 1:1 where our VM has the
 //! same organ: `local R = ...; return ({...}):entry()` single line,
@@ -215,107 +217,137 @@ impl<'a> Gen<'a> {
         v
     }
 
+    fn five_digit(&mut self) -> u32 {
+        10000 + self.tree_next() % 90000
+    }
+
+    /// Pick a scale `s` so `base * s` lands in the five-digit magic
+    /// range [10000, 99999] (base is a small structural value:
+    /// threshold, wire id, or threshold-1).
+    fn pick_scaled(&mut self, base: u32) -> (u32, u32) {
+        let lo = (10000 + base - 1) / base;
+        let hi = 99999 / base;
+        debug_assert!(lo <= hi && base >= 1);
+        let s = lo + self.tree_next() % (hi - lo + 1);
+        (s, base * s)
+    }
+
+    /// Pick a five-digit bxor key `k` whose xor with `val` is itself
+    /// five-digit; returns (k, val ^ k).
+    fn pick_bxor5(&mut self, val: u32) -> (u32, u32) {
+        loop {
+            let k = self.five_digit();
+            let r = val ^ k;
+            if (10000..=99999).contains(&r) {
+                return (k, r);
+            }
+        }
+    }
+
     /// Disguised core test for an internal tree node: `op < thr`
     /// (valid wire ids) in one of six equivalent forms -- reversed,
     /// scaled, column-aliased or band-masked comparisons. Never a
-    /// bare `op < thr` and never plain +/- shifts.
+    /// bare `op < thr` and never plain +/- shifts. Scaled forms put
+    /// the threshold product in the five-digit magic range.
     fn cond_lt(&mut self, thr: u32) -> String {
         match self.pick_variant(6) {
-            0 => format!("{thr} > op"),
-            1 => {
-                let p = 2 + self.tree_next() % 8;
-                format!("op * {p} < {}", thr * p)
+            0 => {
+                let (s, ts) = self.pick_scaled(thr);
+                format!("{ts} > op * {s}")
             }
-            2 => format!("OP[pc - 1] < {thr}"),
+            1 => {
+                let (s, ts) = self.pick_scaled(thr);
+                format!("op * {s} < {ts}")
+            }
+            2 => {
+                let (s, ts) = self.pick_scaled(thr);
+                format!("OP[pc - 1] * {s} < {ts}")
+            }
             3 => {
-                let m = [63u32, 127, 255][(self.tree_next() % 3) as usize];
-                format!("bit32.band(op, {m}) < {thr}")
+                let m = [32767u32, 65535][(self.tree_next() % 2) as usize];
+                let (s, ts) = self.pick_scaled(thr);
+                format!("bit32.band(op, {m}) * {s} < {ts}")
             }
             4 => {
-                let p = 2 + self.tree_next() % 8;
-                format!("OP[pc - 1] * {p} <= {}", thr * p - p)
+                let (s, ts) = self.pick_scaled(thr - 1);
+                format!("OP[pc - 1] * {s} <= {ts}")
             }
-            _ => format!("{thr} > OP[pc - 1]"),
+            _ => {
+                let (s, ts) = self.pick_scaled(thr);
+                format!("{ts} > OP[pc - 1] * {s}")
+            }
         }
     }
 
     /// Disguised core test for a leaf: `op == w` in injective forms
     /// only (bxor bijection, positive scaling, column alias), so
     /// invalid op values never false-positive into a leaf body.
-    /// Never a bare `op == w`.
+    /// Never a bare `op == w`. Bxor keys/results and scaled products
+    /// are five-digit magic numbers.
     fn cond_eq(&mut self, w: u32) -> String {
         match self.pick_variant(5) {
             0 => {
-                let k = 10000 + self.tree_next() % 90000;
-                format!("bit32.bxor(op,{k}) == {}", w ^ k)
+                let (k, r) = self.pick_bxor5(w);
+                format!("bit32.bxor(op,{k}) == {r}")
             }
             1 => {
-                let k = 10000 + self.tree_next() % 90000;
-                format!("bit32.bxor(OP[pc - 1],{k}) == {}", w ^ k)
+                let (k, r) = self.pick_bxor5(w);
+                format!("bit32.bxor(OP[pc - 1],{k}) == {r}")
             }
             2 => {
-                let p = 2 + self.tree_next() % 8;
-                format!("op * {p} == {}", w * p)
+                let (s, ws) = self.pick_scaled(w);
+                format!("op * {s} == {ws}")
             }
             3 => {
-                let p = 2 + self.tree_next() % 8;
-                format!("OP[pc - 1] * {p} == {}", w * p)
+                let (s, ws) = self.pick_scaled(w);
+                format!("OP[pc - 1] * {s} == {ws}")
             }
             _ => {
-                let p = 2 + self.tree_next() % 8;
-                let k = 10000 + self.tree_next() % 90000;
-                format!("bit32.bxor(op * {p},{k}) == {}", (w * p) ^ k)
+                let (s, ws) = self.pick_scaled(w);
+                let (k, r) = self.pick_bxor5(ws);
+                format!("bit32.bxor(op * {s},{k}) == {r}")
             }
         }
     }
 
     /// Wrap a core test in the vm.lua memo idiom:
     /// `bit32.bxor(<core> and <P> or <Q>,<K>) <CMP> <C> and <D>`.
-    /// P/Q are chosen so bxor(P,K)=Vp and bxor(Q,K)=Vf with Vp!=Vf;
-    /// the comparator/threshold pair is derived from (Vp,Vf) so the
-    /// outer comparison holds exactly when the core test holds.
-    /// All constants stay below 2^17 like the blueprint's 5-digit
-    /// operands.
+    /// P, Q, K, C, D are all random five-digit magic numbers:
+    /// P/Q/K are drawn five-digit, Vp=P^K and Vf=Q^K are required
+    /// five-digit too (rejection sampling), and the comparator /
+    /// threshold pair is picked from the valid separators of
+    /// (Vp, Vf), so the outer comparison holds exactly when the
+    /// core test holds.
     fn wrap_condition(&mut self, core: String) -> String {
-        let k = 10000 + self.tree_next() % 90000;
-        let vp = self.tree_next() % 131072;
-        let mut vf = self.tree_next() % 131072;
-        if vp == vf {
-            vf = (vf + 1) % 131072;
+        loop {
+            let k = self.five_digit();
+            let p_val = self.five_digit();
+            let q_val = self.five_digit();
+            let vp = p_val ^ k;
+            let vf = q_val ^ k;
+            if vp == vf
+                || !(10000..=99999).contains(&vp)
+                || !(10000..=99999).contains(&vf)
+            {
+                continue;
+            }
+            let mut cands: Vec<(&'static str, u32)> =
+                vec![("==", vp), ("~=", vf)];
+            if vp > vf {
+                cands.push((">=", vp));
+                cands.push((">", vf));
+                cands.push((">", (vp + vf) / 2));
+            } else {
+                cands.push(("<=", vp));
+                cands.push(("<", vf));
+                cands.push(("<", (vp + vf) / 2));
+            }
+            let (cmp, c) = cands[(self.tree_next() as usize) % cands.len()];
+            let d = self.five_digit();
+            return format!(
+                "bit32.bxor({core} and {p_val} or {q_val},{k}) {cmp} {c} and {d}"
+            );
         }
-        let (cmp, c) = match self.tree_next() % 6 {
-            0 => {
-                if vp > vf {
-                    (">=", vp)
-                } else {
-                    ("<=", vp)
-                }
-            }
-            1 => {
-                if vp > vf {
-                    (">", vf)
-                } else {
-                    ("<", vf)
-                }
-            }
-            2 => ("==", vp),
-            3 => ("~=", vf),
-            4 => {
-                let mid = (vp + vf) / 2;
-                if vp > vf {
-                    (">", mid)
-                } else {
-                    ("<", mid)
-                }
-            }
-            _ => ("~=", vf),
-        };
-        let d = 10000 + self.tree_next() % 90000;
-        format!(
-            "bit32.bxor({core} and {} or {},{k}) {cmp} {c} and {d}",
-            vp ^ k,
-            vf ^ k
-        )
     }
 
     fn node_cond_lt(&mut self, thr: u32) -> String {
@@ -1313,6 +1345,26 @@ mod tests {
         for n in &names {
             assert!(seen.insert(n.as_str()), "duplicate field name {n}");
             assert!(!matches!(n.as_str(), "do" | "if" | "in" | "or"), "keyword {n}");
+        }
+    }
+
+    #[test]
+    fn wrap_constants_are_five_digit() {
+        let l = Layout::from_seed(5);
+        let mut g = Gen::new(&l);
+        for _ in 0..200 {
+            let s = g.wrap_condition("op < 22".to_string());
+            let nums: Vec<u32> = s
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|t| !t.is_empty())
+                .map(|t| t.parse().unwrap())
+                .collect();
+            // tokens: 32 (bit32), 22 (core), then P, Q, K, C, D
+            let tail = &nums[nums.len() - 5..];
+            assert!(
+                tail.iter().all(|&n| (10000..=99999).contains(&n)),
+                "{s} -> {tail:?}"
+            );
         }
     }
 
