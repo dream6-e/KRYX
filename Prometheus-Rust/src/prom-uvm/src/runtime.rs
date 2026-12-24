@@ -6,10 +6,13 @@
 //! installs and the fragment chain, and emits the opcode dispatch as a
 //! binary-search tree over wire ids (vm.lua §6 idiom) driven by per-op
 //! descriptors -- no `%%TOKEN%%` substitution over a fixed text. Tree
-//! node conditions are drawn per build from a catalog of equivalent
-//! forms (shifted/scaled/column-aliased cores, optionally wrapped in
-//! an always-true bxor junk conjunct in the vm.lua memo idiom), so no
-//! two builds -- and no two nodes -- share one condition shape.
+//! node conditions all use the vm.lua memo idiom
+//! `bit32.bxor(<core> and <P> or <Q>,<K>) <CMP> <C> and <D>`: the core
+//! test (`op < thr` / `op == w`) is disguised per node (reversed,
+//! scaled, column-aliased, band-masked or bxor-self-inverse forms --
+//! never bare `op < t` / `op == w` or plain +/- shifts) and the
+//! P/Q/K/C/D constants are drawn per build so the outer comparison
+//! holds exactly when the core test holds.
 //!
 //! Outer shape mirrors the dismantled vm.lua 1:1 where our VM has the
 //! same organ: `local R = ...; return ({...}):entry()` single line,
@@ -212,122 +215,117 @@ impl<'a> Gen<'a> {
         v
     }
 
-    /// Runtime-dependent numeric selector in the vm.lua memo idiom
-    /// (`x <= y and z or N`, arithmetic and chained variants). Every
-    /// pool operand is a plain number in run scope (columns, pc,
-    /// instrCount, #OP, top0, operand locals), so the selector always
-    /// yields a number and evaluates without side effects.
-    fn junk_selector(&mut self) -> String {
-        const POOL: &[&str] = &[
-            "OP[pc - 1]", "A[pc - 1]", "B[pc - 1]", "C[pc - 1]", "pc", "instrCount", "#OP",
-            "top0", "a", "b", "d",
-        ];
-        let len = POOL.len() as u32;
-        let ix = self.tree_next() % len;
-        let iy = (ix + 1 + self.tree_next() % (len - 1)) % len;
-        let iz = self.tree_next() % len;
-        let (x, y, z) = (POOL[ix as usize], POOL[iy as usize], POOL[iz as usize]);
-        let n = 10000 + self.tree_next() % 90000;
-        let k1 = 2 + self.tree_next() % 8;
-        let k2 = 2 + self.tree_next() % 8;
-        let mods = [97u32, 89, 251, 239, 13, 7];
-        let m1 = mods[(self.tree_next() % 6) as usize];
-        let m2 = mods[(self.tree_next() % 6) as usize];
-        match self.tree_next() % 8 {
-            0 => format!("{x} <={y} and {z} or {n}"),
-            1 => format!("{x} + {k1} <{y} * {k2} and {z} or {n}"),
-            2 => format!("{x} % {m1} == {y} % {m2} and {z} or {n}"),
-            3 => format!("{x} - {y} >{z} + {k1} and {x} + {z} or {n}"),
-            4 => format!("{x} ~={y} and {z} or {n}"),
-            5 => format!("{x} // {k1} <={y} // {k2} and {z} or {n}"),
-            6 => {
-                let iw = self.tree_next() % len;
-                let iv = self.tree_next() % len;
-                let (w, v) = (POOL[iw as usize], POOL[iv as usize]);
-                format!("{x} <={y} and {z} or {w} ~={v} and {w} or {n}")
-            }
-            _ => format!("{x} >{y} and {z} + {k1} or {n}"),
-        }
-    }
-
-    /// Always-true junk conjunct over a selector: bit32 results are
-    /// unsigned, so range/self-equality comparisons hold for every
-    /// numeric selector value (valid opcodes route by the core test;
-    /// invalid ones still reach a leaf equality check and error).
-    fn junk_conjunct(&mut self) -> String {
-        let sel = self.junk_selector();
-        let k = 10000 + self.tree_next() % 90000;
-        match self.tree_next() % 5 {
-            0 => format!("bit32.bxor({sel},{k}) >= 0"),
-            1 => format!("bit32.bxor({sel},{k}) < 4294967296"),
-            2 => format!("bit32.bxor({sel},{k}) == bit32.bxor({sel},{k})"),
-            3 => {
-                let m = if self.tree_next() % 2 == 0 { 255 } else { 65535 };
-                format!("bit32.band({sel},{m}) <= {m}")
-            }
-            _ => format!("bit32.bxor({sel},{k}) ~= 4294967296"),
-        }
-    }
-
-    /// `op < thr` in one of six equivalent forms (thr >= 2 at every
-    /// internal node). The band-masked form is exact for valid wire
-    /// ids (1..=42 < 256); larger invalid ops may route differently
-    /// but every leaf re-checks equality exactly and errors.
-    fn core_lt(&mut self, thr: u32) -> String {
+    /// Disguised core test for an internal tree node: `op < thr`
+    /// (valid wire ids) in one of six equivalent forms -- reversed,
+    /// scaled, column-aliased or band-masked comparisons. Never a
+    /// bare `op < thr` and never plain +/- shifts.
+    fn cond_lt(&mut self, thr: u32) -> String {
         match self.pick_variant(6) {
-            0 => format!("op < {thr}.0"),
+            0 => format!("{thr} > op"),
             1 => {
-                let a = 1 + self.tree_next() % 9999;
-                format!("op + {a} < {}.0", thr + a)
-            }
-            2 => format!("OP[pc - 1] < {thr}.0"),
-            3 => {
                 let p = 2 + self.tree_next() % 8;
-                format!("op * {p} < {}.0", thr * p)
+                format!("op * {p} < {}", thr * p)
             }
-            4 => format!("op <= {}.0", thr - 1),
-            _ => format!("bit32.band(op, 255) < {thr}.0"),
+            2 => format!("OP[pc - 1] < {thr}"),
+            3 => {
+                let m = [63u32, 127, 255][(self.tree_next() % 3) as usize];
+                format!("bit32.band(op, {m}) < {thr}")
+            }
+            4 => {
+                let p = 2 + self.tree_next() % 8;
+                format!("OP[pc - 1] * {p} <= {}", thr * p - p)
+            }
+            _ => format!("{thr} > OP[pc - 1]"),
         }
     }
 
-    /// `op == w` in one of five exact forms (no masking: equality
-    /// stays injective over all numeric op values).
-    fn core_eq(&mut self, w: u32) -> String {
+    /// Disguised core test for a leaf: `op == w` in injective forms
+    /// only (bxor bijection, positive scaling, column alias), so
+    /// invalid op values never false-positive into a leaf body.
+    /// Never a bare `op == w`.
+    fn cond_eq(&mut self, w: u32) -> String {
         match self.pick_variant(5) {
-            0 => format!("op == {w}.0"),
-            1 => {
-                let a = 1 + self.tree_next() % 9999;
-                format!("op + {a} == {}.0", w + a)
+            0 => {
+                let k = 10000 + self.tree_next() % 90000;
+                format!("bit32.bxor(op,{k}) == {}", w ^ k)
             }
-            2 => format!("OP[pc - 1] == {w}.0"),
+            1 => {
+                let k = 10000 + self.tree_next() % 90000;
+                format!("bit32.bxor(OP[pc - 1],{k}) == {}", w ^ k)
+            }
+            2 => {
+                let p = 2 + self.tree_next() % 8;
+                format!("op * {p} == {}", w * p)
+            }
             3 => {
                 let p = 2 + self.tree_next() % 8;
-                format!("op * {p} == {}.0", w * p)
+                format!("OP[pc - 1] * {p} == {}", w * p)
             }
-            _ => format!("op == {w}"),
+            _ => {
+                let p = 2 + self.tree_next() % 8;
+                let k = 10000 + self.tree_next() % 90000;
+                format!("bit32.bxor(op * {p},{k}) == {}", (w * p) ^ k)
+            }
         }
+    }
+
+    /// Wrap a core test in the vm.lua memo idiom:
+    /// `bit32.bxor(<core> and <P> or <Q>,<K>) <CMP> <C> and <D>`.
+    /// P/Q are chosen so bxor(P,K)=Vp and bxor(Q,K)=Vf with Vp!=Vf;
+    /// the comparator/threshold pair is derived from (Vp,Vf) so the
+    /// outer comparison holds exactly when the core test holds.
+    /// All constants stay below 2^17 like the blueprint's 5-digit
+    /// operands.
+    fn wrap_condition(&mut self, core: String) -> String {
+        let k = 10000 + self.tree_next() % 90000;
+        let vp = self.tree_next() % 131072;
+        let mut vf = self.tree_next() % 131072;
+        if vp == vf {
+            vf = (vf + 1) % 131072;
+        }
+        let (cmp, c) = match self.tree_next() % 6 {
+            0 => {
+                if vp > vf {
+                    (">=", vp)
+                } else {
+                    ("<=", vp)
+                }
+            }
+            1 => {
+                if vp > vf {
+                    (">", vf)
+                } else {
+                    ("<", vf)
+                }
+            }
+            2 => ("==", vp),
+            3 => ("~=", vf),
+            4 => {
+                let mid = (vp + vf) / 2;
+                if vp > vf {
+                    (">", mid)
+                } else {
+                    ("<", mid)
+                }
+            }
+            _ => ("~=", vf),
+        };
+        let d = 10000 + self.tree_next() % 90000;
+        format!(
+            "bit32.bxor({core} and {} or {},{k}) {cmp} {c} and {d}",
+            vp ^ k,
+            vf ^ k
+        )
     }
 
     fn node_cond_lt(&mut self, thr: u32) -> String {
-        let core = self.core_lt(thr);
-        if self.tree_next() % 2 == 0 {
-            let junk = self.junk_conjunct();
-            let d = 10000 + self.tree_next() % 90000;
-            format!("{junk} and {core} and {d}")
-        } else {
-            core
-        }
+        let core = self.cond_lt(thr);
+        self.wrap_condition(core)
     }
 
     fn leaf_cond_eq(&mut self, w: u32) -> String {
-        let core = self.core_eq(w);
-        if self.tree_next() % 2 == 0 {
-            let junk = self.junk_conjunct();
-            let d = 10000 + self.tree_next() % 90000;
-            format!("{junk} and {core} and {d}")
-        } else {
-            core
-        }
+        let core = self.cond_eq(w);
+        self.wrap_condition(core)
     }
 
     fn emit_values(&mut self) {
@@ -938,10 +936,9 @@ regs[a + 1] = clos"##,
         // Binary-search dispatch tree over wire ids (vm.lua §6): split
         // the sorted op list at the median wire id, leaves compare
         // equality and otherwise error. Every node's condition is
-        // drawn per build from the equivalent-form catalog (see
-        // Gen::node_cond_lt / leaf_cond_eq): shifted, scaled or
-        // column-aliased cores, half of them wrapped in an
-        // always-true bxor junk conjunct with a numeric tail.
+        // wrapped in the memo idiom (see Gen::wrap_condition):
+        // `bit32.bxor(<disguised core> and <P> or <Q>,<K>) <CMP> <C>
+        // and <D>`, core forms and all constants drawn per node.
         fn emit_tree(
             gen: &mut Gen,
             ops: &[(u32, Op)],
@@ -1257,16 +1254,15 @@ mod tests {
         let src = render(&l);
         assert!(!src.contains('@'), "unexpanded marker");
         assert!(src.contains(&l.col_op.to_string()));
-        // Dispatch node conditions are drawn from the equivalent-form
-        // catalog: junk bxor conjuncts must be widely distributed,
-        // never one repeated shape.
+        // Every dispatch node condition uses the bxor memo form;
+        // no bare `if op <` / `if op ==` dispatch comparisons remain.
         assert!(
-            src.matches("bit32.bxor(").count() >= 8,
-            "junk node conjuncts distributed"
+            src.matches("if bit32.bxor(").count() >= 80,
+            "all dispatch nodes use the memo form"
         );
         assert!(
-            src.contains("op <") || src.contains("OP[pc - 1] <") || src.contains("op *"),
-            "binary dispatch present"
+            !src.contains("if op <") && !src.contains("if op <="),
+            "no bare threshold comparisons"
         );
         // vm.lua idiom: single chunk local, one-line minified body whose
         // only string literals are functional (no readable messages).
