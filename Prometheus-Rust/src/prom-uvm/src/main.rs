@@ -141,11 +141,32 @@ fn rename_route(src: &str, seed: u64) -> Result<String, String> {
 /// VM body source and container bytes as two independent
 /// base85(LZMA) segments via prom-core's pack machinery, then the
 /// original-route rename pass over the shell before writing.
-/// Original-route rename for the generated VM body source, applied
-/// after generation: the `--out-runtime` file and the copy embedded in
-/// the double-payload artifact both carry renamed locals.
+/// Runtime route: the original-route rename plus the control-flow
+/// flattening step (and nothing else). Applied to the generated VM
+/// body only -- the pack shell keeps the plain rename route.
+fn runtime_route(src: &str, seed: u64) -> Result<String, String> {
+    let mut cfg = prom_core::Config::default();
+    cfg.seed = seed as i64;
+    cfg.literal_parens = 0.0;
+    cfg.steps = vec![prom_core::StepSpec {
+        name: "FlattenDispatch".to_string(),
+        settings: Vec::new(),
+    }];
+    cfg.source_map = true;
+    let mut pipe =
+        prom_core::Pipeline::new(cfg).map_err(|e| format!("runtime route: {e}"))?;
+    let (out, _) = pipe
+        .apply(src.as_bytes(), "runtime.lua")
+        .map_err(|e| format!("runtime route: {e}"))?;
+    String::from_utf8(out).map_err(|e| e.to_string())
+}
+
+/// Original-route rename + control-flow flattening for the generated
+/// VM body source, applied after generation: the `--out-runtime` file
+/// and the copy embedded in the double-payload artifact both carry
+/// renamed locals and flattened control flow.
 fn renamed_runtime(built: &prom_uvm::BuiltProgram, seed: u64) -> String {
-    rename_route(&built.runtime_src, seed).unwrap_or_else(|e| fail(&e, 1))
+    runtime_route(&built.runtime_src, seed).unwrap_or_else(|e| fail(&e, 1))
 }
 
 fn write_pack(built: &prom_uvm::BuiltProgram, out_pack: &Option<String>, seed: u64) {
