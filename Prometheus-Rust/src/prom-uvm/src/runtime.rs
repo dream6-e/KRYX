@@ -46,7 +46,7 @@
 //! keep changing as execution proceeds.
 //!
 //! Outer shape mirrors the dismantled vm.lua 1:1 where our VM has the
-//! same organ: `local R = ...; return ({...}):entry()` single line,
+//! same organ: `local R = ...; local __gate__ = {} ...; return ({...}):entry()` single line (the gate anchor local precedes the shell; slot 3 holds a load-time private nonce),
 //! library captures as table fields dispersed by a per-build shuffle,
 //! method fragments threaded through one numeric-keyed state table
 //! (state slots hold cursor/counters, library calls go through shell
@@ -195,6 +195,16 @@ struct Gen<'a> {
     fields: Vec<String>,
     err_rr: std::cell::Cell<u32>,
     share_state: u32,
+    /// Name of the chunk-local gate anchor table (`local __gate__ = {}`):
+    /// slot 1 holds the rolling share ticket, slot 2 the call counter.
+    /// It is a closure upvalue of every fragment -- never a shell
+    /// field -- so exported-table tricks cannot read or set it.
+    anchor: String,
+    /// Initial ticket seeded by the entry fragment on every load.
+    ticket0: u32,
+    /// Rotation used when mixing the load-time private nonce (anchor
+    /// slot 3) into the initial ticket.
+    ticket_k: u32,
 }
 
 impl<'a> Gen<'a> {
@@ -237,6 +247,12 @@ impl<'a> Gen<'a> {
             fields: Vec::new(),
             err_rr: std::cell::Cell::new(0),
             share_state: layout.mask_seed ^ layout.num_seed.rotate_left(3) ^ 0x2545_F491,
+            anchor: "__gate__".to_string(),
+            ticket0: layout.mask_seed
+                ^ layout.jump_seed.rotate_left(9)
+                ^ layout.num_seed.rotate_left(17)
+                ^ 0xA53A_9D41,
+            ticket_k: 1 + ((layout.mask_seed ^ layout.jump_seed) % 31),
         };
         // bit32 two-level table indices, drawn per build.
         let mut st = layout.str_seed ^ layout.num_seed.rotate_left(5) ^ 0x51AB_3F9D;
@@ -328,21 +344,44 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Gate prologue for one share fragment: the caller must present
+    /// the current ticket (anchor slot 1, seeded by entry and rolled
+    /// by every legitimate share call); on success the counter
+    /// (anchor slot 2) advances and the ticket rolls to a per-fragment
+    /// next value. A fragment called with a fabricated `self` (or no
+    /// ticket) sees anchor slot 1 == nil pre-entry and never matches
+    /// a number, so it booms instead of returning the true value.
+    fn gate_prefix(&mut self) -> String {
+        let a = self.share_rand();
+        let b = self.share_rand();
+        let k = 1 + self.share_rand() % 31;
+        format!(
+            "if tk ~= @TK:x@ then\n  @ERR@\nend\n@TN:x@ = @TN:x@ + 1\n@TK:x@ = @S:bxor@(@S:lrotate@(@S:band@(tk + {a}, 4294967295), {k}), @TN:x@ + {b})"
+        )
+    }
+
     fn share_one(&mut self, key: &str, v: u32) {
-        let body = format!("return {}", self.share_expr(v));
-        self.frag(key, "", &body);
+        let gate = self.gate_prefix();
+        let expr = self.share_expr(v);
+        // Masked with the freshly rolled ticket (anchor slot 1 was
+        // just set to it by the gate): the fragment body alone no
+        // longer evaluates to the true value; the call site re-reads
+        // the anchor after the call and unmasks (see share_call).
+        let body = format!("{gate}\nreturn @S:bxor@({expr}, @TK:x@)");
+        self.frag(key, ", tk", &body);
     }
 
     fn cfg_frag(&mut self, key: &str, cfg: (u32, u32, u32, u32)) {
         let (rounds, ra, rb, rc) = cfg;
+        let gate = self.gate_prefix();
         let body = format!(
-            "return {}, {}, {}, {}",
+            "{gate}\nreturn @S:bxor@({}, @TK:x@), @S:bxor@({}, @TK:x@), @S:bxor@({}, @TK:x@), @S:bxor@({}, @TK:x@)",
             self.share_expr(rounds),
             self.share_expr(ra),
             self.share_expr(rb),
             self.share_expr(rc)
         );
-        self.frag(key, "", &body);
+        self.frag(key, ", tk", &body);
     }
 
     /// Emit the share fragments reconstructing every crypto-relevant
@@ -429,7 +468,16 @@ impl<'a> Gen<'a> {
     /// Share-fragment call producing a layout value at runtime: the
     /// true value never appears as a literal anywhere in the shell.
     fn share_call(&self, key: &str) -> String {
-        format!("c:{}()", self.field(key))
+        // Lua evaluates call arguments left-to-right: the getter
+        // runs first and rolls the anchor to the next ticket, the
+        // second argument then reads that fresh ticket and unmasks.
+        format!(
+            "{}(c:{}({}[1]), {}[1])",
+            self.lib("bxor"),
+            self.field(key),
+            self.anchor,
+            self.anchor
+        )
     }
 
     fn layout_value(&self, key: &str) -> String {
@@ -450,6 +498,8 @@ impl<'a> Gen<'a> {
             "strSeed" => self.share_call("sStr"),
             "jumpSeed" => self.share_call("sJump"),
             "numSeed" => self.share_call("sNum"),
+            "ticket" => self.ticket0.to_string(),
+            "ticketRot" => self.ticket_k.to_string(),
             "yInit" => self.y_init.to_string(),
             "kInit" => self.k_init.to_string(),
             _ => panic!("unknown layout value key {key}"),
@@ -504,6 +554,9 @@ impl<'a> Gen<'a> {
                         out.push_str(self.field(key));
                     }
                     "V" => out.push_str(&self.layout_value(key)),
+                    "TK" => out.push_str(&format!("{}[1]", self.anchor)),
+                    "T3" => out.push_str(&format!("{}[3]", self.anchor)),
+                    "TN" => out.push_str(&format!("{}[2]", self.anchor)),
                     "K" => out.push_str(&format!(
                         "[{}]",
                         self.rkeys
@@ -1105,28 +1158,31 @@ H[9] = H[9] + 3"##,
         self.frag(
             "cNil",
             ", H, i",
-            r##"H[40] = @C:snext@(H[40], @C:sTagNil@())
+            r##"H[40] = @C:snext@(H[40], @S:bxor@(@C:sTagNil@(@TK:x@), @TK:x@))
 local buf = @S:bfrom@(@S:bstr@(R, H[9], 4))
 H[9] = H[9] + 4
-@C:decBuf@(buf, H[40], @C:sCfgNil@())
+local q1, q2, q3, q4 = @C:sCfgNil@(@TK:x@)
+@C:decBuf@(buf, H[40], @S:bxor@(q1, @TK:x@), @S:bxor@(q2, @TK:x@), @S:bxor@(q3, @TK:x@), @S:bxor@(q4, @TK:x@))
 H[24][i] = nil"##,
         );
         self.frag(
             "cBool",
             ", H, i",
-            r##"H[40] = @C:snext@(H[40], @C:sTagBool@())
+            r##"H[40] = @C:snext@(H[40], @S:bxor@(@C:sTagBool@(@TK:x@), @TK:x@))
 local buf = @S:bfrom@(@S:bstr@(R, H[9], 4))
 H[9] = H[9] + 4
-@C:decBuf@(buf, H[40], @C:sCfgBool@())
+local q1, q2, q3, q4 = @C:sCfgBool@(@TK:x@)
+@C:decBuf@(buf, H[40], @S:bxor@(q1, @TK:x@), @S:bxor@(q2, @TK:x@), @S:bxor@(q3, @TK:x@), @S:bxor@(q4, @TK:x@))
 H[24][i] = @S:bu32@(buf, 0) ~= 0"##,
         );
         self.frag(
             "cInt",
             ", H, i",
-            r##"H[40] = @C:snext@(H[40], @C:sTagInt@())
+            r##"H[40] = @C:snext@(H[40], @S:bxor@(@C:sTagInt@(@TK:x@), @TK:x@))
 local buf = @S:bfrom@(@S:bstr@(R, H[9], 8))
 H[9] = H[9] + 8
-@C:decBuf@(buf, H[40], @C:sCfgInt@())
+local q1, q2, q3, q4 = @C:sCfgInt@(@TK:x@)
+@C:decBuf@(buf, H[40], @S:bxor@(q1, @TK:x@), @S:bxor@(q2, @TK:x@), @S:bxor@(q3, @TK:x@), @S:bxor@(q4, @TK:x@))
 local lo, hi = @S:bu32@(buf, 0), @S:bu32@(buf, 4)
 if hi >= 2147483648 then
   H[24][i] = lo + (hi - 4294967296) * 4294967296
@@ -1137,16 +1193,17 @@ end"##,
         self.frag(
             "cFloat",
             ", H, i",
-            r##"H[40] = @C:snext@(H[40], @C:sTagFloat@())
+            r##"H[40] = @C:snext@(H[40], @S:bxor@(@C:sTagFloat@(@TK:x@), @TK:x@))
 local buf = @S:bfrom@(@S:bstr@(R, H[9], 8))
 H[9] = H[9] + 8
-@C:decBuf@(buf, H[40], @C:sCfgFloat@())
+local q1, q2, q3, q4 = @C:sCfgFloat@(@TK:x@)
+@C:decBuf@(buf, H[40], @S:bxor@(q1, @TK:x@), @S:bxor@(q2, @TK:x@), @S:bxor@(q3, @TK:x@), @S:bxor@(q4, @TK:x@))
 H[24][i] = @S:bf64@(buf, 0)"##,
         );
         self.frag(
             "cStr",
             ", H, i",
-            r##"H[40] = @C:snext@(H[40], @C:sTagStr@())
+            r##"H[40] = @C:snext@(H[40], @S:bxor@(@C:sTagStr@(@TK:x@), @TK:x@))
 local len = @S:bu32@(R, H[9])
 H[9] = H[9] + 4
 local storedLen = len
@@ -1159,7 +1216,8 @@ if len == 0 then
   H[24][i] = ""
 else
   local buf = @S:bfrom@(raw)
-  @C:decBuf@(buf, H[40], @C:sCfgStr@())
+  local q1, q2, q3, q4 = @C:sCfgStr@(@TK:x@)
+@C:decBuf@(buf, H[40], @S:bxor@(q1, @TK:x@), @S:bxor@(q2, @TK:x@), @S:bxor@(q3, @TK:x@), @S:bxor@(q4, @TK:x@))
   H[24][i] = @S:bstr@(buf, 0, len)
 end"##,
         );
@@ -1308,7 +1366,9 @@ H[11] = 0"##,
         self.frag(
             "entry",
             "",
-            r##"local H = {}
+            r##"@TK:x@ = @S:bxor@(@S:lrotate@(@T3:x@, @V:ticketRot@), @S:blen@(R) + @V:ticket@)
+@TN:x@ = 0
+local H = {}
 @C:S@(H)
 @C:o@(H)
 local root = @C:a@(H)
@@ -1672,6 +1732,11 @@ end
         self.emit_run();
         let mut out = String::with_capacity(32768);
         out.push_str("local R = ...\n");
+        out.push_str(&format!("local {} = {{}}\n", self.anchor));
+        out.push_str(&format!(
+            "{}[3] = math.floor(math.random() * 4294967296)\n",
+            self.anchor
+        ));
         out.push_str("return ({\n");
         out.push_str(&self.fields.join(",\n"));
         out.push_str(&format!("\n}}):{}()\n", self.field("entry")));
@@ -1888,7 +1953,7 @@ mod tests {
         let src = render(&l);
         assert!(!src.contains('@'), "unexpanded marker");
         assert!(
-            src.matches("function(c)").count() >= 24,
+            src.matches("function(c, tk)").count() >= 24,
             "share fragments reconstructing layout values"
         );
         // Every dispatch node condition uses the bxor memo form;
@@ -2006,8 +2071,8 @@ mod tests {
         );
         // vm.lua idiom: single chunk local, one-line minified body whose
         // only string literals are functional (no readable messages).
-        assert!(src.starts_with("local R = ... return ({"));
-        assert!(!src.contains("local a = {}"), "preamble is only the chunk arg");
+        assert!(src.starts_with("local R = ... local __gate__ = {} __gate__[3] = math.floor(math.random() * 4294967296) return ({" ));
+        assert!(src.contains("local __gate__ = {}"), "gate anchor local precedes the shell");
         assert!(src.ends_with("()"));
         assert!(!src.contains('\n'));
         assert!(!src.contains("prom-uvm"));
