@@ -327,23 +327,21 @@ impl<'a> Gen<'a> {
 
     /// Register one share value for entry-time derivation: pick
     /// plain shares (p in the entry derivation, q in the fragment)
-    /// with v = bxor(p, q), append this value's chain-step and
-    /// transform statements to derive_code, and return (slot index,
-    /// q, multiplier) for the fragment body.
+    /// with v = bxor(p, q), append this value's chain-step and mix
+    /// statements to derive_code, and return (slot index, q, ki)
+    /// for the fragment body.
     ///
     /// Entry derives, per value in order: chain state s_i from the
     /// load-time private nonce (anchor slot 3, previous state kept
     /// in anchor slot 4) by a rotate/multiply mix, stores s_i at
-    /// anchor[60+i], and stores the transformed share
-    /// T(p, s_i) = bxor(lrotate(p, (s_i % 31) + 1), band(s_i*C, M))
-    /// at anchor[10+i]. Fragments hold no p literal at all: they
-    /// invert T with the stored s_i (rotation amount written in the
-    /// equal-but-different floor form) and xor q. A static evaluator
-    /// sees only anchor references in fragments; substituting the
-    /// entry definitions still leaves the unknown load nonce inside
-    /// a non-cancelling transform (state-dependent rotation amount
-    /// and multiply), so literal or distributivity-only symbolic
-    /// evaluation cannot recover the value.
+    /// anchor[60+i], then mixes the plain share through a
+    /// state-rotated xor and a full xorshift32 round (via scratch
+    /// slot 99) into anchor[10+i]. Fragments invert that mix with
+    /// a statement block (unxorshift steps in reverse order), not
+    /// a paired local rewrite: recovering p statically requires
+    /// simulating the statement sequence and inverting xorshift
+    /// arithmetic wholesale, with the unknown load nonce inside
+    /// every chain state.
     fn derive_value(&mut self, v: u32) -> (u32, u32, u32) {
         let idx = self.share_idx;
         self.share_idx += 1;
@@ -352,29 +350,33 @@ impl<'a> Gen<'a> {
         let ci = self.share_rand();
         let c2 = self.share_rand() | 1;
         let k2 = 1 + self.share_rand() % 31;
-        let c = self.share_rand();
+        let ki = 1 + self.share_rand() % 31;
         let a = self.anchor.clone();
         let bx = self.lib("bxor");
         let ba = self.lib("band");
         let lr = self.lib("lrotate");
+        let ls = self.lib("lshift");
+        let rs = self.lib("rshift");
         self.derive_code.push_str(&format!(
-            "{a}[4] = {lr}({ba}({bx}({a}[4], {ci}) * {c2}, 4294967295), {k2})\n{a}[{s}] = {a}[4]\n{a}[{t}] = {bx}({lr}({p}, ({a}[4] % 31) + 1), {ba}({a}[4] * {c}, 4294967295))\n",
+            "{a}[4] = {lr}({ba}({bx}({a}[4], {ci}) * {c2}, 4294967295), {k2})\n{a}[{s}] = {a}[4]\n{a}[99] = {bx}({p}, {lr}({a}[4], {ki}))\n{a}[99] = {bx}({a}[99], {ls}({a}[99], 13))\n{a}[99] = {bx}({a}[99], {rs}({a}[99], 17))\n{a}[99] = {bx}({a}[99], {ls}({a}[99], 5))\n{a}[{t}] = {a}[99]\n",
             s = 60 + idx,
             t = 10 + idx,
-            a = a, lr = lr, ba = ba, bx = bx, ci = ci, c2 = c2, k2 = k2, p = p, c = c
+            a = a, lr = lr, ba = ba, bx = bx, ls = ls, rs = rs,
+            ci = ci, c2 = c2, k2 = k2, p = p, ki = ki
         ));
-        (idx, q, c)
+        (idx, q, ki)
     }
 
-    /// Fragment-side inverse transform (marker template) recovering
-    /// the plain share p from the anchor slots for value idx. The
-    /// rotation amount uses the floor form, equal to the entry
-    /// derivation's `% 31` form only as a runtime identity.
-    fn slot_expr(&self, idx: u32, c: u32) -> String {
+    /// Fragment-side inverse block (marker template statements):
+    /// unxorshift the stored transformed share in a local temp
+    /// (inverse steps in reverse order), then strip the state
+    /// rotation. There is no syntactic counterpart line to cancel
+    /// against -- the inverse is a whole arithmetic inversion.
+    fn slot_inverse(&self, temp: &str, idx: u32, ki: u32) -> String {
         let slot = format!("{}[{}]", self.anchor, 10 + idx);
         let st = format!("{}[{}]", self.anchor, 60 + idx);
         format!(
-            "@S:rrotate@(@S:bxor@({slot}, @S:band@({st} * {c} + 0, 4294967295)), ({st} - 31 * @S:floor@({st} / 31)) + 1)"
+            "local {temp} = {slot}\n{temp} = @S:bxor@({temp}, @S:lshift@({temp}, 5))\n{temp} = @S:bxor@({temp}, @S:lshift@({temp}, 10))\n{temp} = @S:bxor@({temp}, @S:lshift@({temp}, 20))\n{temp} = @S:bxor@({temp}, @S:rshift@({temp}, 17))\n{temp} = @S:bxor@({temp}, @S:lshift@({temp}, 13))\n{temp} = @S:bxor@({temp}, @S:lshift@({temp}, 26))\n{temp} = @S:bxor@({temp}, @S:lrotate@({st}, {ki}))"
         )
     }
 
@@ -396,14 +398,14 @@ impl<'a> Gen<'a> {
 
     fn share_one(&mut self, key: &str, v: u32) {
         let gate = self.gate_prefix();
-        let (idx, q, c) = self.derive_value(v);
-        let pexpr = self.slot_expr(idx, c);
+        let (idx, q, ki) = self.derive_value(v);
+        let inv = self.slot_inverse("t", idx, ki);
         // Masked with the freshly rolled ticket (anchor slot 1 was
         // just set to it by the gate); the call site re-reads the
         // anchor after the call and unmasks (see share_call). The
         // fragment body itself contains no share literal for p --
         // only anchor slot references and q.
-        let body = format!("{gate}\nreturn @S:bxor@(@S:bxor@({pexpr}, {q}), @TK:x@)");
+        let body = format!("{gate}\n{inv}\nreturn @S:bxor@(@S:bxor@(t, {q}), @TK:x@)");
         self.frag(key, ", tk", &body);
     }
 
@@ -411,12 +413,14 @@ impl<'a> Gen<'a> {
         let (rounds, ra, rb, rc) = cfg;
         let gate = self.gate_prefix();
         let mut comps = Vec::new();
-        for comp in [rounds, ra, rb, rc] {
-            let (idx, q, c) = self.derive_value(comp);
-            let pexpr = self.slot_expr(idx, c);
-            comps.push(format!("@S:bxor@(@S:bxor@({pexpr}, {q}), @TK:x@)"));
+        let mut blocks = Vec::new();
+        for (i, comp) in [rounds, ra, rb, rc].into_iter().enumerate() {
+            let (idx, q, ki) = self.derive_value(comp);
+            let temp = format!("t{i}");
+            blocks.push(self.slot_inverse(&temp, idx, ki));
+            comps.push(format!("@S:bxor@(@S:bxor@({temp}, {q}), @TK:x@)"));
         }
-        let body = format!("{gate}\nreturn {}", comps.join(", "));
+        let body = format!("{gate}\n{}\nreturn {}", blocks.join("\n"), comps.join(", "));
         self.frag(key, ", tk", &body);
     }
 
