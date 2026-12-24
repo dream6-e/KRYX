@@ -46,7 +46,7 @@
 //! keep changing as execution proceeds.
 //!
 //! Outer shape mirrors the dismantled vm.lua 1:1 where our VM has the
-//! same organ: `local R = ...; return ({...}):entry()` single line,
+//! same organ: `local R = ...; local c = ({...}); return c[n](c)` single line,
 //! library captures as table fields dispersed by a per-build shuffle,
 //! method fragments threaded through one numeric-keyed state table
 //! (state slots hold cursor/counters, library calls go through shell
@@ -88,9 +88,9 @@ fn lcg32(mut s: u32) -> u32 {
 /// group lives in one field holding a two-level numeric table
 /// (`X = { [45] = { [32] = bit32.bxor, ... } }`); call sites never
 /// index the field directly -- each scope first binds a plain
-/// local alias (`local bt = c.X`) and calls `bt[45][32](...)`.
+/// local alias (`local bt = c[<tab>]`) and calls `bt[45][32](...)`.
 /// Every other group is a plain function-valued
-/// field (`bu8 = buffer.readu8`, called `c.bu8(...)`). The table
+/// field (`[n] = buffer.readu8`, called `c[n](...)`). The table
 /// outer index and the inner keys are drawn per build, distinct
 /// within their scope.
 const LIB_BIT32: &[(&str, &str)] = &[
@@ -152,9 +152,8 @@ enum LeafKind {
 struct Gen<'a> {
     layout: &'a Layout,
     names: BTreeMap<&'static str, String>,
-    used: Vec<String>,
-    alloc_state: u32,
-    alloc_counter: u32,
+    slot_state: u32,
+    slots_used: Vec<u32>,
     bit32_outer: u32,
     bit32_inner: BTreeMap<&'static str, u32>,
     libnames: BTreeMap<&'static str, String>,
@@ -197,12 +196,11 @@ impl<'a> Gen<'a> {
             rkeys: BTreeMap::new(),
             layout,
             names: BTreeMap::new(),
-            used: Vec::new(),
-            alloc_state: layout.mask_seed
+            slot_state: layout.mask_seed
                 ^ layout.str_seed
                 ^ layout.jump_seed.wrapping_mul(2654435761)
                 ^ layout.num_seed.rotate_left(7),
-            alloc_counter: 0,
+            slots_used: Vec::new(),
             tree_state: layout.mask_seed
                 ^ layout.jump_seed.rotate_left(11)
                 ^ layout.str_seed.wrapping_mul(2654435761)
@@ -227,13 +225,15 @@ impl<'a> Gen<'a> {
             let i = draw_distinct(&mut st, &mut inners, 10, 90);
             g.bit32_inner.insert(*key, i);
         }
-        // Field names for the library captures living in the shell:
-        // one for the bit32 subtable, one per remaining function.
-        let tab = g.alloc();
+        // Shell slots for the library captures: one for the bit32
+        // subtable, one per remaining function. Slots are the
+        // map keys themselves (`[42]`), drawn per build from one
+        // shared space (vm.lua decoded-name -> numeric slot idiom).
+        let tab = g.next_slot();
         g.libnames.insert("bit32tab", tab);
         for group in [LIB_BUFFER, LIB_TABLE, LIB_MATH, LIB_GLOBAL] {
             for (key, _) in group {
-                let n = g.alloc();
+                let n = g.next_slot();
                 g.libnames.insert(key, n);
             }
         }
@@ -248,43 +248,32 @@ impl<'a> Gen<'a> {
         g
     }
 
-    fn alloc(&mut self) -> String {
-        // vm.lua mix: roughly every third field gets a 1-letter name,
-        // the rest 2 letters (53 vs 112 in the original).
-        let one = self.alloc_counter % 3 == 0;
-        self.alloc_counter += 1;
-        const ALPHA: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-        loop {
-            let len = if one { 1 } else { 2 };
-            let mut s = String::with_capacity(len);
-            for _ in 0..len {
-                self.alloc_state = lcg32(self.alloc_state);
-                s.push(ALPHA[(self.alloc_state % 52) as usize] as char);
-            }
-            if matches!(s.as_str(), "do" | "if" | "in" | "or") || self.used.contains(&s) {
-                continue;
-            }
-            self.used.push(s.clone());
-            return s;
-        }
+    /// Next shell slot in bracketed form (`[42]`): library
+    /// captures, value fields and helper fragments all live in
+    /// numeric-key slots of the shell table, drawn per build and
+    /// distinct across the whole shell (the vm.lua idiom of
+    /// installing functions under decoded numeric keys).
+    fn next_slot(&mut self) -> String {
+        let n = draw_distinct(&mut self.slot_state, &mut self.slots_used, 10, 90);
+        format!("[{n}]")
     }
 
     fn preallocate(&mut self) {
         for &k in KEYS {
-            let n = self.alloc();
+            let n = self.next_slot();
             self.names.insert(k, n);
         }
     }
 
-    /// Reference for a library function key: `c.<tab>[<outer>][<inner>]`
+    /// Reference for a library function key: `c[<tab>][<outer>][<inner>]`
     /// for bit32 keys (method contexts; conditions use the `bt`
     /// local alias, see `cond_lib`), `c.<field>` for everything else.
     fn lib(&self, key: &str) -> String {
         if let Some(&i) = self.bit32_inner.get(key) {
-            format!("c.{}[{}][{i}]", self.libnames["bit32tab"], self.bit32_outer)
+            format!("c{}[{}][{i}]", self.libnames["bit32tab"], self.bit32_outer)
         } else {
             match self.libnames.get(key) {
-                Some(n) => format!("c.{n}"),
+                Some(n) => format!("c{n}"),
                 None => panic!("unknown library key {key}"),
             }
         }
@@ -307,7 +296,7 @@ impl<'a> Gen<'a> {
     /// shell fields; the three value fields are shell fields too.
     fn lib_ref(&self, key: &str) -> String {
         match key {
-            "mod32" | "compiled" => format!("c.{}", self.field(key)),
+            "mod32" | "compiled" => format!("c{}", self.field(key)),
             // No env0 field: the default environment is _G itself,
             // library functions are taken from it as globals.
             "env0" => "_G".to_string(),
@@ -359,14 +348,15 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Expand `@F:key@` (field name), `@S:key@` (`c.name`), `@C:key@`
-    /// (`c:name`), `@V:key@` (layout number), `@W:OP@` / `@WF:OP@` (wire
+    /// Expand `@F:key@` (slot), `@S:key@` (`c[n]`), `@C:key@`
+    /// (`c[n]`), `@V:key@` (layout number), `@W:OP@` / `@WF:OP@` (wire
     /// id, plain / `.0` float), `@K:key@` (`[<n>]` numeric record key),
     /// `@ERR@` (`c.<error>("", 0)`).
     fn subst(&self, tpl: &str) -> String {
         let mut out = String::with_capacity(tpl.len() + 64);
         let mut rest = tpl;
         while let Some(at) = rest.find('@') {
+            let mut skip_paren = false;
             out.push_str(&rest[..at]);
             let after = &rest[at + 1..];
             let end = after
@@ -383,8 +373,18 @@ impl<'a> Gen<'a> {
                     "F" => out.push_str(self.field(key)),
                     "S" => out.push_str(&self.lib_ref(key)),
                     "C" => {
-                        out.push_str("c:");
+                        // Fragment call: `c[n](c, ...)` -- the slot
+                        // table passes itself explicitly (numeric
+                        // slots have no colon-call syntax); consume
+                        // the template's opening paren.
+                        assert!(
+                            after[end + 1..].starts_with('('),
+                            "expected '(' after @C:{key}@"
+                        );
+                        skip_paren = true;
+                        out.push_str("c");
                         out.push_str(self.field(key));
+                        out.push_str("(c, ");
                     }
                     "V" => out.push_str(&self.layout_value(key)),
                     "K" => out.push_str(&format!(
@@ -398,7 +398,7 @@ impl<'a> Gen<'a> {
                     _ => panic!("unknown marker kind {kind}"),
                 }
             }
-            rest = &after[end + 1..];
+            rest = &after[end + 1 + skip_paren as usize..];
         }
         out.push_str(rest);
         out
@@ -409,14 +409,19 @@ impl<'a> Gen<'a> {
             .push(format!("{} = {}", self.field(key), value));
     }
 
-    /// Emit one method field `name = function(c<params>) <body> end`
-    /// (body marker-substituted first).
-    fn method(&mut self, key: &str, params: &str, body: &str) {
+    /// Emit one fragment field `[slot] = function(c<params>) <body>
+    /// end` (body marker-substituted first). Fragment protocol
+    /// (flat, vm.lua F-chain style): a fragment receives the shell
+    /// table `c` explicitly plus only the values it needs; state
+    /// fragments mutate the shared state table `H` by reference,
+    /// and every fragment returns plain data results only --
+    /// never the state table itself.
+    fn frag(&mut self, key: &str, params: &str, body: &str) {
         let mut body = self.subst(body);
         // Bit32 calls go through a local alias of the subtable
         // field (`local bt = c.X`, then `bt[45][32](...)`), never
         // through the field directly.
-        let tabfield = format!("c.{}", self.libnames["bit32tab"]);
+        let tabfield = format!("c{}", self.libnames["bit32tab"]);
         let tabcall = format!("{tabfield}[");
         if body.contains(&tabcall) {
             body = format!("local bt = {tabfield}\n{}", body.replace(&tabcall, "bt["));
@@ -787,59 +792,59 @@ impl<'a> Gen<'a> {
     }
 
     fn emit_cipher_helpers(&mut self) {
-        self.method(
+        self.frag(
             "lcg",
-            ", H, s",
+            ", s",
             r##"return (s * 1664525 + 1013904223) % @S:mod32@"##,
         );
-        self.method(
+        self.frag(
             "mix",
-            ", H, seed, idx",
+            ", seed, idx",
             r##"return @S:bxor@(seed, (idx * 2654435761) % @S:mod32@)"##,
         );
-        self.method(
+        self.frag(
             "lcg28",
-            ", H, x",
+            ", x",
             r##"return (772109 * x + 99839573) % 268435456"##,
         );
-        self.method(
+        self.frag(
             "xstep",
-            ", H, l",
+            ", l",
             r##"l = @S:band@(@S:bxor@(l, @S:lshift@(l, 13)), 536870911)
 l = @S:bxor@(l, @S:rshift@(l, 13))
 l = @S:band@(@S:bxor@(l, @S:lshift@(l, 14)), 536870911)
 return l"##,
         );
-        self.method(
+        self.frag(
             "bswap",
-            ", H, x",
+            ", x",
             r##"return @S:bor@(
   @S:lshift@(@S:band@(x, 255), 24),
   @S:bor@(
     @S:lshift@(@S:band@(x, 65280), 8),
     @S:bor@(@S:rshift@(@S:band@(x, 16711680), 8), @S:rshift@(x, 24))))"##,
         );
-        self.method(
+        self.frag(
             "wrk",
-            ", H, seed, rounds",
+            ", seed, rounds",
             r##"local rk1, rk2, adk = @S:tcreate@(rounds), @S:tcreate@(rounds), @S:tcreate@(rounds)
 local s = seed
 for r = 1, rounds do
-  s = @C:lcg@(H, s)
+  s = @C:lcg@(s)
   rk1[r] = @S:bxor@(s, @S:lrotate@(s, 11))
-  s = @C:lcg@(H, s)
+  s = @C:lcg@(s)
   rk2[r] = @S:bxor@(s, @S:rrotate@(s, 7))
-  s = @C:lcg@(H, s)
+  s = @C:lcg@(s)
   adk[r] = s
 end
 return rk1, rk2, adk"##,
         );
-        self.method(
+        self.frag(
             "decStr",
-            ", H, raw, origLen, seed",
+            ", raw, origLen, seed",
             r##"local buf = @S:bfrom@(raw)
 local nw = #raw / 4
-local rk1, rk2, adk = @C:wrk@(H, seed, 6)
+local rk1, rk2, adk = @C:wrk@(seed, 6)
 for r = 6, 1, -1 do
   for i = nw, 1, -1 do
     local chain = rk1[r]
@@ -849,7 +854,7 @@ for r = 6, 1, -1 do
     local x = @S:bxor@(@S:bu32@(buf, (i - 1) * 4), rk2[r])
     x = (x - adk[r]) % @S:mod32@
     if r % 2 == 0 then
-      x = @C:bswap@(H, x)
+      x = @C:bswap@(x)
     end
     local rot = ((r - 1) * 7 + (i - 1) * 5 + 3) % 31 + 1
     x = @S:rrotate@(x, rot)
@@ -859,10 +864,10 @@ for r = 6, 1, -1 do
 end
 return @S:bstr@(buf, 0, origLen)"##,
         );
-        self.method(
+        self.frag(
             "decWords",
-            ", H, words, seed, rounds, ra, rb, rc",
-            r##"local rk1, rk2, adk = @C:wrk@(H, seed, rounds)
+            ", words, seed, rounds, ra, rb, rc",
+            r##"local rk1, rk2, adk = @C:wrk@(seed, rounds)
 local n = #words
 for r = rounds, 1, -1 do
   local r0 = r - 1
@@ -874,7 +879,7 @@ for r = rounds, 1, -1 do
     local x = @S:bxor@(words[i], rk2[r])
     x = (x - adk[r]) % @S:mod32@
     if r0 % 2 == 1 then
-      x = @C:bswap@(H, x)
+      x = @C:bswap@(x)
     end
     local rot = ((r0 * ra + (i - 1) * rb + rc) % 31) + 1
     x = @S:rrotate@(x, rot)
@@ -882,7 +887,7 @@ for r = rounds, 1, -1 do
   end
 end"##,
         );
-        self.method(
+        self.frag(
             "pack",
             ", ...",
             r##"return { @K:n@ = @S:sel@("#", ...), ... }"##,
@@ -890,7 +895,7 @@ end"##,
     }
 
     fn emit_decode_fragments(&mut self) {
-        self.method(
+        self.frag(
             "decode",
             ", H, depth",
             r##"if depth > 256 then
@@ -913,7 +918,7 @@ p[@V:colChildren@] = children
 p[@V:colMeta@] = { maxRegs, params, vararg, instrCount }
 return p"##,
         );
-        self.method(
+        self.frag(
             "hdr",
             ", H",
             r##"local myIdx = H[11]
@@ -937,10 +942,9 @@ H[21] = maxRegs
 H[22] = @S:bu8@(R, H[9])
 H[9] = H[9] + 1
 H[23] = @S:bu8@(R, H[9]) ~= 0
-H[9] = H[9] + 3
-return H"##,
+H[9] = H[9] + 3"##,
         );
-        self.method(
+        self.frag(
             "consts",
             ", H",
             r##"local constCount = H[19]
@@ -952,7 +956,7 @@ for i = 1, constCount do
   if tag == 0 then
     local words = { @S:bu32@(R, H[9]) }
     H[9] = H[9] + 4
-    @C:decWords@(H, words, @C:mix@(H, @V:numSeed@, (i - 1) * 16 + 4), 6, 13, 0, 11)
+    @C:decWords@(words, @C:mix@(@V:numSeed@, (i - 1) * 16 + 4), 6, 13, 0, 11)
     if words[1] ~= 78 then
       @ERR@
     end
@@ -960,12 +964,12 @@ for i = 1, constCount do
   elseif tag == 1 then
     local words = { @S:bu32@(R, H[9]) }
     H[9] = H[9] + 4
-    @C:decWords@(H, words, @C:mix@(H, @V:numSeed@, (i - 1) * 16 + 3), 5, 13, 0, 3)
+    @C:decWords@(words, @C:mix@(@V:numSeed@, (i - 1) * 16 + 3), 5, 13, 0, 3)
     consts[i] = words[1] ~= 0
   elseif tag == 2 then
     local words = { @S:bu32@(R, H[9]), @S:bu32@(R, H[9] + 4) }
     H[9] = H[9] + 8
-    @C:decWords@(H, words, @C:mix@(H, @V:numSeed@, (i - 1) * 16 + 1), 8, 11, 7, 5)
+    @C:decWords@(words, @C:mix@(@V:numSeed@, (i - 1) * 16 + 1), 8, 11, 7, 5)
     local lo, hi = words[1], words[2]
     if hi >= 2147483648 then
       consts[i] = lo + (hi - 4294967296) * 4294967296
@@ -975,7 +979,7 @@ for i = 1, constCount do
   elseif tag == 3 then
     local words = { @S:bu32@(R, H[9]), @S:bu32@(R, H[9] + 4) }
     H[9] = H[9] + 8
-    @C:decWords@(H, words, @C:mix@(H, @V:numSeed@, (i - 1) * 16 + 2), 9, 5, 13, 9)
+    @C:decWords@(words, @C:mix@(@V:numSeed@, (i - 1) * 16 + 2), 9, 5, 13, 9)
     local fb = @S:bfrom@("\0\0\0\0\0\0\0\0")
     @S:bw32@(fb, 0, words[1])
     @S:bw32@(fb, 4, words[2])
@@ -992,15 +996,14 @@ for i = 1, constCount do
     if len == 0 then
       consts[i] = ""
     else
-      consts[i] = @C:decStr@(H, raw, len, @C:mix@(H, @V:strSeed@, i - 1))
+      consts[i] = @C:decStr@(raw, len, @C:mix@(@V:strSeed@, i - 1))
     end
   else
     @ERR@
   end
-end
-return H"##,
+end"##,
         );
-        self.method(
+        self.frag(
             "instrs",
             ", H",
             r##"local instrCount = H[20]
@@ -1015,7 +1018,7 @@ H[25] = opCol
 H[26] = aCol
 H[33] = bCol
 H[34] = cCol
-local m0 = @C:lcg28@(H, @S:band@(@C:mix@(H, @V:maskSeed@, H[38]), 268435455))
+local m0 = @C:lcg28@(@S:band@(@C:mix@(@V:maskSeed@, H[38]), 268435455))
 local kf = @S:band@(@S:bxor@(m0, @S:band@(@S:rshift@(m0, 29), 7)), 536870911)
 local xsL = 0
 for i = 1, instrCount do
@@ -1027,12 +1030,12 @@ for i = 1, instrCount do
   local p0, p1, p2, p3
   if i == 1 then
     p0 = @S:bxor@(w0, kf)
-    xsL = @C:xstep@(H, p0)
+    xsL = @C:xstep@(p0)
     p1 = @S:bxor@(w1, @S:band@(@S:rshift@(xsL, 0), 127))
     p2 = @S:bxor@(w2, @S:band@(@S:rshift@(xsL, 7), 127))
     p3 = @S:bxor@(w3, @S:band@(@S:rshift@(xsL, 21), 127))
   else
-    xsL = @C:xstep@(H, xsL)
+    xsL = @C:xstep@(xsL)
     p0 = @S:bxor@(w0, @S:band@(@S:rshift@(xsL, 14), 127))
     p1 = @S:bxor@(w1, @S:band@(@S:rshift@(xsL, 0), 127))
     p2 = @S:bxor@(w2, @S:band@(@S:rshift@(xsL, 7), 127))
@@ -1042,10 +1045,9 @@ for i = 1, instrCount do
   aCol[i] = p1 >= 2147483648 and p1 - @S:mod32@ or p1
   bCol[i] = p2 >= 2147483648 and p2 - @S:mod32@ or p2
   cCol[i] = p3 >= 2147483648 and p3 - @S:mod32@ or p3
-end
-return H"##,
+end"##,
         );
-        self.method(
+        self.frag(
             "invj",
             ", H",
             r##"local instrCount = H[20]
@@ -1054,9 +1056,9 @@ if instrCount > 0 then
   for i = 1, instrCount do
     perm[i] = i - 1
   end
-  local js = @C:mix@(H, @V:jumpSeed@, H[38])
+  local js = @C:mix@(@V:jumpSeed@, H[38])
   for i = instrCount, 2, -1 do
-    js = @C:lcg@(H, js)
+    js = @C:lcg@(js)
     local j = @S:floor@(js * i / @S:mod32@)
     perm[i], perm[j + 1] = perm[j + 1], perm[i]
   end
@@ -1076,10 +1078,9 @@ if instrCount > 0 then
       aCol[i] = inv[t + 1]
     end
   end
-end
-return H"##,
+end"##,
         );
-        self.method(
+        self.frag(
             "childs",
             ", H, depth",
             r##"local children = @S:tcreate@(H[18])
@@ -1093,14 +1094,13 @@ return children"##,
     }
 
     fn emit_entry_fragments(&mut self) {
-        self.method(
+        self.frag(
             "S",
             ", H",
             r##"H[9] = 8
-H[11] = 0
-return H"##,
+H[11] = 0"##,
         );
-        self.method(
+        self.frag(
             "o",
             ", H",
             r##"H[12] = @S:blen@(R)
@@ -1109,19 +1109,18 @@ if H[12] < 8 or @S:bu32@(R, 0) ~= @V:magic@ then
 end
 if @S:bu8@(R, 4) ~= @V:version@ then
   @ERR@
-end
-return H"##,
+end"##,
         );
-        self.method("a", ", H", r##"return @C:decode@(H, 0)"##);
-        self.method(
+        self.frag("a", ", H", r##"return @C:decode@(H, 0)"##);
+        self.frag(
             "entry",
             "",
             r##"if @S:typ@(R) ~= "buffer" then
   @ERR@
 end
 local H = {}
-H = @C:S@(H)
-H = @C:o@(H)
+@C:S@(H)
+@C:o@(H)
 local root = @C:a@(H)
 local rootClosure
 rootClosure = function(...)
@@ -1473,9 +1472,9 @@ end
         self.emit_run();
         let mut out = String::with_capacity(32768);
         out.push_str("local R = ...\n");
-        out.push_str("return ({\n");
+        out.push_str("local c = ({\n");
         out.push_str(&self.fields.join(",\n"));
-        out.push_str(&format!("\n}}):{}()\n", self.field("entry")));
+        out.push_str(&format!("\n}})\nreturn c{}(c)\n", self.field("entry")));
         out
     }
 }
@@ -1560,19 +1559,19 @@ fn minify(src: &str) -> String {
 /// field initializers are side-effect-free reads and method references
 /// resolve at call time, so order is purely cosmetic.
 fn shuffle_top_fields(src: &str, seed: u32) -> String {
-    let Some(open) = src.find("return ({") else {
+    let Some(open) = src.find("local c = ({") else {
         return src.to_string();
     };
-    let body_start = open + "return ({".len();
-    let Some(close) = src.rfind("}):") else {
+    let body_start = open + "local c = ({".len();
+    let Some(close) = src.rfind("}) return c[") else {
         return src.to_string();
     };
     let suffix = &src[close..];
     debug_assert!(
-        (6..=7).contains(&suffix.len()) && suffix.ends_with("()"),
+        suffix.starts_with("}) return c[") && suffix.ends_with("](c)"),
         "unexpected entry-call suffix: {suffix}"
     );
-    if !(6..=7).contains(&suffix.len()) || !suffix.ends_with("()") || close < body_start {
+    if !suffix.starts_with("}) return c[") || !suffix.ends_with("](c)") || close < body_start {
         return src.to_string();
     }
     let body = &src[body_start..close];
@@ -1804,9 +1803,9 @@ mod tests {
         );
         // vm.lua idiom: single chunk local, one-line minified body whose
         // only string literals are functional (no readable messages).
-        assert!(src.starts_with("local R = ... return ({"));
+        assert!(src.starts_with("local R = ... local c = ({"));
         assert!(!src.contains("local a = {}"), "preamble is only the chunk arg");
-        assert!(src.ends_with("()"));
+        assert!(src.ends_with("](c)"), "entry invoked through its numeric slot");
         assert!(!src.contains('\n'));
         assert!(!src.contains("prom-uvm"));
         assert!(
@@ -1818,7 +1817,7 @@ mod tests {
             "no literal library calls outside the a-table definitions"
         );
         assert!(src.matches("][").count() >= 100, "bit32 subtable calls everywhere");
-        assert!(src.contains("local bt = c."), "subtable aliased to a plain local");
+        assert!(src.contains("local bt = c["), "subtable aliased to a plain local");
         for cap in [
             "= buffer.readu8",
             "= buffer.readu32",
@@ -1842,18 +1841,26 @@ mod tests {
     }
 
     #[test]
-    fn field_allocator_mix_unique() {
+    fn field_slots_numeric_unique() {
         let l = Layout::from_seed(5);
         let mut g = Gen::new(&l);
         g.preallocate();
-        let names: Vec<&String> = g.names.values().collect();
-        assert_eq!(names.len(), KEYS.len());
-        assert!(names.iter().any(|n| n.len() == 1), "want 1-letter fields");
-        assert!(names.iter().any(|n| n.len() == 2), "want 2-letter fields");
+        let slots: Vec<&String> = g.names.values().collect();
+        assert_eq!(slots.len(), KEYS.len());
         let mut seen = std::collections::HashSet::new();
-        for n in &names {
-            assert!(seen.insert(n.as_str()), "duplicate field name {n}");
-            assert!(!matches!(n.as_str(), "do" | "if" | "in" | "or"), "keyword {n}");
+        for n in &slots {
+            assert!(seen.insert(n.as_str()), "duplicate field slot {n}");
+            let v: u32 = n
+                .strip_prefix('[')
+                .and_then(|t| t.strip_suffix(']'))
+                .unwrap_or_else(|| panic!("slot not bracketed: {n}"))
+                .parse()
+                .unwrap();
+            assert!((10..=99).contains(&v), "slot out of range: {n}");
+        }
+        // Library captures share the same slot space.
+        for n in g.libnames.values() {
+            assert!(seen.insert(n.as_str()), "library slot collides: {n}");
         }
     }
 
