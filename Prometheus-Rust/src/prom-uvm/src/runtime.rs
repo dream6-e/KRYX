@@ -73,11 +73,12 @@ use crate::opcode::{name, Op, ALL};
 /// Semantic field keys in allocation order (values first, then methods).
 const KEYS: &[&str] = &[
     "compiled", "mod32", "lcg", "mix", "lcg28", "xstep", "bswap",
-    "wrk", "decStr", "decWords", "pack", "decode", "hdr", "consts", "instrs", "invj", "childs",
+    "wrk", "pack", "decode", "hdr", "consts", "instrs", "invj", "childs",
     "run", "S", "o", "a", "entry",
-    "boom", "boom2", "boom3", "xsA", "bshi", "bslo", "wkr", "dstep",
-    "wstep", "prota", "hcnt", "hlim", "ctag", "cNil", "cBool", "cInt",
+    "boom", "boom2", "boom3", "xsA", "bshi", "bslo", "wkr",
+    "prota", "hcnt", "hlim", "ctag", "cNil", "cBool", "cInt",
     "cFloat", "cStr", "irow", "jperm", "jinv", "o2",
+    "xst32", "snext", "decBuf",
 ];
 
 fn lcg32(mut s: u32) -> u32 {
@@ -821,6 +822,19 @@ impl<'a> Gen<'a> {
             r##"return (772109 * x + 99839573) % 268435456"##,
         );
         self.frag(
+            "xst32",
+            ", s",
+            r##"s = @S:bxor@(s, @S:lshift@(s, 13))
+s = @S:bxor@(s, @S:rshift@(s, 17))
+return @S:bxor@(s, @S:lshift@(s, 5))"##,
+        );
+        self.frag(
+            "snext",
+            ", S, tag",
+            r##"S = @C:xst32@(@S:bxor@(S, tag))
+return @C:xst32@(S)"##,
+        );
+        self.frag(
             "xsA",
             ", l",
             r##"l = @S:band@(@S:bxor@(l, @S:lshift@(l, 13)), 536870911)
@@ -851,11 +865,11 @@ return @S:band@(@S:bxor@(l, @S:lshift@(l, 14)), 536870911)"##,
         self.frag(
             "wkr",
             ", rk1, rk2, adk, r, s",
-            r##"s = @C:lcg@(s)
+            r##"s = @C:xst32@(s)
 rk1[r] = @S:bxor@(s, @S:lrotate@(s, 11))
-s = @C:lcg@(s)
+s = @C:xst32@(s)
 rk2[r] = @S:bxor@(s, @S:rrotate@(s, 7))
-s = @C:lcg@(s)
+s = @C:xst32@(s)
 adk[r] = s
 return s"##,
         );
@@ -870,60 +884,28 @@ end
 return rk1, rk2, adk"##,
         );
         self.frag(
-            "dstep",
-            ", buf, i, r, rk1, rk2, adk",
-            r##"local chain = rk1[r]
-if i > 1 then
-  chain = @S:bu32@(buf, (i - 2) * 4)
-end
-local x = @S:bxor@(@S:bu32@(buf, (i - 1) * 4), rk2[r])
-x = (x - adk[r]) % @S:mod32@
-if r % 2 == 0 then
-  x = @C:bswap@(x)
-end
-local rot = ((r - 1) * 7 + (i - 1) * 5 + 3) % 31 + 1
-x = @S:rrotate@(x, rot)
-x = @S:bxor@(x, chain)
-@S:bw32@(buf, (i - 1) * 4, x)"##,
-        );
-        self.frag(
-            "decStr",
-            ", raw, origLen, seed",
-            r##"local buf = @S:bfrom@(raw)
-local nw = #raw / 4
-local rk1, rk2, adk = @C:wrk@(seed, 6)
-for r = 6, 1, -1 do
-  for i = nw, 1, -1 do
-    @C:dstep@(buf, i, r, rk1, rk2, adk)
-  end
-end
-return @S:bstr@(buf, 0, origLen)"##,
-        );
-        self.frag(
-            "wstep",
-            ", words, i, r, rk1, rk2, adk, ra, rb, rc",
-            r##"local r0 = r - 1
-local chain = rk1[r]
-if i > 1 then
-  chain = words[i - 1]
-end
-local x = @S:bxor@(words[i], rk2[r])
-x = (x - adk[r]) % @S:mod32@
-if r0 % 2 == 1 then
-  x = @C:bswap@(x)
-end
-local rot = ((r0 * ra + (i - 1) * rb + rc) % 31) + 1
-x = @S:rrotate@(x, rot)
-words[i] = @S:bxor@(x, chain)"##,
-        );
-        self.frag(
-            "decWords",
-            ", words, seed, rounds, ra, rb, rc",
+            "decBuf",
+            ", buf, seed, rounds, ra, rb, rc",
             r##"local rk1, rk2, adk = @C:wrk@(seed, rounds)
-local n = #words
+local n = @S:blen@(buf) / 4
 for r = rounds, 1, -1 do
+  local r0 = r - 1
   for i = n, 1, -1 do
-    @C:wstep@(words, i, r, rk1, rk2, adk, ra, rb, rc)
+    local chain = rk1[r]
+    if i > 1 then
+      chain = @S:bu32@(buf, (i - 2) * 4)
+    end
+    local x = @S:bu32@(buf, (i - 1) * 4)
+    x = @S:bxor@(x, @S:lrotate@(rk1[r], (((i - 1) * 13 + r0 * 7) % 31) + 1))
+    x = @S:bxor@(x, rk2[r])
+    x = @S:band@(x - adk[r], 4294967295)
+    if r % 2 == 0 then
+      x = @C:bswap@(x)
+    end
+    local rot = ((r0 * ra + (i - 1) * rb + rc) % 31) + 1
+    x = @S:rrotate@(x, rot)
+    x = @S:bxor@(x, chain)
+    @S:bw32@(buf, (i - 1) * 4, x)
   end
 end"##,
         );
@@ -992,7 +974,10 @@ H[20] = @S:bu32@(R, H[9]) - @V:offInstr@
 H[9] = H[9] + 4
 if H[18] < 0 or H[19] < 0 or H[20] < 0 or H[19] > H[12] or H[20] > H[12] then
   @ERR@
-end"##,
+end
+H[40] = @C:xst32@(@C:mix@(@S:bxor@(@V:numSeed@, @S:lrotate@(@V:strSeed@, 9)), H[38]))
+H[40] = @C:xst32@(@S:bxor@(H[40], 2773483373))
+H[40] = @S:bor@(H[40], 1)"##,
         );
         self.frag(
             "hlim",
@@ -1017,10 +1002,11 @@ H[9] = H[9] + 3"##,
         self.frag(
             "cNil",
             ", H, i",
-            r##"local words = { @S:bu32@(R, H[9]) }
+            r##"H[40] = @C:snext@(H[40], 40503)
+local buf = @S:bfrom@(@S:bstr@(R, H[9], 4))
 H[9] = H[9] + 4
-@C:decWords@(words, @C:mix@(@V:numSeed@, (i - 1) * 16 + 4), 6, 13, 0, 11)
-if words[1] ~= 78 then
+@C:decBuf@(buf, H[40], 8, 13, 0, 11)
+if @S:bu32@(buf, 0) ~= 78 then
   @ERR@
 end
 H[24][i] = nil"##,
@@ -1028,18 +1014,20 @@ H[24][i] = nil"##,
         self.frag(
             "cBool",
             ", H, i",
-            r##"local words = { @S:bu32@(R, H[9]) }
+            r##"H[40] = @C:snext@(H[40], 20907)
+local buf = @S:bfrom@(@S:bstr@(R, H[9], 4))
 H[9] = H[9] + 4
-@C:decWords@(words, @C:mix@(@V:numSeed@, (i - 1) * 16 + 3), 5, 13, 0, 3)
-H[24][i] = words[1] ~= 0"##,
+@C:decBuf@(buf, H[40], 6, 13, 0, 3)
+H[24][i] = @S:bu32@(buf, 0) ~= 0"##,
         );
         self.frag(
             "cInt",
             ", H, i",
-            r##"local words = { @S:bu32@(R, H[9]), @S:bu32@(R, H[9] + 4) }
+            r##"H[40] = @C:snext@(H[40], 50130)
+local buf = @S:bfrom@(@S:bstr@(R, H[9], 8))
 H[9] = H[9] + 8
-@C:decWords@(words, @C:mix@(@V:numSeed@, (i - 1) * 16 + 1), 8, 11, 7, 5)
-local lo, hi = words[1], words[2]
+@C:decBuf@(buf, H[40], 10, 11, 7, 5)
+local lo, hi = @S:bu32@(buf, 0), @S:bu32@(buf, 4)
 if hi >= 2147483648 then
   H[24][i] = lo + (hi - 4294967296) * 4294967296
 else
@@ -1049,18 +1037,17 @@ end"##,
         self.frag(
             "cFloat",
             ", H, i",
-            r##"local words = { @S:bu32@(R, H[9]), @S:bu32@(R, H[9] + 4) }
+            r##"H[40] = @C:snext@(H[40], 30689)
+local buf = @S:bfrom@(@S:bstr@(R, H[9], 8))
 H[9] = H[9] + 8
-@C:decWords@(words, @C:mix@(@V:numSeed@, (i - 1) * 16 + 2), 9, 5, 13, 9)
-local fb = @S:bfrom@("\0\0\0\0\0\0\0\0")
-@S:bw32@(fb, 0, words[1])
-@S:bw32@(fb, 4, words[2])
-H[24][i] = @S:bf64@(fb, 0)"##,
+@C:decBuf@(buf, H[40], 12, 5, 13, 9)
+H[24][i] = @S:bf64@(buf, 0)"##,
         );
         self.frag(
             "cStr",
             ", H, i",
-            r##"local len = @S:bu32@(R, H[9])
+            r##"H[40] = @C:snext@(H[40], 11097)
+local len = @S:bu32@(R, H[9])
 H[9] = H[9] + 4
 local storedLen = len
 if len % 4 ~= 0 then
@@ -1071,7 +1058,9 @@ H[9] = H[9] + storedLen
 if len == 0 then
   H[24][i] = ""
 else
-  H[24][i] = @C:decStr@(raw, len, @C:mix@(@V:strSeed@, i - 1))
+  local buf = @S:bfrom@(raw)
+  @C:decBuf@(buf, H[40], 8, 7, 5, 3)
+  H[24][i] = @S:bstr@(buf, 0, len)
 end"##,
         );
         self.frag(

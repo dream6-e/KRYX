@@ -44,23 +44,21 @@
 //! - Jump permutation: per proto a Fisher-Yates shuffle of `0..n` driven by
 //!   `next` from `mix(jump_seed, proto_idx)` (draw `(state*(i+1)) >> 32` for
 //!   descending `i`); jump ops store `perm[target]`. Readers invert at load.
-//! - Non-string const ciphers (v6): the *same* word cipher as strings
-//!   (see below) with modified iteration parameters per type -- round
-//!   count and rotation schedule `(ra*r + rb*i + rc) % 31 + 1` differ
-//!   (string 6 rounds, int 8, float 9, bool 5, nil 6), everything else
-//!   (round function, key derivation) identical. Seeds are
-//!   domain-separated: `mix(num_seed, ci*16 + domain)` (int=1, float=2,
-//!   bool=3, nil=4). Payloads: int/float = the (lo,hi) word pair;
-//!   bool = a single word holding 0/1; nil = a single word holding the
-//!   fixed marker 0x4E, validated on decode (layout-mismatch tripwire).
-//! - String cipher (v4, self-designed): constant `ci` is zero-padded to a
-//!   4-byte multiple (the length field still stores the original length)
-//!   and encrypted word-wise (LE u32) with six rounds of chain-XOR ->
-//!   rotate -> odd-round byte-swap -> modular add -> round-key XOR; the
-//!   per-round keys (chain/add/post) are derived from `mix(str_seed, ci)`
-//!   via the shared LCG with rotate mixing. Decryption inverts the rounds
-//!   in reverse order (the Lua reader does it in place on a scratch
-//!   `buffer` via readu32/writeu32).
+//! - Unified const word cipher (v7): one round function for every const
+//!   type -- chain-XOR -> rotate -> odd-round byte-swap -> modular add ->
+//!   post-XOR -> rotated-chain-key XOR -- with per-type round counts
+//!   (string 8, int 10, float 12, bool 6, nil 8) and rotation schedules
+//!   `(ra*r + rb*i + rc) % 31 + 1`. Payloads: int/float = the (lo,hi)
+//!   word pair; bool = a single word holding 0/1; nil = a single word
+//!   holding the fixed marker 0x4E, validated on decode (tripwire);
+//!   string = zero-padded LE words (length field stores the original).
+//!   Per-round keys (chain/add/post) come from a full-width xorshift32
+//!   stream. Seeds are stream-bound (not per-index): `seed_base` mixes
+//!   both build seeds with the proto index, `stream_next` advances once
+//!   per constant folding a type domain tag -- the reader replays the
+//!   same advance order (its H[40] state), so decode order is keyed.
+//!   Decryption inverts the rounds in reverse order, in place on a
+//!   `buffer` via readu32/writeu32 in the Lua reader.
 //!
 //! `decode` is the pure-Rust container parser required by §6.5 ("the format
 //! must be readable without running our own VM body"): it reconstructs the
@@ -72,7 +70,7 @@ use crate::layout::Layout;
 use crate::opcode::Instr;
 
 pub const MAGIC: u32 = 0x4D56_5550; // "PUVM" little-endian
-pub const VERSION: u8 = 6;
+pub const VERSION: u8 = 7;
 const MAX_DEPTH: usize = 256;
 
 const TAG_NIL: u8 = 0;
@@ -133,10 +131,12 @@ fn jump_perm(n: usize, seed: u32) -> Vec<u32> {
 /// String-constant XOR keystream (symmetric). `seed` is already mixed with
 /// the constant's pool index by the caller.
 /// Iteration parameters for the unified constant-pool word cipher
-/// (v6): one round function for every const type -- chain-xor, rotate,
-/// odd-round byte-swap, modular add, post-xor -- with per-type round
-/// counts and rotation schedules `(ra*r + rb*i + rc) % 31 + 1`. The
-/// string configuration is bit-identical to v4.
+/// (v7): one round function for every const type -- chain-xor, rotate,
+/// odd-round byte-swap, modular add, post-xor, rotated-chain-key xor --
+/// with per-type round counts and rotation schedules
+/// `(ra*r + rb*i + rc) % 31 + 1`. Per-constant seeds come from the
+/// runtime-bound stream (`seed_base`/`stream_next` below), not from
+/// per-index mixing: decoding must replay the same advance order.
 #[derive(Clone, Copy)]
 struct WordCfg {
     rounds: usize,
@@ -145,26 +145,48 @@ struct WordCfg {
     rc: usize,
 }
 
-const CFG_STR: WordCfg = WordCfg { rounds: 6, ra: 7, rb: 5, rc: 3 };
-const CFG_INT: WordCfg = WordCfg { rounds: 8, ra: 11, rb: 7, rc: 5 };
-const CFG_FLOAT: WordCfg = WordCfg { rounds: 9, ra: 5, rb: 13, rc: 9 };
-const CFG_BOOL: WordCfg = WordCfg { rounds: 5, ra: 13, rb: 0, rc: 3 };
-const CFG_NIL: WordCfg = WordCfg { rounds: 6, ra: 13, rb: 0, rc: 11 };
+const CFG_STR: WordCfg = WordCfg { rounds: 8, ra: 7, rb: 5, rc: 3 };
+const CFG_INT: WordCfg = WordCfg { rounds: 10, ra: 11, rb: 7, rc: 5 };
+const CFG_FLOAT: WordCfg = WordCfg { rounds: 12, ra: 5, rb: 13, rc: 9 };
+const CFG_BOOL: WordCfg = WordCfg { rounds: 6, ra: 13, rb: 0, rc: 3 };
+const CFG_NIL: WordCfg = WordCfg { rounds: 8, ra: 13, rb: 0, rc: 11 };
 
-/// Per-round keys (chain, post-xor, additive) drawn from the shared LCG
-/// with rotate mixing; identical schedule for every const type.
+/// Stream domain tags (v7): folded into the per-constant seed advance
+/// so each type's key stream diverges even at equal pool positions.
+const STAG_NIL: u32 = 0x9E37;
+const STAG_BOOL: u32 = 0x51AB;
+const STAG_INT: u32 = 0xC3D2;
+const STAG_FLOAT: u32 = 0x77E1;
+const STAG_STR: u32 = 0x2B59;
+
+/// Full-width 32-bit xorshift step (13/17/5): pure bit32 shifts/xors,
+/// period 2^32-1 over nonzero states (seeds are forced nonzero).
+fn xs32(mut s: u32) -> u32 {
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    s
+}
+
+/// Per-round keys (chain, post-xor, additive) drawn from the xorshift32
+/// stream with rotate mixing; identical schedule for every const type.
 fn word_round_keys(seed: u32, rounds: usize) -> Vec<[u32; 3]> {
     let mut s = seed;
     let mut keys = Vec::with_capacity(rounds);
     for _ in 0..rounds {
-        s = lcg(s);
+        s = xs32(s);
         let rk1 = s ^ s.rotate_left(11);
-        s = lcg(s);
+        s = xs32(s);
         let rk2 = s ^ s.rotate_right(7);
-        s = lcg(s);
+        s = xs32(s);
         keys.push([rk1, rk2, s]);
     }
     keys
+}
+
+/// Per-word rotated chain-key schedule (v7 extra mixing step).
+fn word_krot(r: usize, i: usize) -> u32 {
+    (((i * 13 + r * 7) % 31) + 1) as u32
 }
 
 fn word_rot(cfg: &WordCfg, r: usize, i: usize) -> u32 {
@@ -184,6 +206,7 @@ fn cipher_words(words: &mut [u32], seed: u32, cfg: &WordCfg) {
             }
             x = x.wrapping_add(keys[r][2]);
             x ^= keys[r][1];
+            x ^= keys[r][0].rotate_left(word_krot(r, i));
             *w = x;
             chain = x;
         }
@@ -196,7 +219,8 @@ fn decipher_words(words: &mut [u32], seed: u32, cfg: &WordCfg) {
     for r in (0..cfg.rounds).rev() {
         for i in (0..words.len()).rev() {
             let chain = if i == 0 { keys[r][0] } else { words[i - 1] };
-            let mut x = words[i] ^ keys[r][1];
+            let mut x = words[i] ^ keys[r][0].rotate_left(word_krot(r, i));
+            x ^= keys[r][1];
             x = x.wrapping_sub(keys[r][2]);
             if r % 2 == 1 {
                 x = x.swap_bytes();
@@ -241,12 +265,22 @@ fn str_decrypt(bytes: &[u8], seed: u32, orig_len: usize) -> Vec<u8> {
     out
 }
 
-/// Serialize `root` into a container byte string under `layout`.
-/// Per-type seed for the non-string const ciphers (v5): domain-separated
-/// `mix(num_seed, ci*16 + domain)` (int=1, float=2, bool=3, nil=4).
-fn type_seed(layout: &Layout, ci: usize, domain: u32) -> u32 {
-    mix_seed(layout.num_seed, ci as u32 * 16 + domain)
+/// Base stream seed for one proto's constant pool (v7): binds both
+/// build seeds to the proto index; `stream_next` advances it once per
+/// constant (folding the type domain tag), so the decode order itself
+/// is part of the key schedule (mirrors the reader's H[40] state).
+fn seed_base(layout: &Layout, proto_idx: u32) -> u32 {
+    let t = layout.num_seed
+        ^ layout.str_seed.rotate_left(9)
+        ^ proto_idx.wrapping_mul(2654435761);
+    xs32(xs32(t) ^ 2773483373) | 1
 }
+
+fn stream_next(s: u32, domain_tag: u32) -> u32 {
+    xs32(xs32(s ^ domain_tag))
+}
+
+/// Serialize `root` into a container byte string under `layout`.
 
 pub fn encode(root: &Proto, layout: &Layout) -> Vec<u8> {
     let mut out = Vec::new();
@@ -271,25 +305,29 @@ fn write_proto(p: &Proto, layout: &Layout, out: &mut Vec<u8>, idx: &mut u32) {
     out.push(p.is_vararg as u8);
     out.extend_from_slice(&0u16.to_le_bytes());
 
-    for (ci, c) in p.consts.iter().enumerate() {
+    let mut stream = seed_base(layout, my);
+    for c in p.consts.iter() {
         match c {
             Const::Nil => {
                 out.push(TAG_NIL);
                 let mut words = [0x4Eu32];
-                cipher_words(&mut words, type_seed(layout, ci, 4), &CFG_NIL);
+                stream = stream_next(stream, STAG_NIL);
+                cipher_words(&mut words, stream, &CFG_NIL);
                 out.extend_from_slice(&words[0].to_le_bytes());
             }
             Const::Bool(b) => {
                 out.push(TAG_BOOL);
                 let mut words = [*b as u32];
-                cipher_words(&mut words, type_seed(layout, ci, 3), &CFG_BOOL);
+                stream = stream_next(stream, STAG_BOOL);
+                cipher_words(&mut words, stream, &CFG_BOOL);
                 out.extend_from_slice(&words[0].to_le_bytes());
             }
             Const::Int(i) => {
                 out.push(TAG_INT);
                 let bits = *i as u64;
                 let mut words = [bits as u32, (bits >> 32) as u32];
-                cipher_words(&mut words, type_seed(layout, ci, 1), &CFG_INT);
+                stream = stream_next(stream, STAG_INT);
+                cipher_words(&mut words, stream, &CFG_INT);
                 out.extend_from_slice(&words[0].to_le_bytes());
                 out.extend_from_slice(&words[1].to_le_bytes());
             }
@@ -297,14 +335,16 @@ fn write_proto(p: &Proto, layout: &Layout, out: &mut Vec<u8>, idx: &mut u32) {
                 out.push(TAG_FLOAT);
                 let bits = f.to_bits();
                 let mut words = [bits as u32, (bits >> 32) as u32];
-                cipher_words(&mut words, type_seed(layout, ci, 2), &CFG_FLOAT);
+                stream = stream_next(stream, STAG_FLOAT);
+                cipher_words(&mut words, stream, &CFG_FLOAT);
                 out.extend_from_slice(&words[0].to_le_bytes());
                 out.extend_from_slice(&words[1].to_le_bytes());
             }
             Const::Str(bytes) => {
                 out.push(TAG_STR);
                 out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                out.extend_from_slice(&str_encrypt(bytes, mix_seed(layout.str_seed, ci as u32)));
+                stream = stream_next(stream, STAG_STR);
+                out.extend_from_slice(&str_encrypt(bytes, stream));
             }
         }
     }
@@ -436,12 +476,14 @@ fn read_proto(
     let _reserved = r.u16()?;
 
     let mut consts = Vec::with_capacity(const_count.min(1 << 20));
-    for ci in 0..const_count {
+    let mut stream = seed_base(layout, my);
+    for _ in 0..const_count {
         let tag = r.u8()?;
         let c = match tag {
             TAG_NIL => {
                 let mut words = [r.u32()?];
-                decipher_words(&mut words, type_seed(layout, ci, 4), &CFG_NIL);
+                stream = stream_next(stream, STAG_NIL);
+                decipher_words(&mut words, stream, &CFG_NIL);
                 if words[0] != 0x4E {
                     return Err("prom-uvm container: bad nil marker (layout mismatch?)".into());
                 }
@@ -449,24 +491,28 @@ fn read_proto(
             }
             TAG_BOOL => {
                 let mut words = [r.u32()?];
-                decipher_words(&mut words, type_seed(layout, ci, 3), &CFG_BOOL);
+                stream = stream_next(stream, STAG_BOOL);
+                decipher_words(&mut words, stream, &CFG_BOOL);
                 Const::Bool(words[0] != 0)
             }
             TAG_INT => {
                 let mut words = [r.u32()?, r.u32()?];
-                decipher_words(&mut words, type_seed(layout, ci, 1), &CFG_INT);
+                stream = stream_next(stream, STAG_INT);
+                decipher_words(&mut words, stream, &CFG_INT);
                 Const::Int(((words[1] as u64) << 32 | words[0] as u64) as i64)
             }
             TAG_FLOAT => {
                 let mut words = [r.u32()?, r.u32()?];
-                decipher_words(&mut words, type_seed(layout, ci, 2), &CFG_FLOAT);
+                stream = stream_next(stream, STAG_FLOAT);
+                decipher_words(&mut words, stream, &CFG_FLOAT);
                 Const::Float(f64::from_bits(((words[1] as u64) << 32) | words[0] as u64))
             }
             TAG_STR => {
                 let len = r.u32()? as usize;
                 let stored_len = len.div_ceil(4) * 4;
                 let raw = r.take(stored_len)?.to_vec();
-                Const::Str(str_decrypt(&raw, mix_seed(layout.str_seed, ci as u32), len))
+                stream = stream_next(stream, STAG_STR);
+                Const::Str(str_decrypt(&raw, stream, len))
             }
             other => return Err(format!("prom-uvm container: bad const tag {other}")),
         };

@@ -90,7 +90,7 @@ def _layout_from_seed(seed):
 
 LAYOUT, WIRE = _layout_from_seed(SEED)
 MAGIC = 0x4D565550
-VERSION = 6
+VERSION = 7
 
 
 def _lcg(s):
@@ -133,18 +133,18 @@ def _rrot(x, n):
 def _str_encrypt(bs, seed):
     data = bs + b"\x00" * ((-len(bs)) % 4)
     words = [struct.unpack_from("<I", data, i)[0] for i in range(0, len(data), 4)]
-    words = _cipher_words(words, seed, 6, 7, 5, 3)
+    words = _cipher_words(words, seed, 8, 7, 5, 3)
     return b"".join(struct.pack("<I", w) for w in words)
 
 def _cipher_words(words, seed, rounds, ra, rb, rc):
     s = seed
     keys = []
     for _ in range(rounds):
-        s = _lcg(s)
+        s = _xs32(s)
         rk1 = (s ^ _lrot(s, 11)) & 0xFFFFFFFF
-        s = _lcg(s)
+        s = _xs32(s)
         rk2 = (s ^ _rrot(s, 7)) & 0xFFFFFFFF
-        s = _lcg(s)
+        s = _xs32(s)
         keys.append((rk1, rk2, s))
     words = list(words)
     for r in range(rounds):
@@ -156,13 +156,34 @@ def _cipher_words(words, seed, rounds, ra, rb, rc):
                 x = struct.unpack("<I", struct.pack(">I", x))[0]
             x = (x + keys[r][2]) & 0xFFFFFFFF
             x ^= keys[r][1]
+            x ^= _lrot(keys[r][0], ((i * 13 + r * 7) % 31) + 1)
             words[i] = x
             chain = x
     return words
 
 
-def _tseed(ci, domain):
-    return _mix(LAYOUT["NUM_SEED"], ci * 16 + domain)
+STAG_NIL = 0x9E37
+STAG_BOOL = 0x51AB
+STAG_INT = 0xC3D2
+STAG_FLOAT = 0x77E1
+STAG_STR = 0x2B59
+
+
+def _xs32(s):
+    s ^= (s << 13) & 0xFFFFFFFF
+    s ^= s >> 17
+    s ^= (s << 5) & 0xFFFFFFFF
+    return s & 0xFFFFFFFF
+
+
+def _seed_base(my):
+    t = (LAYOUT["NUM_SEED"] ^ _lrot(LAYOUT["STR_SEED"], 9)
+         ^ ((my * 2654435761) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    return _xs32(_xs32(t) ^ 2773483373) | 1
+
+
+def _stream_next(s, tag):
+    return _xs32(_xs32(s ^ tag))
 
 
 def rk_reg(r):
@@ -207,22 +228,28 @@ def encode_proto(consts, code, max_regs, children=(), params=0, vararg=1, _count
     out += struct.pack("<I", len(code) + LAYOUT["OFF_INSTR"])
     out += struct.pack("<I", max_regs)
     out += bytes([params, vararg]) + struct.pack("<H", 0)
-    for ci, c in enumerate(consts):
+    stream = _seed_base(my)
+    for c in consts:
         if c is None:
-            out += b"\x00" + struct.pack("<I", _cipher_words([0x4E], _tseed(ci, 4), 6, 13, 0, 11)[0])
+            stream = _stream_next(stream, STAG_NIL)
+            out += b"\x00" + struct.pack("<I", _cipher_words([0x4E], stream, 8, 13, 0, 11)[0])
         elif isinstance(c, bool):
-            out += bytes([1]) + struct.pack("<I", _cipher_words([1 if c else 0], _tseed(ci, 3), 5, 13, 0, 3)[0])
+            stream = _stream_next(stream, STAG_BOOL)
+            out += bytes([1]) + struct.pack("<I", _cipher_words([1 if c else 0], stream, 6, 13, 0, 3)[0])
         elif isinstance(c, int):
+            stream = _stream_next(stream, STAG_INT)
             bits = c & 0xFFFFFFFFFFFFFFFF
-            lo, hi = _cipher_words([bits & 0xFFFFFFFF, bits >> 32], _tseed(ci, 1), 8, 11, 7, 5)
+            lo, hi = _cipher_words([bits & 0xFFFFFFFF, bits >> 32], stream, 10, 11, 7, 5)
             out += b"\x02" + struct.pack("<II", lo, hi)
         elif isinstance(c, float):
+            stream = _stream_next(stream, STAG_FLOAT)
             bits = struct.unpack("<Q", struct.pack("<d", c))[0]
-            lo, hi = _cipher_words([bits & 0xFFFFFFFF, bits >> 32], _tseed(ci, 2), 9, 5, 13, 9)
+            lo, hi = _cipher_words([bits & 0xFFFFFFFF, bits >> 32], stream, 12, 5, 13, 9)
             out += b"\x03" + struct.pack("<II", lo, hi)
         else:
+            stream = _stream_next(stream, STAG_STR)
             b = c.encode()
-            out += b"\x04" + struct.pack("<I", len(b)) + _str_encrypt(b, _mix(LAYOUT["STR_SEED"], ci))
+            out += b"\x04" + struct.pack("<I", len(b)) + _str_encrypt(b, stream)
     perm = _jump_perm(len(code), _mix(LAYOUT["JUMP_SEED"], my))
     m28 = _lcg28(_mix(LAYOUT["MASK_SEED"], my) & 0x0FFFFFFF)
     kf = (m28 ^ ((m28 >> 29) & 7)) & 0x1FFFFFFF
@@ -530,7 +557,7 @@ print("RESULT " .. tostring(closure()))
     check("table/method/generic-for runs", r.returncode == 0, r.stderr.strip())
     check("table/method/generic-for == 36", "RESULT 36" in r.stdout, repr(r.stdout))
 
-    # Case: non-string consts (float/bool/nil/int) via v6 unified cipher
+    # Case: non-string consts (float/bool/nil/int) via v7 unified cipher
     constsT = [2.5, True, None, -7]
     codeT = [
         ("LOADK", 0, rk_const(0), 0),
