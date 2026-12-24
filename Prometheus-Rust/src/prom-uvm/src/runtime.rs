@@ -1313,9 +1313,12 @@ end"##,
 if nret < 0 then
   nret = top0 - A[pc]
 end
-for ci, cell in @S:pairs@(cells) do
+local pf, ps, pk = @S:pairs@(cells)
+local ci, cell = pf(ps, pk)
+while ci ~= nil do
   cell[2] = regs[ci]
   cell[3] = 2
+  ci, cell = pf(ps, ci)
 end
 if nret <= 0 then
   return false
@@ -1327,9 +1330,12 @@ return false, A[pc] + 1, A[pc] + nret"##,
 if nargs < 0 then
   nargs = top0 - (A[pc] + 1)
 end
-for ci, cell in @S:pairs@(cells) do
+local pf, ps, pk = @S:pairs@(cells)
+local ci, cell = pf(ps, pk)
+while ci ~= nil do
   cell[2] = regs[ci]
   cell[3] = 2
+  ci, cell = pf(ps, ci)
 end
 top0 = A[pc] + 1 + nargs
 if nargs == 0 then
@@ -1565,9 +1571,12 @@ if o then
     return
   end
 else
-  for ci, cell in @S:pairs@(cells) do
+  local pf, ps, pk = @S:pairs@(cells)
+  local ci, cell = pf(ps, pk)
+  while ci ~= nil do
     cell[2] = regs[ci]
     cell[3] = 2
+    ci, cell = pf(ps, ci)
   end
   @S:err@(N, 0)
 end
