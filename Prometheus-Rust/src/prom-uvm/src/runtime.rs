@@ -14,7 +14,11 @@
 //! P/Q/K/C/D judgement constants -- like the bxor core keys and
 //! scaled products -- are all random five-digit magic numbers
 //! (10000..=99999), drawn per node so the outer comparison holds
-//! exactly when the core test holds.
+//! exactly when the core test holds. A state magic `y` is fixed at
+//! dispatch start and rewritten at every tree branch and leaf entry;
+//! about half the node conditions also reference the current `y`
+//! through an always-true test inside the selector, so the judgement
+//! constants keep changing as execution proceeds.
 //!
 //! Outer shape mirrors the dismantled vm.lua 1:1 where our VM has the
 //! same organ: `local R = ...; return ({...}):entry()` single line,
@@ -54,6 +58,7 @@ struct Gen<'a> {
     alloc_counter: u32,
     tree_state: u32,
     prev_variant: u32,
+    y_init: u32,
     fields: Vec<String>,
 }
 
@@ -73,6 +78,8 @@ impl<'a> Gen<'a> {
                 ^ layout.str_seed.wrapping_mul(2654435761)
                 ^ layout.num_seed,
             prev_variant: u32::MAX,
+            y_init: 10000
+                + (layout.mask_seed ^ layout.num_seed.rotate_left(3) ^ layout.jump_seed) % 90000,
             fields: Vec::new(),
         }
     }
@@ -130,6 +137,7 @@ impl<'a> Gen<'a> {
             "strSeed" => l.str_seed.to_string(),
             "jumpSeed" => l.jump_seed.to_string(),
             "numSeed" => l.num_seed.to_string(),
+            "yInit" => self.y_init.to_string(),
             _ => panic!("unknown layout value key {key}"),
         }
     }
@@ -310,6 +318,41 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Always-true test over the evolving state magic `y` (every
+    /// value `y` can hold is a five-digit literal: the init value
+    /// and every branch/leaf assignment), in the memo idiom --
+    /// including the `y < y and y or N` selector form. Embedded as
+    /// an extra conjunct in the selector test, it never changes the
+    /// outcome, but its operands keep changing as `y` is rewritten
+    /// along the execution path.
+    fn y_test(&mut self) -> String {
+        match self.tree_next() % 5 {
+            0 => format!("bit32.bxor(y,{}) >= 0", self.five_digit()),
+            1 => {
+                let m = [32767u32, 65535][(self.tree_next() % 2) as usize];
+                format!("bit32.band(y,{m}) <= {m}")
+            }
+            2 => loop {
+                let n = self.five_digit();
+                let k = self.five_digit();
+                let v = n ^ k;
+                if v <= 99999 {
+                    let lo = v.max(10000);
+                    let c = lo + self.tree_next() % (99999 - lo + 1);
+                    return format!("bit32.bxor(y < y and y or {n},{k}) <= {c}");
+                }
+            },
+            3 => {
+                let k = self.five_digit();
+                format!("bit32.bxor(y,{k}) == bit32.bxor(y,{k})")
+            }
+            _ => {
+                let m = [32767u32, 65535][(self.tree_next() % 2) as usize];
+                format!("bit32.band(y,{m}) >= 0")
+            }
+        }
+    }
+
     /// Wrap a core test in the vm.lua memo idiom:
     /// `bit32.bxor(<core> and <P> or <Q>,<K>) <CMP> <C> and <D>`.
     /// P, Q, K, C, D are all random five-digit magic numbers:
@@ -319,6 +362,14 @@ impl<'a> Gen<'a> {
     /// (Vp, Vf), so the outer comparison holds exactly when the
     /// core test holds.
     fn wrap_condition(&mut self, core: String) -> String {
+        // About half the nodes also weave the current `y` into the
+        // selector test as an always-true conjunct.
+        let core = if self.tree_next() % 2 == 0 {
+            let yt = self.y_test();
+            format!("{core} and {yt}")
+        } else {
+            core
+        };
         loop {
             let k = self.five_digit();
             let p_val = self.five_digit();
@@ -980,15 +1031,18 @@ regs[a + 1] = clos"##,
             if ops.len() == 1 {
                 let (w, op) = ops[0];
                 let cond = gen.leaf_cond_eq(w);
-                out.push_str(&format!("if {cond} then\n"));
+                let y_next = gen.five_digit();
+                out.push_str(&format!("if {cond} then\ny = {y_next}\n"));
                 out.push_str(&leaf(gen, op));
                 out.push_str(&format!("\nelse\n{}\nend\n", gen.subst("@ERR@")));
             } else {
                 let mid = ops.len() / 2;
                 let cond = gen.node_cond_lt(ops[mid].0);
-                out.push_str(&format!("if {cond} then\n"));
+                let y_left = gen.five_digit();
+                let y_right = gen.five_digit();
+                out.push_str(&format!("if {cond} then\ny = {y_left}\n"));
                 emit_tree(gen, &ops[..mid], leaf, out);
-                out.push_str("else\n");
+                out.push_str(&format!("else\ny = {y_right}\n"));
                 emit_tree(gen, &ops[mid..], leaf, out);
                 out.push_str("end\n");
             }
@@ -1035,6 +1089,7 @@ while true do
   local tailReq = nil
   local stop = false
   local pc = 1
+  local y = @V:yInit@
   while not stop do
     if pc > instrCount then
       @ERR@
@@ -1296,6 +1351,10 @@ mod tests {
             !src.contains("if op <") && !src.contains("if op <="),
             "no bare threshold comparisons"
         );
+        // State magic `y`: initialized once, rewritten at branches
+        // and leaves, referenced by many node conditions.
+        assert!(src.contains("local y = "));
+        assert!(src.matches(" y = ").count() >= 100, "y rewritten along paths");
         // vm.lua idiom: single chunk local, one-line minified body whose
         // only string literals are functional (no readable messages).
         assert!(src.starts_with("local R = ... return ({"));
