@@ -14,15 +14,16 @@
 //! descriptors -- no `%%TOKEN%%` substitution over a fixed text. Tree
 //! node conditions all use the vm.lua memo idiom
 //! `bit32.bxor(<core> and <P> or <Q>,<K>) <CMP> <C> and <D>`,
-//! followed by one or two constant-watermark opaque conjuncts
-//! (`and (k<=k and k or X)`, `and (k<k and X or k)`, ...): `k` is a
-//! five-digit constant bound once at dispatch start (`local k =
-//! ...` beside `y`), and compared with itself (always true for
-//! <=/>=, always false for </>) selects via and/or either `k` or
-//! another five-digit constant, so each conjunct is a fixed truthy
-//! constant in eight rotating shapes. The core
+//! followed by paren-free constant-watermark opaque forms: an
+//! always-false splice operand inside the selector's or-chain
+//! (`or k<k and k or`) and one always-true and-form at the tail
+//! (`and k<=k and k`). `k` is a five-digit constant bound once at
+//! dispatch start (`local k = ...` beside `y`); compared with
+//! itself it is always true (<=/>=) or always false (</>), so each
+//! form is a fixed truthy constant (tail) or a fixed false operand
+//! (splice) in rotating shapes, adding no paren nesting. The core
 //! test (`op < thr` / `op == w`) is disguised per node (reversed,
-//! scaled, column-aliased or double-scaled forms -- all call-free,
+//! scaled or column-aliased forms -- all call-free,
 //! so comparison nesting stays within two levels: the memo bxor
 //! call around one core comparison, never bare `op < t` /
 //! `op == w` or plain +/- shifts) and the P/Q/K/C/D judgement
@@ -32,7 +33,7 @@
 //! exactly when the core test holds. A state magic `y` is fixed at
 //! dispatch start and rewritten at every tree branch and leaf entry;
 //! at least 60% of the node conditions also reference the current
-//! `y` through an always-true test inside the selector (quota-forced
+//! `y` through an always-true conjunct in the condition tail (quota-forced
 //! per build), and no dispatch condition uses `==` at all (leaf
 //! equality is written as <=/>= pairs), so the judgement constants
 //! keep changing as execution proceeds.
@@ -442,14 +443,14 @@ impl<'a> Gen<'a> {
     }
 
     /// Disguised core test for a leaf: `op == w` semantics in
-    /// injective call-free forms only (positive scaling, double
-    /// scaling, column alias, reversed operands), written as
+    /// injective call-free forms only (positive scaling,
+    /// column alias, reversed operands), written as
     /// <=/>= pairs -- no `==` appears in any dispatch condition
     /// and no call nests inside the memo bxor. Invalid op values
     /// never false-positive into a leaf body. Scaled products are
     /// five-digit magic numbers.
     fn cond_eq(&mut self, w: u32) -> String {
-        match self.pick_variant(6) {
+        match self.pick_variant(4) {
             0 => {
                 let (s, ws) = self.pick_scaled(w);
                 format!("op * {s} <= {ws} and op * {s} >= {ws}")
@@ -462,78 +463,63 @@ impl<'a> Gen<'a> {
                 let (s, ws) = self.pick_scaled(w);
                 format!("{ws} >= op * {s} and {ws} <= op * {s}")
             }
-            3 => {
+            _ => {
                 let (s, ws) = self.pick_scaled(w);
                 format!("{ws} >= OP[pc - 1] * {s} and {ws} <= OP[pc - 1] * {s}")
             }
-            4 => {
-                let (s1, mid) = self.pick_scaled(w);
-                let (s2, ws) = self.pick_scaled(mid);
-                format!("op * {s1} * {s2} <= {ws} and op * {s1} * {s2} >= {ws}")
-            }
-            _ => {
-                let (s1, mid) = self.pick_scaled(w);
-                let (s2, ws) = self.pick_scaled(mid);
-                format!("OP[pc - 1] * {s1} * {s2} <= {ws} and OP[pc - 1] * {s1} * {s2} >= {ws}")
-            }
         }
     }
 
-    /// Always-true test over the evolving state magic `y` (every
-    /// value `y` can hold is a five-digit literal in [10000, 99999]:
-    /// the init value and every branch/leaf assignment). Call-free
-    /// scaled or reversed bounds only, so embedding the test as a
-    /// selector conjunct never adds a nested call level; it never
-    /// changes the outcome, but its operands keep changing as `y`
-    /// is rewritten along the execution path.
-    fn y_test(&mut self) -> String {
-        match self.tree_next() % 5 {
-            0 => {
-                let (s, t) = self.pick_scaled(10000);
-                format!("y * {s} >= {t}")
-            }
-            1 => {
-                let (s, t) = self.pick_scaled(10000);
-                format!("{t} <= y * {s}")
-            }
-            2 => format!("y <= 99999"),
-            3 => {
-                let s1 = 1 + self.tree_next() % 9;
-                let s2 = 1 + self.tree_next() % (9 / s1);
-                format!("y * {s1} * {s2} >= {}", 10000 * s1 * s2)
-            }
-            _ => {
-                let s1 = 1 + self.tree_next() % 9;
-                let s2 = 1 + self.tree_next() % (9 / s1);
-                format!("{} <= y * {s1} * {s2}", 10000 * s1 * s2)
-            }
-        }
-    }
-
-    /// Opaque watermark predicate: the five-digit constant `k`
-    /// bound once at dispatch start (see the run head) compared
-    /// with itself (always true for <=/>=, always false for </>)
-    /// selects via and/or either `k` or another five-digit constant
-    /// `x` -- the whole expression is a fixed truthy constant, in
-    /// eight rotating shapes (adjacent shapes never repeat).
-    /// Appended to dispatch conditions as an always-true conjunct,
-    /// it never changes the outcome.
-    fn opaque_pred(&mut self) -> String {
+    /// Constant-watermark opaque conjunct for the condition tail,
+    /// in paren-free and-chain form: `k` (bound once at dispatch
+    /// start) compared with itself is always true for <=/>=, so
+    /// each shape evaluates to a fixed truthy constant (`k` itself
+    /// or another five-digit `x`). Shapes rotate, adjacent shapes
+    /// never repeat.
+    fn opaque_and(&mut self) -> String {
         let x = self.five_digit();
-        let mut v = self.tree_next() % 8;
+        let mut v = self.tree_next() % 4;
         if v == self.prev_opaque {
-            v = (v + 1 + self.tree_next() % 7) % 8;
+            v = (v + 1 + self.tree_next() % 3) % 4;
         }
         self.prev_opaque = v;
         match v {
-            0 => format!("k<=k and k or {x}"),
-            1 => format!("k>=k and k or {x}"),
-            2 => format!("k>k and k or {x}"),
-            3 => format!("k<k and k or {x}"),
-            4 => format!("k>=k and {x} or k"),
-            5 => format!("k<=k and {x} or k"),
-            6 => format!("k>k and {x} or k"),
-            _ => format!("k<k and {x} or k"),
+            0 => "k<=k and k".to_string(),
+            1 => "k>=k and k".to_string(),
+            2 => format!("k<=k and {x}"),
+            _ => format!("k>=k and {x}"),
+        }
+    }
+
+    /// Tail-form variant over the state magic `y` instead of `k`:
+    /// `y` rewritten along the path always stays a five-digit
+    /// literal, so self-comparison shapes stay always-true and
+    /// evaluate to `y` itself or another five-digit constant.
+    /// Carries the >=60% `y`-reference quota at the tail, keeping
+    /// `y` out of the selector (and its paren depth) entirely.
+    fn opaque_and_y(&mut self) -> String {
+        let x = self.five_digit();
+        match self.tree_next() % 4 {
+            0 => "y<=y and y".to_string(),
+            1 => "y>=y and y".to_string(),
+            2 => format!("y<=y and {x}"),
+            _ => format!("y>=y and {x}"),
+        }
+    }
+
+    /// Constant-watermark opaque operand spliced into the
+    /// selector's or-chain as an always-false middle operand
+    /// (`... or k<k and k or Q`): the self-comparison is always
+    /// false for </>, so the operand contributes nothing and the
+    /// selector value stays exactly P (core true) or Q (false).
+    /// Flat or-chain form -- no parens needed.
+    fn opaque_splice(&mut self) -> String {
+        let x = self.five_digit();
+        match self.tree_next() % 4 {
+            0 => "k<k and k".to_string(),
+            1 => "k>k and k".to_string(),
+            2 => format!("k<k and {x}"),
+            _ => format!("k>k and {x}"),
         }
     }
 
@@ -546,9 +532,10 @@ impl<'a> Gen<'a> {
     /// (Vp, Vf), so the outer comparison holds exactly when the
     /// core test holds.
     fn wrap_condition(&mut self, core: String) -> String {
-        // Most nodes weave the current `y` into the selector test
-        // as an always-true conjunct: drawn with 3/4 probability
-        // and quota-forced so at least 60% of the 83 dispatch
+        // Most nodes weave the current `y` into the condition
+        // tail as an always-true conjunct (the y-form of the
+        // opaque tail): drawn with 3/4 probability and
+        // quota-forced so at least 60% of the 83 dispatch
         // conditions (41 internal + 42 leaves) reference `y` in
         // every build.
         self.wrap_calls += 1;
@@ -563,12 +550,6 @@ impl<'a> Gen<'a> {
         if use_y {
             self.wrap_y += 1;
         }
-        let core = if use_y {
-            let yt = self.y_test();
-            format!("{core} and {yt}")
-        } else {
-            core
-        };
         loop {
             let k = self.five_digit();
             let p_val = self.five_digit();
@@ -596,13 +577,23 @@ impl<'a> Gen<'a> {
             let (cmp, c) = cands[(self.tree_next() as usize) % cands.len()];
             let d = self.five_digit();
             let bx = self.cond_lib("bxor");
-            let mut out = format!("{bx}({core} and {p_val} or {q_val},{k}) {cmp} {c} and {d}");
-            // Constant-watermark opaque conjuncts (always true):
-            // one per condition, a second on a 1/3 draw.
-            out.push_str(&format!(" and ({})", self.opaque_pred()));
-            if self.tree_next() % 3 == 0 {
-                out.push_str(&format!(" and ({})", self.opaque_pred()));
-            }
+            // Constant-watermark opaque forms, paren-free by
+            // construction: an always-false splice operand in the
+            // selector's or-chain, one always-true and-form at the
+            // tail. Neither adds nesting beyond the memo idiom's
+            // own two levels (bxor call + core comparison).
+            let splice = self.opaque_splice();
+            let mut out = format!(
+                "{bx}({core} and {p_val} or {splice} or {q_val},{k}) {cmp} {c} and {d}"
+            );
+            out.push_str(&format!(
+                " and {}",
+                if use_y {
+                    self.opaque_and_y()
+                } else {
+                    self.opaque_and()
+                }
+            ));
             return out;
         }
     }
@@ -1558,6 +1549,23 @@ mod tests {
         assert!(
             conds.iter().all(|c| !c.contains("bt[")),
             "no nested calls inside the memo bxor (nesting <= 2 levels)"
+        );
+        assert!(
+            conds.iter().all(|c| {
+                let (mut d, mut m) = (0i32, 0i32);
+                for ch in c.chars() {
+                    match ch {
+                        '(' => {
+                            d += 1;
+                            m = m.max(d);
+                        }
+                        ')' => d -= 1,
+                        _ => {}
+                    }
+                }
+                m <= 1
+            }),
+            "no paren nesting beyond the memo bxor in raw conditions"
         );
         // vm.lua idiom: single chunk local, one-line minified body whose
         // only string literals are functional (no readable messages).
