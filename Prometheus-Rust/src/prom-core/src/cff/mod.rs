@@ -78,6 +78,30 @@ mod tests {
     }
 
     #[test]
+    fn cff_dispatch_state_stays_underscore_after_renaming() {
+        let src = "local value = 1\nvalue = value + 2\nvalue = value + 3\nreturn value\n";
+        let (mut ast, root) = build(src);
+        let mut rng = Rng::new(23);
+        let top = compile(&mut ast, root, &Opts::default(), &mut rng).unwrap();
+        ast.root = top;
+        crate::bind::analyze(&mut ast).unwrap();
+
+        let mut gen = crate::names::NameGen::new(crate::names::GenKind::Letters);
+        gen.prepare(&mut rng);
+        crate::names::rename(
+            &mut ast,
+            &gen,
+            "",
+            crate::lex::conventions(LuaVersion::Lua51).keywords,
+        )
+        .unwrap();
+
+        let mut up = Unparser::new(LuaVersion::Lua51, false, false, true);
+        let (output, _) = up.unparse(&mut ast, &mut rng).unwrap();
+        assert!(output.contains("while _ do"), "{output}");
+    }
+
+    #[test]
     fn compiles_upvalues_and_calls() {
         let src = "local x = 1\nlocal function f(y) return x + y end\nreturn f(2)\n";
         let (mut ast, root) = build(src);

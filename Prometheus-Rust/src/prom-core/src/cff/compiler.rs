@@ -625,6 +625,8 @@ impl<'a> Compiler<'a> {
     }
 
     fn make_vars(&mut self) -> Vars {
+        let pos = self.ast.sym("_");
+        self.ast.syms[pos as usize].keep_name = true;
         Vars {
             env: self.ast.fresh_sym(),
             getfenv: self.ast.fresh_sym(),
@@ -641,7 +643,7 @@ impl<'a> Compiler<'a> {
             tonumber: self.ast.fresh_sym(),
             error: self.ast.fresh_sym(),
             arg: self.ast.fresh_sym(),
-            pos: self.ast.fresh_sym(),
+            pos,
             args: self.ast.fresh_sym(),
             current_upvalues: self.ast.fresh_sym(),
             detect_gc_collect: self.ast.fresh_sym(),
