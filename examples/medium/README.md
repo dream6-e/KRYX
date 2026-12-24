@@ -79,34 +79,25 @@ Applying Step "Vmify"              -- 寄存器虚拟机化：AST → 加密字�
 Applying Step "EncryptStrings"     -- 字符串加密（每条字符串独立密钥，运行时解密）
 Applying Step "AntiTamper"         -- 反篡改/完整性检查
 Applying Step "ConstantArray"      -- 常量抽取进数组并按索引取值
-Applying Step "Wrap in Function"   -- 整体包进函数：newproxy 表键 + setfenv 环境注入
 Applying Step "Cff"                -- 控制流平坦化：返回值携带状态 + 变量快照
 Applying Step "NumbersToExpressions"-- 数字常量改写成 hex / 科学计数位移（方案 A）
+Applying Step "Wrap in Function"   -- 整体包进函数：newproxy 表键 + setfenv 环境注入
 Renaming Variables ...             -- 变量重命名为无意义短名
 Generating Code ...
 ```
 
-产物开头长这样（节选，单行压缩风格；这里为了看清结构手动加了换行）：
+产物中的状态机片段（取自当前 `script.medium.lua`，为便于阅读手动换行）：
 
 ```lua
--- obfuscated by Prometheus0x5b
-local g=newproxy();return((({[g]=function(...)local g;local function n(n)local B;
-local z=LL.unpack or IP;local function e(...)return{n=L("#",...),...}end;
-local function j(z)if z==0x17D5d then B=e(g[n+0XFDDa]);return nil end end;
-local p=97629;while p do p=j(p)end;if B then return z(B,1,B.n)end end
-...
-end,a=function(f)return function(g)setfenv(f[p],setmetatable(g,{__index=_G}))
-return function(...)return f[p](...)end end end}):a())({L=_G,J=assert,D=coroutine;T=debug,...}))(...)
+local function t(_) c=S(F[E-3239]); return nil end
+local _=0X1; while _ do _=t(_) end
 ```
 
-> 控制流现在是**返回值式状态机**（对照样本反混淆器的版式）：原来的每条语句变成一个分支，
-> 分支跑完 `return <下一状态>, <被线程化的局部量…>`，驱动器
-> `local p=97629;while p do p=j(p)end` 把状态连同变量一起接回来。状态号是**随机 5 位数**、
-> 分支按状态值排成二叉比较树（`if 368815e-1 > z then if z < 89415e-1 then ...`），
-> 所以源码顺序和状态顺序完全对不上；函数里的 `return` 先把实参打包成
-> `{n=L("#",...),...}`，整机跑完再 `unpack(t,1,t.n)` 还原。这个 vararg pack helper 在整个 dispatcher 内共享，
-> 仅当至少一个被展平函数有返回路径时生成一次，同时保留尾部 `nil` 的数量。
-> 只有被分支引用、且没被闭包捕获的局部量才进快照（闭包捕获的继续留在帧里共享）。
+> 控制流使用**返回值式状态机**：语句被分成分支，分支执行后返回下一状态以及需要跨分支保留的局部量；
+> 驱动循环把这些返回值接回。状态号变量在生成文件中固定为 `_`，本例可见 `local _=0X1; while _ do ...`。
+> 分支顺序经过随机排列，再由阈值比较树选中（不是逐条 `if _ == number then`）；状态用小整数 rank，
+> 终止时返回 `nil` 结束循环。函数里的 `return` 会先打包返回值以保留尾部 `nil`，整机结束后再 unpack 还原；
+> 只有被分支引用且未被闭包捕获的局部量才在线程间传递。
 
 > 变量名现在是 **1–2 个随机大小写字母**（`L`、`f`、`J`、`D`…），不会再出现 `b6`、`D6` 这种带数字的名字；
 > 不同作用域之间会复用同名变量（同一份产物里 305 处 `local` 只用了 45 个不同名字）。
