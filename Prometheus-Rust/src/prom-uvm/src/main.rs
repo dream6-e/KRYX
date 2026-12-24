@@ -139,9 +139,6 @@ fn rename_route(src: &str, seed: u64) -> Result<String, String> {
     // Collect (and discard) the source map instead of letting the
     // pipeline append a `--!prom-line-map` trailer to the artifact.
     cfg.source_map = true;
-    // The dispatch watermark constant keeps its literal name `k`
-    // in the final artifact (`k<=k and k or 95445` predicates).
-    cfg.preserve_locals = vec!["k".to_string()];
     let mut pipe =
         prom_core::Pipeline::new(cfg).map_err(|e| format!("shell rename route: {e}"))?;
     let (out, _) = pipe
