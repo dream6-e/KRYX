@@ -41,11 +41,118 @@ pub fn render(layout: &Layout) -> String {
         let token = format!("%%WIRE_{}%%", name(op));
         sub(&mut out, &token, &layout.wire_id(op).to_string());
     }
+    sub_field_tokens(&mut out, layout.mask_seed);
     debug_assert!(
         !out.contains("%%"),
         "unsubstituted token left in rendered runtime"
     );
-    out
+    minify(&out)
+}
+
+/// Substitute per-build field-name tokens (`%%F_<name>%%`) with distinct
+/// two-letter identifiers derived from the layout seed -- the vm.lua
+/// field-naming idiom. Generated names skip Lua keywords and repeats.
+fn sub_field_tokens(out: &mut String, seed: u32) {
+    let bytes = out.as_bytes();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        if bytes[i] == b'%'
+            && bytes[i + 1] == b'%'
+            && bytes[i + 2] == b'F'
+            && bytes[i + 3] == b'_'
+        {
+            let mut j = i + 4;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j > i + 4
+                && j + 1 < bytes.len()
+                && bytes[j] == b'%'
+                && bytes[j + 1] == b'%'
+            {
+                let tok = out[i..j + 2].to_string();
+                if !tokens.contains(&tok) {
+                    tokens.push(tok);
+                }
+                i = j + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    const ALPHA: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut state = seed;
+    let mut used: Vec<String> = Vec::new();
+    for tok in &tokens {
+        let name = loop {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let c1 = ALPHA[(state % 52) as usize];
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let c2 = ALPHA[(state % 52) as usize];
+            let cand = String::from_utf8(vec![c1, c2]).expect("alpha is ascii");
+            if matches!(cand.as_str(), "do" | "if" | "in" | "or") || used.contains(&cand) {
+                continue;
+            }
+            break cand;
+        };
+        used.push(name.clone());
+        *out = out.replace(tok, &name);
+    }
+}
+
+/// Minify rendered runtime source to a single line (vm.lua format):
+/// strip `--` comments and collapse whitespace runs to one space,
+/// preserving string literals byte-for-byte. The template contains no
+/// long strings/comments, so a `--` outside a string is always a line
+/// comment exactly as the Lua lexer sees it.
+fn minify(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    let mut pending_space = false;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'-' && i + 1 < b.len() && b[i + 1] == b'-' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            pending_space = true;
+            continue;
+        }
+        if c == b'"' {
+            if pending_space && !out.is_empty() {
+                out.push(b' ');
+            }
+            pending_space = false;
+            out.push(c);
+            i += 1;
+            while i < b.len() {
+                let d = b[i];
+                out.push(d);
+                i += 1;
+                if d == b'\\' && i < b.len() {
+                    out.push(b[i]);
+                    i += 1;
+                } else if d == b'"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if c.is_ascii_whitespace() {
+            pending_space = true;
+            i += 1;
+            continue;
+        }
+        if pending_space && !out.is_empty() {
+            out.push(b' ');
+        }
+        pending_space = false;
+        out.push(c);
+        i += 1;
+    }
+    String::from_utf8(out).expect("template is utf-8")
 }
 
 /// Escape bytes as a double-quoted Lua string literal body (`\ddd` triplets).
@@ -96,7 +203,11 @@ mod tests {
         assert!(!src.contains("%%"));
         assert!(src.contains(&l.col_op.to_string()));
         assert!(src.contains(&l.wire_id(Op::Return).to_string()));
-        assert!(src.starts_with("-- prom-uvm VM body"));
+        // vm.lua idiom: single chunk local, one-line minified body whose
+        // only string literals are functional (no readable messages).
+        assert!(src.starts_with("local R = ... return ({"));
+        assert!(!src.contains('\n'));
+        assert!(!src.contains("prom-uvm"));
     }
 
     #[test]

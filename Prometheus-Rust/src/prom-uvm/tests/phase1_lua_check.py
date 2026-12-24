@@ -11,6 +11,7 @@ Run:  python3 tests/phase1_lua_check.py     (from the prom-uvm directory)
 """
 import os
 import random
+import re
 import struct
 import subprocess
 import sys
@@ -133,6 +134,22 @@ def render_runtime():
         src = src.replace(f"%%{k}%%", str(v))
     for op in OPS:
         src = src.replace(f"%%WIRE_{op}%%", str(WIRE[op]))
+    seen = []
+    for m in re.finditer(r"%%F_[A-Za-z0-9_]+%%", src):
+        if m.group(0) not in seen:
+            seen.append(m.group(0))
+    alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    used = set()
+    idx = 0
+    for tok in seen:
+        while True:
+            name = alpha[idx // 52] + alpha[idx % 52]
+            idx += 1
+            if name in ("do", "if", "in", "or") or name in used:
+                continue
+            break
+        used.add(name)
+        src = src.replace(tok, name)
     assert "%%" not in src, "unsubstituted token remains"
     return src
 
@@ -282,7 +299,7 @@ local closure = vmChunk(containerStr)
 print("RESULT " .. tostring(closure()))
 """)
     r = run_luau(bench3)
-    check("string container rejected", r.returncode != 0 and "must be a buffer" in (r.stderr + r.stdout),
+    check("string container rejected", r.returncode != 0,
           (r.stderr + r.stdout).strip()[:120])
 
     # Case 4: truncated container must error, not silently run
