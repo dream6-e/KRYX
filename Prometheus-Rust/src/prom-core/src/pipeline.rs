@@ -82,6 +82,9 @@ pub struct Config {
     pub steps: Vec<StepSpec>,
     pub allow_classes: bool,
     pub allow_declarations: bool,
+    /// local names the rename pass must keep verbatim (their
+    /// bindings are protected; generated names avoid them)
+    pub preserve_locals: Vec<String>,
 }
 
 impl Default for Config {
@@ -99,6 +102,7 @@ impl Default for Config {
             steps: Vec::new(),
             allow_classes: false,
             allow_declarations: false,
+            preserve_locals: Vec::new(),
         }
     }
 }
@@ -191,6 +195,7 @@ impl Config {
             steps,
             allow_classes,
             allow_declarations: false,
+            preserve_locals: Vec::new(),
         })
     }
 }
@@ -676,6 +681,7 @@ impl Pipeline {
             &self.gen,
             &self.cfg.var_name_prefix,
             crate::lex::conventions(self.cfg.lua_version).keywords,
+            &self.cfg.preserve_locals,
         )?;
 
         self.info("Generating Code ...");

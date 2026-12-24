@@ -288,7 +288,13 @@ impl NameGen {
     }
 }
 
-pub fn rename(ast: &mut Ast, gen: &NameGen, prefix: &str, keywords: &[&str]) -> Result<(), Error> {
+pub fn rename(
+    ast: &mut Ast,
+    gen: &NameGen,
+    prefix: &str,
+    keywords: &[&str],
+    preserve_locals: &[String],
+) -> Result<(), Error> {
     if ast.analysis.is_none() {
         return Err(Error::General(
             "Name allocation requires binding analysis".into(),
@@ -302,6 +308,14 @@ pub fn rename(ast: &mut Ast, gen: &NameGen, prefix: &str, keywords: &[&str]) -> 
                     .map(|decl| matches!(ast.kind(decl), Kind::LocalFuncDecl { .. }))
                     .unwrap_or(false)
             {
+                protected.insert(i as u32);
+            }
+        }
+    }
+    if !preserve_locals.is_empty() {
+        let keep: HashSet<&str> = preserve_locals.iter().map(String::as_str).collect();
+        for (i, sym) in ast.syms.iter().enumerate() {
+            if keep.contains(sym.name.as_str()) {
                 protected.insert(i as u32);
             }
         }
@@ -329,6 +343,13 @@ pub fn rename(ast: &mut Ast, gen: &NameGen, prefix: &str, keywords: &[&str]) -> 
         }
     }
 
+    // Preserved names are reserved chunk-wide for generation, so
+    // no other binding is ever allocated the same spelling (the
+    // unparser-side sanitizer would otherwise suffix the kept one
+    // when an earlier local in its scope took the same name).
+    for name in preserve_locals {
+        globals.insert(name.clone());
+    }
     let g = ast.global_scope;
     rename_scope(ast, g, gen, prefix, keywords, &protected, &globals);
     Ok(())

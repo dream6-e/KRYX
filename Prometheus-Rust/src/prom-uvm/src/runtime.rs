@@ -13,8 +13,9 @@
 //! node conditions all use the vm.lua memo idiom
 //! `bit32.bxor(<core> and <P> or <Q>,<K>) <CMP> <C> and <D>`,
 //! followed by one or two constant-watermark opaque conjuncts
-//! (`and (k<=k and k or X)`, `and (k<k and X or k)`, ...): a
-//! five-digit constant `k` compared with itself (always true for
+//! (`and (k<=k and k or X)`, `and (k<k and X or k)`, ...): `k` is a
+//! five-digit constant bound once at dispatch start (`local k =
+//! ...` beside `y`), and compared with itself (always true for
 //! <=/>=, always false for </>) selects via and/or either `k` or
 //! another five-digit constant, so each conjunct is a fixed truthy
 //! constant in eight rotating shapes. The core
@@ -127,6 +128,7 @@ struct Gen<'a> {
     prev_variant: u32,
     prev_opaque: u32,
     y_init: u32,
+    k_init: u32,
     wrap_calls: u32,
     wrap_y: u32,
     fields: Vec<String>,
@@ -155,6 +157,11 @@ impl<'a> Gen<'a> {
             prev_opaque: u32::MAX,
             y_init: 10000
                 + (layout.mask_seed ^ layout.num_seed.rotate_left(3) ^ layout.jump_seed) % 90000,
+            k_init: 10000
+                + (layout.jump_seed
+                    ^ layout.num_seed.rotate_left(5)
+                    ^ layout.mask_seed.wrapping_mul(2654435761))
+                    % 90000,
             wrap_calls: 0,
             wrap_y: 0,
             fields: Vec::new(),
@@ -269,6 +276,7 @@ impl<'a> Gen<'a> {
             "jumpSeed" => l.jump_seed.to_string(),
             "numSeed" => l.num_seed.to_string(),
             "yInit" => self.y_init.to_string(),
+            "kInit" => self.k_init.to_string(),
             _ => panic!("unknown layout value key {key}"),
         }
     }
@@ -497,15 +505,15 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Opaque watermark predicate over five-digit constants: `k`
-    /// compared with itself (always true for <=/>=, always false
-    /// for </>) selects via and/or either `k` or another five-digit
-    /// constant `x` -- the whole expression is a fixed truthy
-    /// constant, in eight rotating shapes (adjacent shapes never
-    /// repeat). Appended to dispatch conditions as an always-true
-    /// conjunct, it never changes the outcome.
+    /// Opaque watermark predicate: the five-digit constant `k`
+    /// bound once at dispatch start (see the run head) compared
+    /// with itself (always true for <=/>=, always false for </>)
+    /// selects via and/or either `k` or another five-digit constant
+    /// `x` -- the whole expression is a fixed truthy constant, in
+    /// eight rotating shapes (adjacent shapes never repeat).
+    /// Appended to dispatch conditions as an always-true conjunct,
+    /// it never changes the outcome.
     fn opaque_pred(&mut self) -> String {
-        let k = self.five_digit();
         let x = self.five_digit();
         let mut v = self.tree_next() % 8;
         if v == self.prev_opaque {
@@ -513,14 +521,14 @@ impl<'a> Gen<'a> {
         }
         self.prev_opaque = v;
         match v {
-            0 => format!("{k}<={k} and {k} or {x}"),
-            1 => format!("{k}>={k} and {k} or {x}"),
-            2 => format!("{k}>{k} and {k} or {x}"),
-            3 => format!("{k}<{k} and {k} or {x}"),
-            4 => format!("{k}>={k} and {x} or {k}"),
-            5 => format!("{k}<={k} and {x} or {k}"),
-            6 => format!("{k}>{k} and {x} or {k}"),
-            _ => format!("{k}<{k} and {x} or {k}"),
+            0 => format!("k<=k and k or {x}"),
+            1 => format!("k>=k and k or {x}"),
+            2 => format!("k>k and k or {x}"),
+            3 => format!("k<k and k or {x}"),
+            4 => format!("k>=k and {x} or k"),
+            5 => format!("k<=k and {x} or k"),
+            6 => format!("k>k and {x} or k"),
+            _ => format!("k<k and {x} or k"),
         }
     }
 
@@ -1247,6 +1255,7 @@ while true do
   local stop = false
   local pc = 1
   local y = @V:yInit@
+  local k = @V:kInit@
   while not stop do
     if pc > instrCount then
       @ERR@
@@ -1513,6 +1522,9 @@ mod tests {
         // and leaves, referenced by at least 60% of node conditions;
         // no dispatch condition contains `==`.
         assert!(src.contains("local y = "));
+        assert!(src.contains("local k = "), "watermark constant bound once");
+        let oc = src.matches("k<").count() + src.matches("k>").count();
+        assert!(oc >= 80, "opaque watermark predicates: {oc}");
         assert!(src.matches(" y = ").count() >= 100, "y rewritten along paths");
         let conds: Vec<&str> = src
             .split("if c.")

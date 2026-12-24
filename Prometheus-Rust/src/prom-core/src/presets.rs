@@ -30,6 +30,7 @@ fn base(steps: Vec<StepSpec>) -> Config {
         steps,
         allow_classes: false,
         allow_declarations: false,
+        preserve_locals: Vec::new(),
     }
 }
 
