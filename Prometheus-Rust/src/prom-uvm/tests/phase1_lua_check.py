@@ -58,10 +58,11 @@ class _SplitMix:
 def _layout_from_seed(seed):
     """Mirror of Layout::from_seed draw order (wire, offs, cols, seeds)."""
     rng = _SplitMix(seed)
-    wire = list(range(1, len(OPS) + 1))
-    for i in range(len(wire) - 1, 0, -1):
+    space = list(range(1, 153))
+    for i in range(len(space) - 1, 0, -1):
         j = rng.below(i + 1)
-        wire[i], wire[j] = wire[j], wire[i]
+        space[i], space[j] = space[j], space[i]
+    wire = space[:len(OPS)]
     offs = []
     for _ in range(3):
         while True:

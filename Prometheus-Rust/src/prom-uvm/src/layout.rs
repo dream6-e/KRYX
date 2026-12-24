@@ -38,12 +38,24 @@ impl Rng {
     }
 }
 
+/// Sparse wire-id space (vm.lua §6 form): real and decoy ids are
+/// drawn distinct from `1..=WIRE_SPACE_MAX`.
+pub const WIRE_SPACE_MAX: u32 = 152;
+/// Number of decoy (never-emitted) fragment leaves in the dispatch
+/// tree, on top of the 42 real ops (64 leaves total, as in vm.lua).
+pub const DECOY_WIRES: usize = 22;
+
 /// Everything randomized per build that encoder and runtime must agree on.
 #[derive(Clone, Debug)]
 pub struct Layout {
     pub seed: u64,
-    /// semantic op index (`op as usize - 1`) -> wire opcode id in `1..=ALL.len()`.
+    /// semantic op index (`op as usize - 1`) -> wire opcode id drawn
+    /// from the sparse space `1..=WIRE_SPACE_MAX`.
     wire_of_semantic: [u8; ALL.len()],
+    /// Decoy wire ids (dispatch-tree fragment leaves the compiler
+    /// never emits), drawn from the same sparse space, disjoint
+    /// from every semantic op's wire id.
+    pub decoy_wires: [u32; DECOY_WIRES],
     /// segment-count offsets added on write, subtracted on read (PLAN §6.5).
     pub off_child: u32,
     pub off_const: u32,
@@ -73,15 +85,21 @@ impl Layout {
     pub fn from_seed(seed: u64) -> Layout {
         let mut rng = Rng::new(seed);
 
-        // Wire-id permutation: Fisher-Yates over 1..=N.
+        // Sparse wire space (vm.lua §6 form): shuffle 1..=152, the
+        // first ALL.len() values are the semantic ops' wire ids (in
+        // shuffled order), the next DECOY_WIRES are decoy leaves the
+        // compiler never emits; the rest stays unused gaps.
+        let mut space: Vec<u32> = (1..=WIRE_SPACE_MAX).collect();
+        for i in (1..space.len()).rev() {
+            let j = rng.below((i as u64) + 1) as usize;
+            space.swap(i, j);
+        }
         let mut wire = [0u8; ALL.len()];
         for (i, w) in wire.iter_mut().enumerate() {
-            *w = (i + 1) as u8;
+            *w = space[i] as u8;
         }
-        for i in (1..ALL.len()).rev() {
-            let j = rng.below((i as u64) + 1) as usize;
-            wire.swap(i, j);
-        }
+        let mut decoy_wires = [0u32; DECOY_WIRES];
+        decoy_wires.copy_from_slice(&space[ALL.len()..ALL.len() + DECOY_WIRES]);
 
         // Distinct count offsets in 1..=1_000_000.
         let mut offs = [0u32; 3];
@@ -117,6 +135,7 @@ impl Layout {
         Layout {
             seed,
             wire_of_semantic: wire,
+            decoy_wires,
             off_child: offs[0],
             off_const: offs[1],
             off_instr: offs[2],
@@ -141,7 +160,7 @@ impl Layout {
 
     /// Inverse of `wire_id`; `None` for ids outside the permutation (bad opcode).
     pub fn semantic(&self, wire: u32) -> Option<Op> {
-        if wire == 0 || wire as usize > ALL.len() {
+        if wire == 0 {
             return None;
         }
         let pos = self
@@ -151,15 +170,21 @@ impl Layout {
         Some(ALL[pos])
     }
 
-    /// Build-time invariant check (PLAN §6.4): wire ids are a permutation of
-    /// `1..=N`, column keys distinct, count offsets distinct. Encoder and
-    /// runtime call sites assert this once per build.
+    /// Build-time invariant check (PLAN §6.4): wire ids (real and
+    /// decoy) are distinct draws from the sparse space, column keys
+    /// distinct, count offsets distinct. Encoder and runtime call
+    /// sites assert this once per build.
     pub fn assert_invariants(&self) -> Result<(), String> {
-        let mut seen = [false; ALL.len() + 1];
-        for &w in self.wire_of_semantic.iter() {
+        let mut seen = [false; (WIRE_SPACE_MAX + 1) as usize];
+        for w in self
+            .wire_of_semantic
+            .iter()
+            .map(|&w| w as u32)
+            .chain(self.decoy_wires.iter().copied())
+        {
             let w = w as usize;
-            if w == 0 || w > ALL.len() || seen[w] {
-                return Err("prom-uvm layout: wire ids are not a permutation".into());
+            if w == 0 || w > WIRE_SPACE_MAX as usize || seen[w] {
+                return Err("prom-uvm layout: wire ids are not distinct sparse draws".into());
             }
             seen[w] = true;
         }
@@ -212,7 +237,8 @@ mod tests {
             assert_eq!(l.semantic(l.wire_id(op)), Some(op));
         }
         assert_eq!(l.semantic(0), None);
-        assert_eq!(l.semantic(ALL.len() as u32 + 1), None);
+        assert_eq!(l.semantic(WIRE_SPACE_MAX + 1), None);
+        assert_eq!(l.semantic(l.decoy_wires[0]), None);
     }
 
     #[test]

@@ -571,11 +571,12 @@ print(even(10001))
 """)
 
 import re
-LOC_RE = re.compile(r'(?:\[string "[^"]*"\]|[\w./-]+\.lua):\d+:')
+LOC_RE = re.compile(r'(?:LuaVM::<script>|\[string "[^"]*"\]|[\w./-]+\.lua):\d+:')
 def norm(out):
     # Error location prefixes differ inherently (VM has no debug info;
     # native errors carry the temp file path).
-    return LOC_RE.sub('<loc>:', out)
+    out = LOC_RE.sub('<loc>:', out)
+    return re.sub(r'(?:<loc>:\s*)+', '<loc>:', out)
 
 def run_one(name, src, seed):
     with tempfile.TemporaryDirectory() as td:

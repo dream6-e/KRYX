@@ -10,7 +10,7 @@
 //! libraries as plain function-valued fields -- leaving only
 //! `local R = ...` outside, builds the numeric-slot state table
 //! installs and the fragment chain, and emits the opcode dispatch as a
-//! binary-search tree over wire ids (vm.lua §6 idiom) driven by per-op
+//! binary-search tree over sparse wire ids (vm.lua §6 idiom; 42 real ops plus decoy fragment leaves drawn from 1..=152) driven by per-op
 //! descriptors -- no `%%TOKEN%%` substitution over a fixed text. Tree
 //! node conditions all use the vm.lua memo idiom
 //! `<OP>(<core> and <P> or <Q>,<K>) <CMP> <C> and <D>`, where
@@ -51,8 +51,18 @@
 //! method fragments threaded through one numeric-keyed state table
 //! (state slots hold cursor/counters, library calls go through shell
 //! fields on `c` -- bit32 through its two-level numeric subtable
-//! field), self named `c`. Deviations kept honest: no pcall-wrapped dispatch, no error
-//! re-formatting, no dead slots/captures our code does not use.
+//! field), self named `c`. The dispatch loop mirrors vm.lua's exit
+//! protocol: a pcall-wrapped `repeat ... until false` body whose
+//! leaves return sentinel tuples interpreted afterwards (unpack
+//! returns; native-function tail calls are real tail calls,
+//! VM-to-VM tail calls restart the frame loop because Luau has
+//! no proper tail calls, and caught errors are re-raised at
+//! level 0 without vm.lua's LuaVM:: prefix reformat -- the
+//! Medium sample's own error mapper expects unprefixed messages).
+//! Deviations kept honest: helper bodies are not fragment-
+//! flattened, library functions are not installed into numeric
+//! state slots by decoded name, and no big-key memo junk is
+//! emitted; no dead slots/captures our code does not use.
 
 use std::collections::BTreeMap;
 
@@ -113,6 +123,8 @@ const LIB_GLOBAL: &[(&str, &str)] = &[
     ("setfenv", "setfenv"),
     ("getfenv", "getfenv"),
     ("setmetatable", "setmetatable"),
+    ("pairs", "pairs"),
+    ("pcall", "pcall"),
 ];
 
 fn draw_distinct(st: &mut u32, used: &mut Vec<u32>, lo: u32, span: u32) -> u32 {
@@ -126,6 +138,15 @@ fn draw_distinct(st: &mut u32, used: &mut Vec<u32>, lo: u32, span: u32) -> u32 {
     }
 }
 
+
+/// One dispatch-tree leaf: a real semantic op handler, or a decoy
+/// fragment leaf (index into the layout's decoy wire draws) that
+/// the compiler never emits (vm.lua §6 form).
+#[derive(Clone, Copy)]
+enum LeafKind {
+    Real(Op),
+    Decoy(u32),
+}
 
 /// Per-build runtime source generator.
 struct Gen<'a> {
@@ -150,6 +171,11 @@ struct Gen<'a> {
     y_cur: u32,
     wrap_calls: u32,
     wrap_y: u32,
+    /// Total wrapped dispatch conditions (internal nodes + leaves,
+    /// decoys included) and the forced `y`-reference quota target
+    /// (>= 60% of them) for this build's tree shape.
+    wrap_total: u32,
+    wrap_y_target: u32,
     fields: Vec<String>,
 }
 
@@ -162,6 +188,8 @@ impl<'a> Gen<'a> {
                 ^ layout.num_seed.rotate_left(5)
                 ^ layout.mask_seed.wrapping_mul(2654435761))
                 % 90000;
+        let wrap_total = (2 * (ALL.len() + layout.decoy_wires.len()) - 1) as u32;
+        let wrap_y_target = (wrap_total * 60 + 99) / 100;
         let mut g = Gen {
             bit32_outer: 0,
             bit32_inner: BTreeMap::new(),
@@ -186,6 +214,8 @@ impl<'a> Gen<'a> {
             y_cur: y_init,
             wrap_calls: 0,
             wrap_y: 0,
+            wrap_total,
+            wrap_y_target,
             fields: Vec::new(),
         };
         // bit32 two-level table indices, drawn per build.
@@ -504,15 +534,15 @@ impl<'a> Gen<'a> {
             }
             2 => {
                 let (s, ts) = self.pick_scaled(thr);
-                format!("OP[pc - 1] * {s} < {ts}")
+                format!("OP[pc] * {s} < {ts}")
             }
             3 => {
                 let (s, ts) = self.pick_scaled(thr - 1);
-                format!("OP[pc - 1] * {s} <= {ts}")
+                format!("OP[pc] * {s} <= {ts}")
             }
             _ => {
                 let (s, ts) = self.pick_scaled(thr);
-                format!("{ts} > OP[pc - 1] * {s}")
+                format!("{ts} > OP[pc] * {s}")
             }
         }
     }
@@ -532,7 +562,7 @@ impl<'a> Gen<'a> {
             }
             1 => {
                 let (s, ws) = self.pick_scaled(w);
-                format!("OP[pc - 1] * {s} <= {ws} and OP[pc - 1] * {s} >= {ws}")
+                format!("OP[pc] * {s} <= {ws} and OP[pc] * {s} >= {ws}")
             }
             2 => {
                 let (s, ws) = self.pick_scaled(w);
@@ -540,7 +570,7 @@ impl<'a> Gen<'a> {
             }
             _ => {
                 let (s, ws) = self.pick_scaled(w);
-                format!("{ws} >= OP[pc - 1] * {s} and {ws} <= OP[pc - 1] * {s}")
+                format!("{ws} >= OP[pc] * {s} and {ws} <= OP[pc] * {s}")
             }
         }
     }
@@ -597,6 +627,34 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Decoy dispatch leaf (vm.lua §6 form): a bounded numeric-for
+    /// junk fragment whose body fires only when the counter hits
+    /// the chosen residue, stirring a scratch local through one
+    /// bit32 call. The compiler never emits decoy wire ids, and
+    /// the fragment perturbs no VM state.
+    fn decoy_leaf(&self, idx: u32) -> String {
+        let mut st = idx.wrapping_mul(2654435761) ^ 0x2545_F491;
+        let draw = |st: &mut u32| -> u32 {
+            *st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+            *st >> 16
+        };
+        let a = 10 + draw(&mut st) % 80;
+        let step = 1 + draw(&mut st) % 50;
+        let trips = 2 + draw(&mut st) % 5;
+        let b = a + step * trips;
+        let hit = a + step * (draw(&mut st) % (trips + 1));
+        let k = 10000 + draw(&mut st) % 90000;
+        let c = 10000 + draw(&mut st) % 90000;
+        const OPS: &[&str] = &[
+            "bxor", "band", "bor", "lshift", "rshift", "lrotate", "rrotate",
+        ];
+        let op = OPS[(draw(&mut st) as usize) % OPS.len()];
+        let bx = self.cond_lib(op);
+        format!(
+            "for r = {a}, {b}, {step} do\nif r >= {hit} and r <= {hit} then\nr = {bx}(r + {c}, {k})\nend\nend"
+        )
+    }
+
     /// Constant-watermark opaque operand spliced into the
     /// selector's or-chain as an always-false middle operand
     /// (`... or k<k and k or Q`): the self-comparison is always
@@ -631,9 +689,9 @@ impl<'a> Gen<'a> {
         // conditions (41 internal + 42 leaves) reference `y` in
         // every build.
         self.wrap_calls += 1;
-        let use_y = if self.wrap_calls <= 83
-            && self.wrap_y < 50
-            && (50 - self.wrap_y) >= (83 - self.wrap_calls + 1)
+        let use_y = if self.wrap_calls <= self.wrap_total
+            && self.wrap_y < self.wrap_y_target
+            && (self.wrap_y_target - self.wrap_y) >= (self.wrap_total - self.wrap_calls + 1)
         {
             true
         } else {
@@ -1075,173 +1133,173 @@ return rootClosure"##,
     }
 
     fn emit_run(&mut self) {
-        const RK_B: &str = "local bv = b\nif bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end\n";
-        const RK_D: &str = "local cv = d\nif cv < 0 then cv = consts[-cv] else cv = regs[cv + 1] end\n";
-        // Leaf bodies per semantic op (operand variables g/b/d; the
-        // third operand is `d` because `c` is the self parameter).
-        let leaf = |gen: &Gen, op: Op| -> String {
-            match op {
-                Op::LoadK | Op::Move => gen.subst(
-                    r##"if b < 0 then
-  regs[g + 1] = consts[-b]
-else
-  regs[g + 1] = regs[b + 1]
-end"##,
-                ),
-                Op::GetCell => gen.subst(
-                    r##"local cell = cells[b + 1]
+        const RK_B: &str =
+            "local bv = B[pc]\nif bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end\n";
+        const RK_D: &str =
+            "local cv = C[pc]\nif cv < 0 then cv = consts[-cv] else cv = regs[cv + 1] end\n";
+        // Leaf bodies per semantic op: operands are read directly
+        // from the SoA columns at `pc` (A/B/C), RK operands resolved
+        // into bv/cv by the RK_B/RK_D snippets, mirroring vm.lua's
+        // per-leaf column reads. Return/TailCall leaves leave the
+        // pcall'd dispatch body with sentinel tuples interpreted
+        // after the pcall (see the run tail).
+        let leaf = |gen: &Gen, kind: &LeafKind| -> String {
+            match kind {
+                LeafKind::Decoy(idx) => gen.decoy_leaf(*idx),
+                LeafKind::Real(op) => match op {
+                    Op::LoadK | Op::Move => format!("{RK_B}regs[A[pc] + 1] = bv"),
+                    Op::GetCell => gen.subst(
+                        r##"local cell = cells[B[pc] + 1]
 if cell then
-  regs[g + 1] = cell[1]
+  regs[A[pc] + 1] = cell[1]
 else
-  regs[g + 1] = nil
+  regs[A[pc] + 1] = nil
 end"##,
-                ),
-                Op::SetCell => gen.subst(
-                    r##"local cell = cells[g + 1]
+                    ),
+                    Op::SetCell => gen.subst(
+                        r##"local cell = cells[A[pc] + 1]
 if not cell then
   cell = {}
-  cells[g + 1] = cell
+  cells[A[pc] + 1] = cell
 end
-cell[1] = regs[b + 1]"##,
-                ),
-                Op::GetUp => gen.subst(
-                    r##"local cell = upvals[b + 1]
+cell[1] = regs[B[pc] + 1]"##,
+                    ),
+                    Op::GetUp => gen.subst(
+                        r##"local cell = upvals[B[pc] + 1]
 if cell then
-  regs[g + 1] = cell[1]
+  regs[A[pc] + 1] = cell[1]
 else
-  regs[g + 1] = nil
+  regs[A[pc] + 1] = nil
 end"##,
-                ),
-                Op::SetUp => gen.subst(r##"upvals[g + 1][1] = regs[b + 1]"##),
-                Op::Call => gen.subst(
-                    r##"local f = regs[g + 1]
-local nargs = b
+                    ),
+                    Op::SetUp => gen.subst(r##"upvals[A[pc] + 1][1] = regs[B[pc] + 1]"##),
+                    Op::Call => gen.subst(
+                        r##"local f = regs[A[pc] + 1]
+local nargs = B[pc]
 if nargs < 0 then
-  nargs = top0 - (g + 1)
+  nargs = top0 - (A[pc] + 1)
 end
-local res = @C:pack@(f(@S:unpack@(regs, g + 2, g + 1 + nargs)))
-if d < 0 then
+local res = @C:pack@(f(@S:unpack@(regs, A[pc] + 2, A[pc] + 1 + nargs)))
+local dn = C[pc]
+if dn < 0 then
   for i = 1, res@K:n@ do
-    regs[g + i] = res[i]
+    regs[A[pc] + i] = res[i]
   end
-  top0 = g + res@K:n@
+  top0 = A[pc] + res@K:n@
 else
-  for i = 1, d do
-    regs[g + i] = res[i]
+  for i = 1, dn do
+    regs[A[pc] + i] = res[i]
   end
-  top0 = g + d
+  top0 = A[pc] + dn
 end"##,
-                ),
-                Op::Return => gen.subst(
-                    r##"local nret = b
+                    ),
+                    Op::Return => gen.subst(
+                        r##"local nret = B[pc]
 if nret < 0 then
-  nret = top0 - g
+  nret = top0 - A[pc]
+end
+for ci, cell in @S:pairs@(cells) do
+  cell[2] = regs[ci]
+  cell[3] = 2
 end
 if nret <= 0 then
-  return
+  return false
 end
-return @S:unpack@(regs, g + 1, g + nret)"##,
-                ),
-                Op::TailCall => gen.subst(
-                    r##"local f = regs[g + 1]
-local nargs = b
+return false, A[pc] + 1, A[pc] + nret"##,
+                    ),
+                    Op::TailCall => gen.subst(
+                        r##"local nargs = B[pc]
 if nargs < 0 then
-  nargs = top0 - (g + 1)
+  nargs = top0 - (A[pc] + 1)
 end
-local info = @S:compiled@[f]
-if info then
-  local np = { @K:n@ = nargs }
-  for i = 1, nargs do
-    np[i] = regs[g + 1 + i]
-  end
-  tailReq = {
-    @K:proto@ = info@K:proto@,
-    @K:upvals@ = info@K:upvals@,
-    @K:fenv@ = (@S:getfenv@ and @S:getfenv@(f)) or @S:env0@,
-    @K:pack@ = np,
-  }
-  stop = true
-else
-  return f(@S:unpack@(regs, g + 2, g + 1 + nargs))
+for ci, cell in @S:pairs@(cells) do
+  cell[2] = regs[ci]
+  cell[3] = 2
+end
+top0 = A[pc] + 1 + nargs
+if nargs == 0 then
+  return true, A[pc] + 1, 1
+end
+return true, A[pc] + 1, 2"##,
+                    ),
+                    Op::Jmp => gen.subst(r##"pc = A[pc]"##),
+                    Op::JFalse => format!("{RK_B}if not bv then\n  pc = A[pc]\nend"),
+                    Op::JTrue => format!("{RK_B}if bv then\n  pc = A[pc]\nend"),
+                    Op::GetTable => format!("{RK_B}{RK_D}regs[A[pc] + 1] = bv[cv]"),
+                    Op::SetTable => format!("{RK_B}{RK_D}regs[A[pc] + 1][bv] = cv"),
+                    Op::Add
+                    | Op::Sub
+                    | Op::Mul
+                    | Op::Div
+                    | Op::IDiv
+                    | Op::Mod
+                    | Op::Pow
+                    | Op::Concat
+                    | Op::Eq
+                    | Op::Ne
+                    | Op::Lt
+                    | Op::Le
+                    | Op::Gt
+                    | Op::Ge => {
+                        let sym = match op {
+                            Op::Add => "+",
+                            Op::Sub => "-",
+                            Op::Mul => "*",
+                            Op::Div => "/",
+                            Op::IDiv => "//",
+                            Op::Mod => "%",
+                            Op::Pow => "^",
+                            Op::Concat => "..",
+                            Op::Eq => "==",
+                            Op::Ne => "~=",
+                            Op::Lt => "<",
+                            Op::Le => "<=",
+                            Op::Gt => ">",
+                            _ => ">=",
+                        };
+                        format!("{RK_B}{RK_D}regs[A[pc] + 1] = bv {sym} cv")
+                    }
+                    Op::LoadNil => gen.subst(
+                        r##"for i = 1, B[pc] do
+  regs[A[pc] + i] = nil
 end"##,
-                ),
-                Op::Jmp => gen.subst(r##"pc = g + 1"##),
-                Op::JFalse => format!("{RK_B}if not bv then\n  pc = g + 1\nend"),
-                Op::JTrue => format!("{RK_B}if bv then\n  pc = g + 1\nend"),
-                Op::GetTable => format!("{RK_B}{RK_D}regs[g + 1] = bv[cv]"),
-                Op::SetTable => format!("{RK_B}{RK_D}regs[g + 1][bv] = cv"),
-                Op::Add
-                | Op::Sub
-                | Op::Mul
-                | Op::Div
-                | Op::IDiv
-                | Op::Mod
-                | Op::Pow
-                | Op::Concat
-                | Op::Eq
-                | Op::Ne
-                | Op::Lt
-                | Op::Le
-                | Op::Gt
-                | Op::Ge => {
-                    let sym = match op {
-                        Op::Add => "+",
-                        Op::Sub => "-",
-                        Op::Mul => "*",
-                        Op::Div => "/",
-                        Op::IDiv => "//",
-                        Op::Mod => "%",
-                        Op::Pow => "^",
-                        Op::Concat => "..",
-                        Op::Eq => "==",
-                        Op::Ne => "~=",
-                        Op::Lt => "<",
-                        Op::Le => "<=",
-                        Op::Gt => ">",
-                        _ => ">=",
-                    };
-                    format!("{RK_B}{RK_D}regs[g + 1] = bv {sym} cv")
-                }
-                Op::LoadNil => gen.subst(
-                    r##"for i = 1, b do
-  regs[g + i] = nil
-end"##,
-                ),
-                Op::LoadBool => gen.subst(r##"regs[g + 1] = b ~= 0"##),
-                Op::Neg => format!("{RK_B}regs[g + 1] = -bv"),
-                Op::Not => format!("{RK_B}regs[g + 1] = not bv"),
-                Op::Len => format!("{RK_B}regs[g + 1] = #bv"),
-                Op::Vararg => gen.subst(
-                    r##"local cnt = b
+                    ),
+                    Op::LoadBool => gen.subst(r##"regs[A[pc] + 1] = B[pc] ~= 0"##),
+                    Op::Neg => format!("{RK_B}regs[A[pc] + 1] = -bv"),
+                    Op::Not => format!("{RK_B}regs[A[pc] + 1] = not bv"),
+                    Op::Len => format!("{RK_B}regs[A[pc] + 1] = #bv"),
+                    Op::Vararg => gen.subst(
+                        r##"local cnt = B[pc]
 if cnt < 0 then
   cnt = va@K:n@
 end
 for i = 1, cnt do
-  regs[g + i] = va[i]
+  regs[A[pc] + i] = va[i]
 end
-top0 = g + cnt"##,
-                ),
-                Op::Table => gen.subst(
-                    r##"if b > 0 then
-  regs[g + 1] = @S:tcreate@(b)
+top0 = A[pc] + cnt"##,
+                    ),
+                    Op::Table => gen.subst(
+                        r##"if B[pc] > 0 then
+  regs[A[pc] + 1] = @S:tcreate@(B[pc])
 else
-  regs[g + 1] = {}
+  regs[A[pc] + 1] = {}
 end"##,
-                ),
-                Op::SetList => gen.subst(
-                    r##"local t = regs[g + 1]
-local cnt = top0 - b
+                    ),
+                    Op::SetList => gen.subst(
+                        r##"local t = regs[A[pc] + 1]
+local cnt = top0 - B[pc]
 for i = 1, cnt do
-  t[d + i - 1] = regs[b + i]
+  t[C[pc] + i - 1] = regs[B[pc] + i]
 end"##,
-                ),
-                Op::Cell => gen.subst(r##"cells[g + 1] = {}"##),
-                Op::Closure => gen.subst(
-                    r##"local child = children[b + 1]
-local ups = @S:tcreate@(d)
-for i = 1, d do
-  local dop = OP[pc + i - 1]
-  local dg = A[pc + i - 1]
+                    ),
+                    Op::Cell => gen.subst(r##"cells[A[pc] + 1] = {}"##),
+                    Op::Closure => gen.subst(
+                        r##"local dst = A[pc]
+local child = children[B[pc] + 1]
+local ups = @S:tcreate@(C[pc])
+for i = 1, C[pc] do
+  local dop = OP[pc + i]
+  local dg = A[pc + i]
   if dop == @WF:UPVALLOCAL@ then
     local cell = cells[dg + 1]
     if not cell then
@@ -1253,7 +1311,7 @@ for i = 1, d do
     ups[i] = upvals[dg + 1]
   end
 end
-pc = pc + d
+pc = pc + C[pc]
 local clos
 clos = function(...)
   return @C:run@(child, ups, (@S:getfenv@ and @S:getfenv@(clos)) or @S:env0@, ...)
@@ -1262,11 +1320,12 @@ if @S:setfenv@ then
   @S:setfenv@(clos, fenv)
 end
 @S:compiled@[clos] = { @K:proto@ = child, @K:upvals@ = ups }
-regs[g + 1] = clos"##,
-                ),
-                Op::GetGlobal => format!("{RK_B}regs[g + 1] = fenv[bv]"),
-                Op::SetGlobal => format!("{RK_B}fenv[bv] = regs[g + 1]"),
-                Op::UpvalLocal | Op::UpvalUp => gen.subst("@ERR@"),
+regs[dst + 1] = clos"##,
+                    ),
+                    Op::GetGlobal => format!("{RK_B}regs[A[pc] + 1] = fenv[bv]"),
+                    Op::SetGlobal => format!("{RK_B}fenv[bv] = regs[A[pc] + 1]"),
+                    Op::UpvalLocal | Op::UpvalUp => gen.subst("@ERR@"),
+                },
             }
         };
 
@@ -1278,16 +1337,16 @@ regs[g + 1] = clos"##,
         // and <D>`, core forms and all constants drawn per node.
         fn emit_tree(
             gen: &mut Gen,
-            ops: &[(u32, Op)],
-            leaf: &dyn Fn(&Gen, Op) -> String,
+            ops: &[(u32, LeafKind)],
+            leaf: &dyn Fn(&Gen, &LeafKind) -> String,
             out: &mut String,
         ) {
             if ops.len() == 1 {
-                let (w, op) = ops[0];
-                let cond = gen.leaf_cond_eq(w);
+                let (w, kind) = &ops[0];
+                let cond = gen.leaf_cond_eq(*w);
                 let y_next = gen.five_digit();
                 out.push_str(&format!("if {cond} then\ny = {y_next}\n"));
-                out.push_str(&leaf(gen, op));
+                out.push_str(&leaf(gen, kind));
                 out.push_str(&format!("\nelse\n{}\nend\n", gen.subst("@ERR@")));
             } else {
                 let mid = ops.len() / 2;
@@ -1306,72 +1365,99 @@ regs[g + 1] = clos"##,
             }
         }
 
-        let mut sorted: Vec<(u32, Op)> =
-            ALL.iter().map(|&op| (self.layout.wire_id(op), op)).collect();
-        sorted.sort_by_key(|&(w, _)| w);
+        let mut entries: Vec<(u32, LeafKind)> = ALL
+            .iter()
+            .map(|&op| (self.layout.wire_id(op), LeafKind::Real(op)))
+            .collect();
+        for (i, &w) in self.layout.decoy_wires.iter().enumerate() {
+            entries.push((w, LeafKind::Decoy(i as u32)));
+        }
+        entries.sort_by_key(|&(w, _)| w);
         let mut tree = String::new();
-        emit_tree(self, &sorted, &leaf, &mut tree);
+        emit_tree(self, &entries, &leaf, &mut tree);
 
         let head = self.subst(
             r##"local proto = startProto
 local upvals = startUpvals
 local argPack = @C:pack@(...)
 while true do
-  local meta = proto[@V:colMeta@]
-  local maxRegs = meta[1]
-  local params = meta[2]
-  local varargFlag = meta[3]
-  local instrCount = meta[4]
-  local regs = @S:tcreate@(maxRegs)
-  local cells = {}
-  local va = { @K:n@ = 0 }
-  for i = 1, params do
-    regs[i] = argPack[i]
-  end
-  if varargFlag then
-    local extra = argPack@K:n@ - params
-    if extra > 0 then
-      va@K:n@ = extra
-      for i = 1, extra do
-        va[i] = argPack[params + i]
-      end
+local meta = proto[@V:colMeta@]
+local maxRegs = meta[1]
+local params = meta[2]
+local varargFlag = meta[3]
+local instrCount = meta[4]
+local regs = @S:tcreate@(maxRegs)
+local cells = {}
+local va = { @K:n@ = 0 }
+for i = 1, params do
+  regs[i] = argPack[i]
+end
+if varargFlag then
+  local extra = argPack@K:n@ - params
+  if extra > 0 then
+    va@K:n@ = extra
+    for i = 1, extra do
+      va[i] = argPack[params + i]
     end
   end
-  local OP = proto[@V:colOp@]
-  local A = proto[@V:colA@]
-  local B = proto[@V:colB@]
-  local C = proto[@V:colC@]
-  local consts = proto[@V:colConsts@]
-  local children = proto[@V:colChildren@]
-  local top0 = 0
-  local tailReq = nil
-  local stop = false
-  local pc = 1
-  local y = @V:yInit@
-  local k = @V:kInit@
-  local bt = @S:bit32tab@
-  while not stop do
-    if pc > instrCount then
-      @ERR@
-    end
-    local op = OP[pc]
-    local g = A[pc]
-    local b = B[pc]
-    local d = C[pc]
-    pc = pc + 1
+end
+local OP = proto[@V:colOp@]
+local A = proto[@V:colA@]
+local B = proto[@V:colB@]
+local C = proto[@V:colC@]
+local consts = proto[@V:colConsts@]
+local children = proto[@V:colChildren@]
+local top0 = 0
+local pc = 1
+local y = @V:yInit@
+local k = @V:kInit@
+local bt = @S:bit32tab@
+local o, N, W, j = @S:pcall@(function()
+repeat
+if pc > instrCount then
+  @ERR@
+end
+local op = OP[pc]
 y = @V:yInit@
 "##,
         );
         let tail = self.subst(
-            r##"  end
-  if not tailReq then
+            r##"pc = pc + 1
+until false
+end)
+if o then
+  if N then
+    local info = @S:compiled@[regs[W]]
+    if info then
+      local np = { @K:n@ = top0 - W }
+      for i = W + 1, top0 do
+        np[i - W] = regs[i]
+      end
+      proto = info@K:proto@
+      upvals = info@K:upvals@
+      fenv = (@S:getfenv@ and @S:getfenv@(regs[W])) or @S:env0@
+      argPack = np
+    else
+      if j == 1 then
+        return regs[W]()
+      end
+      return regs[W](@S:unpack@(regs, W + 1, top0))
+    end
+  else
+    if W then
+      return @S:unpack@(regs, W, j)
+    end
     return
   end
-  proto = tailReq@K:proto@
-  upvals = tailReq@K:upvals@
-  fenv = tailReq@K:fenv@
-  argPack = tailReq@K:pack@
-end"##,
+else
+  for ci, cell in @S:pairs@(cells) do
+    cell[2] = regs[ci]
+    cell[3] = 2
+  end
+  @S:err@(N, 0)
+end
+end
+"##,
         );
         let body = format!("{head}{tree}{tail}");
         let v = format!("function(c, startProto, startUpvals, fenv, ...)\n{body}\nend");
