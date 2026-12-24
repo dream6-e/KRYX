@@ -384,6 +384,8 @@ pub struct Node {
     // set by the walker for blocks that are function bodies
     pub fn_block: bool,
     pub locked: bool,
+    // Emit every byte of this string as a three-digit decimal Lua escape.
+    pub force_decimal_escape: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -486,6 +488,7 @@ impl Ast {
             is_const,
             fn_block: false,
             locked: false,
+            force_decimal_escape: false,
         });
         (self.nodes.len() - 1) as NodeId
     }

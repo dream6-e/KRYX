@@ -817,7 +817,18 @@ impl Unparser {
             Kind::Number { value } => Ok(self.number(value)),
             Kind::Global { name } | Kind::AssignGlobal { name } => Ok(name),
             Kind::Var { sym } | Kind::AssignVar { sym } => Ok(ast.sym_name(sym).to_string()),
-            Kind::Str { value } => Ok(format!("\"{}\"", escape(&value))),
+            Kind::Str { value } => {
+                let encoded = if ast.node(id).force_decimal_escape {
+                    let mut out = String::new();
+                    for byte in &value {
+                        out.push_str(&format!("\\{:03}", byte));
+                    }
+                    out
+                } else {
+                    escape(&value)
+                };
+                Ok(format!("\"{}\"", encoded))
+            }
             Kind::Nil => Ok("nil".into()),
             Kind::Vararg => Ok("...".into()),
             Kind::Or { lhs, rhs } => {

@@ -11,7 +11,7 @@
 //                      setfenv(<t>[<k>], setmetatable(<e>, {__index = _G}))
 //                      return function(...) return <t>[<k>](...) end
 //                  end
-//              end}):a()({p = print, s = string, ...})(...)
+//              end}):a()({p = _G[<escaped name>], ...})(...)
 //
 // Reading the chain right to left: the table is asked for its `a` member
 // (a method call, so the table passes itself in as `<t>`), that returns a
@@ -20,19 +20,19 @@
 // called with the chunk's own `...`.
 //
 // Library globals the chunk only *reads* are rewritten to short 1-2 letter
-// aliases, and the environment table maps those aliases back to the real
-// function (`{p = print, s = string, ...}`), so the wrapped code never spells
-// out a library name. Globals the chunk *writes* (plain assignments, `function
-// f() end`, `class X`) keep their own names and are left out of the table, so
-// they keep behaving like ordinary globals inside the chunk.
+// aliases, and the environment table maps those aliases back to `_G` lookups
+// whose names are encoded as decimal escapes. The alias table never spells
+// library names such as `print` or `string` in plain text. Globals the chunk
+// *writes* (plain assignments, `function f() end`, `class X`) keep their own
+// names and are left out of the table, so they keep behaving like ordinary
+// globals inside the chunk.
 //
-// `__index = _G` is the safety net: the VM resolves some names straight out of
-// its bytecode data, never through the AST, and those still have to find
-// `string` / `pcall` / ... in the real global table. No `__newindex`: the
-// environment table is the chunk's own global table, exactly like any other
-// `setfenv` sandbox -- the compiled (Cff/VM) presets already write into it with
-// `rawset` and would ignore a `__newindex` anyway, and Luau's `_G` is read-only
-// so pointing `__newindex` at it would blow up there.
+// `__index = _G` remains the safety net for globals not present in the alias
+// table, including names the VM resolves straight out of bytecode data. No
+// `__newindex`: the environment table is the chunk's own global table, exactly
+// like any other `setfenv` sandbox -- the compiled (Cff/VM) presets already
+// write into it with `rawset` and would ignore a `__newindex` anyway, and
+// Luau's `_G` is read-only so pointing `__newindex` at it would blow up there.
 //
 // `<k>`, `<t>` and `<e>` are generated locals and get renamed like everything
 // else.
@@ -227,6 +227,14 @@ fn shorten_globals(
     map
 }
 
+fn escaped_global_lookup(ast: &mut Ast, name: &str) -> NodeId {
+    let key = ast.str_expr(name);
+    ast.node_mut(key).force_decimal_escape = true;
+    ast.node_mut(key).locked = true; // Keep later string transforms away from this lookup key.
+    let global = ast.global("_G");
+    ast.index_bracket(global, key)
+}
+
 impl Step for WrapInFunction {
     fn name(&self) -> &'static str {
         "Wrap in Function"
@@ -353,7 +361,7 @@ impl Step for WrapInFunction {
                 value: helper,
             });
 
-            // ({[<k>] = ..., a = ...}):a()({<alias> = <library>})(...)
+            // ({[<k>] = ..., a = ...}):a()({<alias> = _G[<escaped name>]})(...)
             let table = ast.add(Kind::Table {
                 entries: vec![code_entry, helper_entry],
             });
@@ -367,7 +375,7 @@ impl Step for WrapInFunction {
             for name in &use_info.read {
                 if let Some(alias) = aliases.get(name.as_str()) {
                     let k = ast.str_expr(alias);
-                    let v = ast.global(name);
+                    let v = escaped_global_lookup(ast, name);
                     env_entries.push(ast.add(Kind::KeyedEntry { key: k, value: v }));
                 }
             }
@@ -388,5 +396,50 @@ impl Step for WrapInFunction {
             ast.env_wrapped = true;
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lex::LuaVersion;
+    use crate::unparse::Unparser;
+
+    #[test]
+    fn library_global_lookup_emits_decimal_escaped_name() {
+        let mut ast = Ast::new();
+        let lookup = escaped_global_lookup(&mut ast, "print");
+        let ret = ast.add(Kind::Return { args: vec![lookup] });
+        let body = ast.block(vec![ret]);
+        ast.top(body);
+
+        let mut unparser = Unparser::new(LuaVersion::Lua51, false, false, false);
+        let (source, _) = unparser.unparse(&mut ast, &mut Rng::new(1)).unwrap();
+        assert!(source.contains("_G[\"\\112\\114\\105\\110\\116\"]"));
+        assert!(!source.contains("_G[\"print\"]"));
+    }
+
+    #[test]
+    fn wrapper_does_not_emit_plaintext_library_values() {
+        let (mut ast, _) = crate::parse_str(b"print(\"ok\")", LuaVersion::Lua51).unwrap();
+        let spec = StepSpec {
+            name: "WrapInFunction".into(),
+            settings: Vec::new(),
+        };
+        let mut step = WrapInFunction::new(&spec).unwrap();
+        let cfg = crate::pipeline::Config::default();
+        let mut rng = Rng::new(2);
+        let mut ctx = StepCtx {
+            cfg: &cfg,
+            rng: &mut rng,
+            added: Vec::new(),
+        };
+        step.apply(&mut ast, &mut ctx).unwrap();
+        drop(ctx);
+
+        let mut unparser = Unparser::new(LuaVersion::Lua51, false, false, false);
+        let (source, _) = unparser.unparse(&mut ast, &mut rng).unwrap();
+        assert!(source.contains("_G[\"\\112\\114\\105\\110\\116\"]"));
+        assert!(!source.contains("print"));
     }
 }
