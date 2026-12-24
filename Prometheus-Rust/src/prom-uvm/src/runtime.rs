@@ -75,6 +75,9 @@ const KEYS: &[&str] = &[
     "compiled", "mod32", "lcg", "mix", "lcg28", "xstep", "bswap",
     "wrk", "decStr", "decWords", "pack", "decode", "hdr", "consts", "instrs", "invj", "childs",
     "run", "S", "o", "a", "entry",
+    "boom", "boom2", "boom3", "xsA", "bshi", "bslo", "wkr", "dstep",
+    "wstep", "prota", "hcnt", "hlim", "ctag", "cNil", "cBool", "cInt",
+    "cFloat", "cStr", "irow", "jperm", "jinv", "o2",
 ];
 
 fn lcg32(mut s: u32) -> u32 {
@@ -176,6 +179,7 @@ struct Gen<'a> {
     wrap_total: u32,
     wrap_y_target: u32,
     fields: Vec<String>,
+    err_rr: std::cell::Cell<u32>,
 }
 
 impl<'a> Gen<'a> {
@@ -215,6 +219,7 @@ impl<'a> Gen<'a> {
             wrap_total,
             wrap_y_target,
             fields: Vec::new(),
+            err_rr: std::cell::Cell::new(0),
         };
         // bit32 two-level table indices, drawn per build.
         let mut st = layout.str_seed ^ layout.num_seed.rotate_left(5) ^ 0x51AB_3F9D;
@@ -349,7 +354,8 @@ impl<'a> Gen<'a> {
     }
 
     /// Expand `@F:key@` (slot), `@S:key@` (`c[n]`), `@C:key@`
-    /// (`c[n]`), `@V:key@` (layout number), `@W:OP@` / `@WF:OP@` (wire
+    /// (`c[n](c, ...)`), `@ERR@` (rotating boom-chain call
+    /// `c[n](c, 0)`), `@V:key@` (layout number), `@W:OP@` / `@WF:OP@` (wire
     /// id, plain / `.0` float), `@K:key@` (`[<n>]` numeric record key),
     /// `@ERR@` (`c.<error>("", 0)`).
     fn subst(&self, tpl: &str) -> String {
@@ -364,7 +370,14 @@ impl<'a> Gen<'a> {
                 .unwrap_or_else(|| panic!("unterminated marker in generated template"));
             let tok = &after[..end];
             if tok == "ERR" {
-                out.push_str(&format!("{}(\"\", 0)", self.lib_ref("err")));
+                // Validation failures never call error() at the
+                // site: they route through the boom fragment chain
+                // (rotating entry points, one hop each), so the
+                // shell carries a single literal error call.
+                let n = self.err_rr.get();
+                self.err_rr.set(n + 1);
+                let key = ["boom", "boom2", "boom3"][(n % 3) as usize];
+                out.push_str(&format!("c{}(c, 0)", self.field(key)));
             } else {
                 let (kind, key) = tok
                     .split_once(':')
@@ -808,21 +821,43 @@ impl<'a> Gen<'a> {
             r##"return (772109 * x + 99839573) % 268435456"##,
         );
         self.frag(
-            "xstep",
+            "xsA",
             ", l",
             r##"l = @S:band@(@S:bxor@(l, @S:lshift@(l, 13)), 536870911)
 l = @S:bxor@(l, @S:rshift@(l, 13))
-l = @S:band@(@S:bxor@(l, @S:lshift@(l, 14)), 536870911)
 return l"##,
+        );
+        self.frag(
+            "xstep",
+            ", l",
+            r##"l = @C:xsA@(l)
+return @S:band@(@S:bxor@(l, @S:lshift@(l, 14)), 536870911)"##,
+        );
+        self.frag(
+            "bshi",
+            ", x",
+            r##"return @S:bor@(@S:lshift@(@S:band@(x, 255), 24), @S:lshift@(@S:band@(x, 65280), 8))"##,
+        );
+        self.frag(
+            "bslo",
+            ", x",
+            r##"return @S:bor@(@S:rshift@(@S:band@(x, 16711680), 8), @S:rshift@(x, 24))"##,
         );
         self.frag(
             "bswap",
             ", x",
-            r##"return @S:bor@(
-  @S:lshift@(@S:band@(x, 255), 24),
-  @S:bor@(
-    @S:lshift@(@S:band@(x, 65280), 8),
-    @S:bor@(@S:rshift@(@S:band@(x, 16711680), 8), @S:rshift@(x, 24))))"##,
+            r##"return @S:bor@(@C:bshi@(x), @C:bslo@(x))"##,
+        );
+        self.frag(
+            "wkr",
+            ", rk1, rk2, adk, r, s",
+            r##"s = @C:lcg@(s)
+rk1[r] = @S:bxor@(s, @S:lrotate@(s, 11))
+s = @C:lcg@(s)
+rk2[r] = @S:bxor@(s, @S:rrotate@(s, 7))
+s = @C:lcg@(s)
+adk[r] = s
+return s"##,
         );
         self.frag(
             "wrk",
@@ -830,14 +865,26 @@ return l"##,
             r##"local rk1, rk2, adk = @S:tcreate@(rounds), @S:tcreate@(rounds), @S:tcreate@(rounds)
 local s = seed
 for r = 1, rounds do
-  s = @C:lcg@(s)
-  rk1[r] = @S:bxor@(s, @S:lrotate@(s, 11))
-  s = @C:lcg@(s)
-  rk2[r] = @S:bxor@(s, @S:rrotate@(s, 7))
-  s = @C:lcg@(s)
-  adk[r] = s
+  s = @C:wkr@(rk1, rk2, adk, r, s)
 end
 return rk1, rk2, adk"##,
+        );
+        self.frag(
+            "dstep",
+            ", buf, i, r, rk1, rk2, adk",
+            r##"local chain = rk1[r]
+if i > 1 then
+  chain = @S:bu32@(buf, (i - 2) * 4)
+end
+local x = @S:bxor@(@S:bu32@(buf, (i - 1) * 4), rk2[r])
+x = (x - adk[r]) % @S:mod32@
+if r % 2 == 0 then
+  x = @C:bswap@(x)
+end
+local rot = ((r - 1) * 7 + (i - 1) * 5 + 3) % 31 + 1
+x = @S:rrotate@(x, rot)
+x = @S:bxor@(x, chain)
+@S:bw32@(buf, (i - 1) * 4, x)"##,
         );
         self.frag(
             "decStr",
@@ -847,22 +894,27 @@ local nw = #raw / 4
 local rk1, rk2, adk = @C:wrk@(seed, 6)
 for r = 6, 1, -1 do
   for i = nw, 1, -1 do
-    local chain = rk1[r]
-    if i > 1 then
-      chain = @S:bu32@(buf, (i - 2) * 4)
-    end
-    local x = @S:bxor@(@S:bu32@(buf, (i - 1) * 4), rk2[r])
-    x = (x - adk[r]) % @S:mod32@
-    if r % 2 == 0 then
-      x = @C:bswap@(x)
-    end
-    local rot = ((r - 1) * 7 + (i - 1) * 5 + 3) % 31 + 1
-    x = @S:rrotate@(x, rot)
-    x = @S:bxor@(x, chain)
-    @S:bw32@(buf, (i - 1) * 4, x)
+    @C:dstep@(buf, i, r, rk1, rk2, adk)
   end
 end
 return @S:bstr@(buf, 0, origLen)"##,
+        );
+        self.frag(
+            "wstep",
+            ", words, i, r, rk1, rk2, adk, ra, rb, rc",
+            r##"local r0 = r - 1
+local chain = rk1[r]
+if i > 1 then
+  chain = words[i - 1]
+end
+local x = @S:bxor@(words[i], rk2[r])
+x = (x - adk[r]) % @S:mod32@
+if r0 % 2 == 1 then
+  x = @C:bswap@(x)
+end
+local rot = ((r0 * ra + (i - 1) * rb + rc) % 31) + 1
+x = @S:rrotate@(x, rot)
+words[i] = @S:bxor@(x, chain)"##,
         );
         self.frag(
             "decWords",
@@ -870,20 +922,8 @@ return @S:bstr@(buf, 0, origLen)"##,
             r##"local rk1, rk2, adk = @C:wrk@(seed, rounds)
 local n = #words
 for r = rounds, 1, -1 do
-  local r0 = r - 1
   for i = n, 1, -1 do
-    local chain = rk1[r]
-    if i > 1 then
-      chain = words[i - 1]
-    end
-    local x = @S:bxor@(words[i], rk2[r])
-    x = (x - adk[r]) % @S:mod32@
-    if r0 % 2 == 1 then
-      x = @C:bswap@(x)
-    end
-    local rot = ((r0 * ra + (i - 1) * rb + rc) % 31) + 1
-    x = @S:rrotate@(x, rot)
-    words[i] = @S:bxor@(x, chain)
+    @C:wstep@(words, i, r, rk1, rk2, adk, ra, rb, rc)
   end
 end"##,
         );
@@ -892,9 +932,37 @@ end"##,
             ", ...",
             r##"return { @K:n@ = @S:sel@("#", ...), ... }"##,
         );
+        self.frag(
+            "boom",
+            "",
+            r##"return @C:boom2@(0)"##,
+        );
+        self.frag(
+            "boom2",
+            "",
+            r##"return @C:boom3@(0)"##,
+        );
+        self.frag(
+            "boom3",
+            "",
+            r##"return @S:err@("", 0)"##,
+        );
     }
 
     fn emit_decode_fragments(&mut self) {
+        self.frag(
+            "prota",
+            ", opCol, aCol, bCol, cCol, consts, children, maxRegs, params, vararg, instrCount",
+            r##"local p = {}
+p[@V:colOp@] = opCol
+p[@V:colA@] = aCol
+p[@V:colB@] = bCol
+p[@V:colC@] = cCol
+p[@V:colConsts@] = consts
+p[@V:colChildren@] = children
+p[@V:colMeta@] = { maxRegs, params, vararg, instrCount }
+return p"##,
+        );
         self.frag(
             "decode",
             ", H, depth",
@@ -908,18 +976,10 @@ end
 local opCol, aCol, bCol, cCol, consts = H[25], H[26], H[33], H[34], H[24]
 local maxRegs, params, vararg, instrCount = H[21], H[22], H[23], H[20]
 local children = @C:childs@(H, depth)
-local p = {}
-p[@V:colOp@] = opCol
-p[@V:colA@] = aCol
-p[@V:colB@] = bCol
-p[@V:colC@] = cCol
-p[@V:colConsts@] = consts
-p[@V:colChildren@] = children
-p[@V:colMeta@] = { maxRegs, params, vararg, instrCount }
-return p"##,
+return @C:prota@(opCol, aCol, bCol, cCol, consts, children, maxRegs, params, vararg, instrCount)"##,
         );
         self.frag(
-            "hdr",
+            "hcnt",
             ", H",
             r##"local myIdx = H[11]
 H[11] = myIdx + 1
@@ -932,8 +992,12 @@ H[20] = @S:bu32@(R, H[9]) - @V:offInstr@
 H[9] = H[9] + 4
 if H[18] < 0 or H[19] < 0 or H[20] < 0 or H[19] > H[12] or H[20] > H[12] then
   @ERR@
-end
-local maxRegs = @S:bu32@(R, H[9])
+end"##,
+        );
+        self.frag(
+            "hlim",
+            ", H",
+            r##"local maxRegs = @S:bu32@(R, H[9])
 H[9] = H[9] + 4
 if maxRegs > 16777216 then
   @ERR@
@@ -945,63 +1009,125 @@ H[23] = @S:bu8@(R, H[9]) ~= 0
 H[9] = H[9] + 3"##,
         );
         self.frag(
+            "hdr",
+            ", H",
+            r##"@C:hcnt@(H)
+@C:hlim@(H)"##,
+        );
+        self.frag(
+            "cNil",
+            ", H, i",
+            r##"local words = { @S:bu32@(R, H[9]) }
+H[9] = H[9] + 4
+@C:decWords@(words, @C:mix@(@V:numSeed@, (i - 1) * 16 + 4), 6, 13, 0, 11)
+if words[1] ~= 78 then
+  @ERR@
+end
+H[24][i] = nil"##,
+        );
+        self.frag(
+            "cBool",
+            ", H, i",
+            r##"local words = { @S:bu32@(R, H[9]) }
+H[9] = H[9] + 4
+@C:decWords@(words, @C:mix@(@V:numSeed@, (i - 1) * 16 + 3), 5, 13, 0, 3)
+H[24][i] = words[1] ~= 0"##,
+        );
+        self.frag(
+            "cInt",
+            ", H, i",
+            r##"local words = { @S:bu32@(R, H[9]), @S:bu32@(R, H[9] + 4) }
+H[9] = H[9] + 8
+@C:decWords@(words, @C:mix@(@V:numSeed@, (i - 1) * 16 + 1), 8, 11, 7, 5)
+local lo, hi = words[1], words[2]
+if hi >= 2147483648 then
+  H[24][i] = lo + (hi - 4294967296) * 4294967296
+else
+  H[24][i] = lo + hi * 4294967296
+end"##,
+        );
+        self.frag(
+            "cFloat",
+            ", H, i",
+            r##"local words = { @S:bu32@(R, H[9]), @S:bu32@(R, H[9] + 4) }
+H[9] = H[9] + 8
+@C:decWords@(words, @C:mix@(@V:numSeed@, (i - 1) * 16 + 2), 9, 5, 13, 9)
+local fb = @S:bfrom@("\0\0\0\0\0\0\0\0")
+@S:bw32@(fb, 0, words[1])
+@S:bw32@(fb, 4, words[2])
+H[24][i] = @S:bf64@(fb, 0)"##,
+        );
+        self.frag(
+            "cStr",
+            ", H, i",
+            r##"local len = @S:bu32@(R, H[9])
+H[9] = H[9] + 4
+local storedLen = len
+if len % 4 ~= 0 then
+  storedLen = len + (4 - len % 4)
+end
+local raw = @S:bstr@(R, H[9], storedLen)
+H[9] = H[9] + storedLen
+if len == 0 then
+  H[24][i] = ""
+else
+  H[24][i] = @C:decStr@(raw, len, @C:mix@(@V:strSeed@, i - 1))
+end"##,
+        );
+        self.frag(
+            "ctag",
+            ", H, i",
+            r##"local tag = @S:bu8@(R, H[9])
+H[9] = H[9] + 1
+if tag == 0 then
+  @C:cNil@(H, i)
+elseif tag == 1 then
+  @C:cBool@(H, i)
+elseif tag == 2 then
+  @C:cInt@(H, i)
+elseif tag == 3 then
+  @C:cFloat@(H, i)
+elseif tag == 4 then
+  @C:cStr@(H, i)
+else
+  @ERR@
+end"##,
+        );
+        self.frag(
             "consts",
             ", H",
-            r##"local constCount = H[19]
-local consts = @S:tcreate@(constCount)
-H[24] = consts
-for i = 1, constCount do
-  local tag = @S:bu8@(R, H[9])
-  H[9] = H[9] + 1
-  if tag == 0 then
-    local words = { @S:bu32@(R, H[9]) }
-    H[9] = H[9] + 4
-    @C:decWords@(words, @C:mix@(@V:numSeed@, (i - 1) * 16 + 4), 6, 13, 0, 11)
-    if words[1] ~= 78 then
-      @ERR@
-    end
-    consts[i] = nil
-  elseif tag == 1 then
-    local words = { @S:bu32@(R, H[9]) }
-    H[9] = H[9] + 4
-    @C:decWords@(words, @C:mix@(@V:numSeed@, (i - 1) * 16 + 3), 5, 13, 0, 3)
-    consts[i] = words[1] ~= 0
-  elseif tag == 2 then
-    local words = { @S:bu32@(R, H[9]), @S:bu32@(R, H[9] + 4) }
-    H[9] = H[9] + 8
-    @C:decWords@(words, @C:mix@(@V:numSeed@, (i - 1) * 16 + 1), 8, 11, 7, 5)
-    local lo, hi = words[1], words[2]
-    if hi >= 2147483648 then
-      consts[i] = lo + (hi - 4294967296) * 4294967296
-    else
-      consts[i] = lo + hi * 4294967296
-    end
-  elseif tag == 3 then
-    local words = { @S:bu32@(R, H[9]), @S:bu32@(R, H[9] + 4) }
-    H[9] = H[9] + 8
-    @C:decWords@(words, @C:mix@(@V:numSeed@, (i - 1) * 16 + 2), 9, 5, 13, 9)
-    local fb = @S:bfrom@("\0\0\0\0\0\0\0\0")
-    @S:bw32@(fb, 0, words[1])
-    @S:bw32@(fb, 4, words[2])
-    consts[i] = @S:bf64@(fb, 0)
-  elseif tag == 4 then
-    local len = @S:bu32@(R, H[9])
-    H[9] = H[9] + 4
-    local storedLen = len
-    if len % 4 ~= 0 then
-      storedLen = len + (4 - len % 4)
-    end
-    local raw = @S:bstr@(R, H[9], storedLen)
-    H[9] = H[9] + storedLen
-    if len == 0 then
-      consts[i] = ""
-    else
-      consts[i] = @C:decStr@(raw, len, @C:mix@(@V:strSeed@, i - 1))
-    end
-  else
-    @ERR@
-  end
+            r##"H[24] = @S:tcreate@(H[19])
+for i = 1, H[19] do
+  @C:ctag@(H, i)
 end"##,
+        );
+        self.frag(
+            "irow",
+            ", H, xsL, kf, i",
+            r##"local w0 = @S:bu32@(R, H[9])
+local w1 = @S:bu32@(R, H[9] + 4)
+local w2 = @S:bu32@(R, H[9] + 8)
+local w3 = @S:bu32@(R, H[9] + 12)
+H[9] = H[9] + 16
+local p0, p1, p2, p3
+if i == 1 then
+  p0 = @S:bxor@(w0, kf)
+  xsL = @C:xstep@(p0)
+  p1 = @S:bxor@(w1, @S:band@(@S:rshift@(xsL, 0), 127))
+  p2 = @S:bxor@(w2, @S:band@(@S:rshift@(xsL, 7), 127))
+  p3 = @S:bxor@(w3, @S:band@(@S:rshift@(xsL, 21), 127))
+else
+  xsL = @C:xstep@(xsL)
+  p0 = @S:bxor@(w0, @S:band@(@S:rshift@(xsL, 14), 127))
+  p1 = @S:bxor@(w1, @S:band@(@S:rshift@(xsL, 0), 127))
+  p2 = @S:bxor@(w2, @S:band@(@S:rshift@(xsL, 7), 127))
+  p3 = @S:bxor@(w3, @S:band@(@S:rshift@(xsL, 21), 127))
+end
+H[25][i] = p0
+H[26][i] = p1 >= 2147483648 and p1 - @S:mod32@ or p1
+H[33][i] = p2 >= 2147483648 and p2 - @S:mod32@ or p2
+H[34][i] = p3 >= 2147483648 and p3 - @S:mod32@ or p3
+return xsL"##,
         );
         self.frag(
             "instrs",
@@ -1010,74 +1136,59 @@ end"##,
 if H[9] + instrCount * 16 > H[12] then
   @ERR@
 end
-local opCol = @S:tcreate@(instrCount)
-local aCol = @S:tcreate@(instrCount)
-local bCol = @S:tcreate@(instrCount)
-local cCol = @S:tcreate@(instrCount)
-H[25] = opCol
-H[26] = aCol
-H[33] = bCol
-H[34] = cCol
+H[25] = @S:tcreate@(instrCount)
+H[26] = @S:tcreate@(instrCount)
+H[33] = @S:tcreate@(instrCount)
+H[34] = @S:tcreate@(instrCount)
 local m0 = @C:lcg28@(@S:band@(@C:mix@(@V:maskSeed@, H[38]), 268435455))
 local kf = @S:band@(@S:bxor@(m0, @S:band@(@S:rshift@(m0, 29), 7)), 536870911)
 local xsL = 0
 for i = 1, instrCount do
-  local w0 = @S:bu32@(R, H[9])
-  local w1 = @S:bu32@(R, H[9] + 4)
-  local w2 = @S:bu32@(R, H[9] + 8)
-  local w3 = @S:bu32@(R, H[9] + 12)
-  H[9] = H[9] + 16
-  local p0, p1, p2, p3
-  if i == 1 then
-    p0 = @S:bxor@(w0, kf)
-    xsL = @C:xstep@(p0)
-    p1 = @S:bxor@(w1, @S:band@(@S:rshift@(xsL, 0), 127))
-    p2 = @S:bxor@(w2, @S:band@(@S:rshift@(xsL, 7), 127))
-    p3 = @S:bxor@(w3, @S:band@(@S:rshift@(xsL, 21), 127))
-  else
-    xsL = @C:xstep@(xsL)
-    p0 = @S:bxor@(w0, @S:band@(@S:rshift@(xsL, 14), 127))
-    p1 = @S:bxor@(w1, @S:band@(@S:rshift@(xsL, 0), 127))
-    p2 = @S:bxor@(w2, @S:band@(@S:rshift@(xsL, 7), 127))
-    p3 = @S:bxor@(w3, @S:band@(@S:rshift@(xsL, 21), 127))
+  xsL = @C:irow@(H, xsL, kf, i)
+end"##,
+        );
+        self.frag(
+            "jperm",
+            ", H",
+            r##"local instrCount = H[20]
+local perm = @S:tcreate@(instrCount)
+for i = 1, instrCount do
+  perm[i] = i - 1
+end
+local js = @C:mix@(@V:jumpSeed@, H[38])
+for i = instrCount, 2, -1 do
+  js = @C:lcg@(js)
+  local j = @S:floor@(js * i / @S:mod32@)
+  perm[i], perm[j + 1] = perm[j + 1], perm[i]
+end
+return perm"##,
+        );
+        self.frag(
+            "jinv",
+            ", H, perm",
+            r##"local instrCount = H[20]
+local inv = @S:tcreate@(instrCount)
+for real = 1, instrCount do
+  inv[perm[real] + 1] = real - 1
+end
+local opCol = H[25]
+local aCol = H[26]
+for i = 1, instrCount do
+  local op = opCol[i]
+  if op == @W:JMP@ or op == @W:JFALSE@ or op == @W:JTRUE@ then
+    local t = aCol[i]
+    if t < 0 or t >= instrCount then
+      @ERR@
+    end
+    aCol[i] = inv[t + 1]
   end
-  opCol[i] = p0
-  aCol[i] = p1 >= 2147483648 and p1 - @S:mod32@ or p1
-  bCol[i] = p2 >= 2147483648 and p2 - @S:mod32@ or p2
-  cCol[i] = p3 >= 2147483648 and p3 - @S:mod32@ or p3
 end"##,
         );
         self.frag(
             "invj",
             ", H",
-            r##"local instrCount = H[20]
-if instrCount > 0 then
-  local perm = @S:tcreate@(instrCount)
-  for i = 1, instrCount do
-    perm[i] = i - 1
-  end
-  local js = @C:mix@(@V:jumpSeed@, H[38])
-  for i = instrCount, 2, -1 do
-    js = @C:lcg@(js)
-    local j = @S:floor@(js * i / @S:mod32@)
-    perm[i], perm[j + 1] = perm[j + 1], perm[i]
-  end
-  local inv = @S:tcreate@(instrCount)
-  for real = 1, instrCount do
-    inv[perm[real] + 1] = real - 1
-  end
-  local opCol = H[25]
-  local aCol = H[26]
-  for i = 1, instrCount do
-    local op = opCol[i]
-    if op == @W:JMP@ or op == @W:JFALSE@ or op == @W:JTRUE@ then
-      local t = aCol[i]
-      if t < 0 or t >= instrCount then
-        @ERR@
-      end
-      aCol[i] = inv[t + 1]
-    end
-  end
+            r##"if H[20] > 0 then
+  @C:jinv@(H, @C:jperm@(H))
 end"##,
         );
         self.frag(
@@ -1101,15 +1212,20 @@ return children"##,
 H[11] = 0"##,
         );
         self.frag(
+            "o2",
+            ", H",
+            r##"if @S:bu8@(R, 4) ~= @V:version@ then
+  @ERR@
+end"##,
+        );
+        self.frag(
             "o",
             ", H",
             r##"H[12] = @S:blen@(R)
 if H[12] < 8 or @S:bu32@(R, 0) ~= @V:magic@ then
   @ERR@
 end
-if @S:bu8@(R, 4) ~= @V:version@ then
-  @ERR@
-end"##,
+@C:o2@(H)"##,
         );
         self.frag("a", ", H", r##"return @C:decode@(H, 0)"##);
         self.frag(
