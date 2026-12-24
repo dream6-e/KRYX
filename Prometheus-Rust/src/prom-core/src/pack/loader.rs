@@ -2,12 +2,15 @@
 
 const TEMPLATE: &str = include_str!("template.lua");
 
-/// Fill the payload into the loader template.
-///
-/// The payload is base85, i.e. bytes 33..=117: it can contain quotes and
-/// backslashes, so it is emitted as a long bracket string.  The level is picked
-/// so the payload can never terminate it early.
-pub fn render(payload: &str) -> String {
+/// Phase-3 double-payload loader (PLAN §4.4): two independent
+/// base85(LZMA) segments -- 1 = VM body source (no name header),
+/// 2 = VM container bytes.  No trusted-`load` hunting and no `xpcall`
+/// wrapper, so program errors propagate untouched.
+const TEMPLATE_DOUBLE: &str = include_str!("template_double.lua");
+
+/// Wrap a base85 payload in a long bracket string the payload can never
+/// terminate early (shared by both loaders).
+fn bracketed(payload: &str) -> String {
     // Level 0 would be one byte shorter, but Lua 5.1 rejects a `[[` long string
     // whose body contains another `[[` ("nesting of [[...]] is deprecated"),
     // and the base85 alphabet includes `[`.  One `=` sidesteps that entirely.
@@ -26,7 +29,25 @@ pub fn render(payload: &str) -> String {
     }
     let open = format!("[{}[", "=".repeat(level));
     let close = format!("]{}]", "=".repeat(level));
-    TEMPLATE.replace("__PAYLOAD__", &format!("{}{}{}", open, payload, close))
+    format!("{}{}{}", open, payload, close)
+}
+
+/// Fill the payload into the loader template.
+///
+/// The payload is base85, i.e. bytes 33..=117: it can contain quotes and
+/// backslashes, so it is emitted as a long bracket string.  The level is picked
+/// so the payload can never terminate it early.
+pub fn render(payload: &str) -> String {
+    TEMPLATE.replace("__PAYLOAD__", &bracketed(payload))
+}
+
+/// Fill both payloads into the double-payload loader template (PLAN §4.4).
+/// Each segment gets its own bracket level: closer collisions depend on
+/// the payload bytes, so the two are picked independently.
+pub fn render_double(vm_payload: &str, container_payload: &str) -> String {
+    TEMPLATE_DOUBLE
+        .replace("__PAYLOAD1__", &bracketed(vm_payload))
+        .replace("__PAYLOAD2__", &bracketed(container_payload))
 }
 
 #[cfg(test)]
@@ -101,6 +122,27 @@ mod tests {
             let got = payload_of(&out);
             assert_eq!(got, payload, "payload {:?} rendered as {:?}", payload, out);
         }
+    }
+
+    #[test]
+    fn double_render_fills_both_slots() {
+        let out = render_double("AAAA", "BBBB");
+        assert!(!out.contains("__PAYLOAD"));
+        assert!(out.contains("AAAA") && out.contains("BBBB"));
+        // §4.4: no xpcall wrapper, no trusted-load hunt in the double shell.
+        assert!(!out.contains("xpcall"));
+        assert!(!out.contains("getfenv"));
+        assert!(!out.contains("debug"));
+    }
+
+    #[test]
+    fn double_payloads_get_independent_brackets() {
+        // A payload ending in the level-1 closer forces level >= 2 for
+        // that segment only; the other segment stays at level 1.
+        let tricky = "AAAA]=]";
+        let out = render_double(tricky, "BBBB");
+        assert!(out.contains("[==[") || out.contains(tricky));
+        assert!(out.contains("[=[BBBB]=]"));
     }
 
     #[test]

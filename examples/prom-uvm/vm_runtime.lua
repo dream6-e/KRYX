@@ -1,718 +1,880 @@
--- prom-uvm VM body (PLAN §4.2 / §9.1 / §15 phases 1-2).
--- Tokens like 134073453 are substituted per build by runtime.rs from the
--- shared Layout bundle; the container format is defined in encoder.rs.
--- Interface one: local R = ... (a Luau buffer) -> program closure.
--- Outer shape imitates the Luraph vm.lua idiom: `local R = ...` plus a
--- single `return ({...}):F()`; helpers are table fields invoked with
--- colon syntax (self first). Field names stay descriptive and the file
--- stays multi-line for maintainability; short random field names and
--- minification are render-stage concerns (phase 3+).
--- Container v6 hardening (phase 3): per-proto instruction cipher is the
--- Luraph 15.2 report §2.5 bit32 29-bit xorshift (28-bit LCG-derived seed
--- key); jump-target permutation unchanged; constant pool uses one word
--- cipher family (chain-xor, rotate, odd-round byte-swap, modular add,
--- post-xor) with per-type iteration parameters (round count + rotation
--- schedule); strings additionally run on a scratch buffer;
--- the four seeds are layout tokens substituted per build.
---
--- Data operations (PLAN §9.6, measured 2026-12-24 on standalone Luau 0.735):
--- decoding reads the container buffer with direct inline buffer.read*
--- calls (no per-field Lua helper calls), segment bounds via buffer.len;
--- decoded numeric columns are presized with table.create. The pure
--- buffer-fetch variant (skip columns, read fields in the loop) decoded
--- ~3.4x faster but executed ~43% slower (four native reads per instruction
--- lose to table lookups), so the fetch loop keeps SoA table columns with
--- RK operands resolved inline. Constant pool and register file stay Lua
--- tables: they hold untyped values a buffer cannot store.
---
--- Frames: locals live in cells (cells[idx] = {value}); closures capture
--- cell objects as upvalues. Each compiled closure carries its host
--- function's environment through the wrapper: at CLOSURE time the wrapper
--- is setfenv'd to the creating frame's env (Lua 5.1 creation-time env
--- inheritance, so nested closures see the creator's globals), and at call
--- time the wrapper reads its own env via `getfenv(clos)` (self-reference),
--- so a later stage-1 `setfenv(closure, env)` (the Wrap pattern) takes
--- effect exactly as it would for native code. (Luau quirk, measured:
--- `getfenv(0)` inside a function returns the thread globals, NOT the
--- function's setfenv env, even though global access does use that env --
--- hence the self-reference.) Tail calls between compiled
--- closures go through a trampoline (frame fields are swapped and the
--- outer loop continues), so tail recursion does not grow the host stack.
-local R = ...
-if type(R) ~= "buffer" then
-  error("prom-uvm: container must be a buffer", 0)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+local E=...;
+if type(E)~="buffer"then
+error("prom-uvm: container must be a buffer",0)
+end;
+
+
+
+
+
+local o=(getfenv and getfenv(0))or _G;
+local t=setfenv;
+local w=getfenv;
+
+local T=buffer.readu8;
+local L=buffer.readu32;
+local d=buffer.readi32;
+local S=buffer.readf64;
+local z=buffer.readstring;
+local f=buffer.len;
+local K=table.create;
+local r=table.unpack or unpack;
+local g=bit32.bxor;
+local J=bit32.band;
+local j=bit32.lshift;
+local W=bit32.rshift;
+local Z=bit32.bor;
+local s=bit32.lrotate;
+local c=bit32.rrotate;
+local p=buffer.writeu32;
+local C=buffer.fromstring;
+local v=bit32.extract;
+local H=string.byte;
+local y=string.char;
+local b=table.concat;
+local h=math.floor;
+local m=4294967296;
+
+
+
+
+local function e(E)
+return((E*1664525+1013904223))%m
+ end;
+local function A(E,o)
+return g(E,((o*2654435761))%m)
+end;
+
+local function F(E)
+return((772109*E+99839573))%268435456
+ end;
+
+local function k(E)
+E=J(g(E,j(E,13)),536870911);
+E=g(E,W(E,13));
+E=J(g(E,j(E,14)),536870911);
+return E
+ end;
+local function Q(E)
+return Z(
+j(J(E,255),24)
+,
+Z(j(J(E,65280),8),Z(W(J(E,16711680),8),W(E,24)))
+)
+end;
+
+
+
+
+
+
+
+
+
+local function i(E,o)
+local t,w,T=K(o),K(o),K(o);
+local L=E;
+for E=1,o,1 do
+L=e(L);
+t[E]=g(L,s(L,11));
+L=e(L);
+w[E]=g(L,c(L,7));
+L=e(L);
+T[E]=L
+ end;
+return t,w,T
+ end;
+local function l(E,o,t)
+local w=C(E);
+local T=
+#
+E/4;
+local d,S,f=i(t,6);
+for E=6,1,-1 do
+ for o=T,1,-1 do
+ local t=d[E];
+if o>1 then
+ t=L(w,((o-2))*4)
+end;
+local T=g(L(w,((o-1))*4),S[E]);
+T=((T-f[E]))%m;
+if E%2==0 then
+T=Q(T)
+end;
+local z=(((((E-1))*7+((o-1))*5)+3))%31+1;
+T=c(T,z);
+T=g(T,t);
+p(w,((o-1))*4,T)
 end
+ end;
+return z(w,0,o)
+end;
+local function O(E,o,t,w,T,L)
+local d,S,z=i(o,t);
+local f=#E;
+for o=t,1,-1 do
+ local t=o-1;
+for f=f,1,-1 do
+ local K=d[o];
+if f>1 then
+ K=E[f-1]
+end;
 
--- Default environment (root closure / tail-call fallback): captured from
--- this chunk itself. NB on standalone Luau 0.735 the _G table is a readonly
--- snapshot and NOT the globals table (measured), while getfenv(0) of a
--- loadstring chunk is the writable global environment.
-local env0 = (getfenv and getfenv(0)) or _G
-local hostSetfenv = setfenv
-local hostGetfenv = getfenv
-
-local readu8 = buffer.readu8
-local readu32 = buffer.readu32
-local readi32 = buffer.readi32
-local readf64 = buffer.readf64
-local readstring = buffer.readstring
-local bufferLen = buffer.len
-local tableCreate = table.create
-local unpack = table.unpack or unpack
-local bxor = bit32.bxor
-local band = bit32.band
-local lshift = bit32.lshift
-local rshift = bit32.rshift
-local bor = bit32.bor
-local lrotate = bit32.lrotate
-local rrotate = bit32.rrotate
-local writeu32 = buffer.writeu32
-local bufferFromString = buffer.fromstring
-local extractBits = bit32.extract
-local stringByte = string.byte
-local stringChar = string.char
-local tableConcat = table.concat
-local mathFloor = math.floor
-local MOD32 = 4294967296
-
--- Container v2 ciphers (mirror encoder.rs exactly): shared LCG step and
--- per-index seed mixing. Every intermediate fits f64 exactly
--- (state < 2^32, small multiplier), so results match Rust bit-for-bit.
-local function lcgNext(s)
-  return (s * 1664525 + 1013904223) % MOD32
+local r=g(E[f],S[o]);
+r=((r-z[o]))%m;
+if t%2==1 then
+r=Q(r)
+end;
+local J=((((t*w+((f-1))*T)+L))%31)+1;
+r=c(r,J);
+E[f]=g(r,K)
 end
-local function mixSeed(seed, idx)
-  return bxor(seed, (idx * 2654435761) % MOD32)
+ end
+ end;
+local n=setmetatable({},{__mode="k"});
+return({
+pack
+=
+function(E,...)
+return{n=select("#",...);...}
 end
--- 28-bit LCG (Luraph 15.2 report §2.5): 772109*x + 99839573 (mod 2^28).
-local function lcg28(x)
-  return (772109 * x + 99839573) % 268435456
+,
+decode
+=
+function(o,t,w)
+if w>256 then
+ error("prom-uvm: proto nesting too deep",0)
+end;
+local d=t.idx;
+t.idx=d+1;
+local f=L(E,t.p)-864845;
+t.p+=4;
+local r=L(E,t.p)-837330;
+t.p+=4;
+local j=L(E,t.p)-698484;
+t.p+=4;
+if
+ f<0 or
+ r<0 or
+ j<0 or
+ r>t.len or
+ j>t.len
+ then
+
+
+
+
+
+
+error("prom-uvm: bad segment counts (layout mismatch?)",0)
+end;
+local Z=L(E,t.p);
+t.p+=4;
+if Z>16777216 then
+ error("prom-uvm: implausible register count",0)
+end;
+local s=T(E,t.p);
+t.p+=1;
+local c=T(E,t.p)~=0;
+t.p+=3;
+
+local v=K(r);
+for o=1,r,1 do
+local w=T(E,t.p);
+t.p+=1;
+if w==0 then
+local w={L(E,t.p)};
+t.p+=4;
+O(w,A(222090315,((o-1))*16+4),6,13,0,11);
+if w[1]~=78 then
+error("prom-uvm: bad nil marker (layout mismatch?)",0)
+end;
+v[o]=nil
+ elseif
+ w==1
+ then
+
+local w={L(E,t.p)};
+t.p+=4;
+O(w,A(222090315,((o-1))*16+3),5,13,0,3);
+v[o]=w[1]~=0
+ elseif
+ w==2
+ then
+
+local w={L(E,t.p);L(E,t.p+4)};
+t.p+=8;
+O(w,A(222090315,((o-1))*16+1),8,11,7,5);
+local T,d=w[1],w[2];
+if d>=2147483648 then
+
+v[o]=T+((d-4294967296))*4294967296
+ else
+
+v[o]=T+d*4294967296
+ end
+ elseif
+ w==3
+ then
+ local w={L(E,t.p),L(E,t.p+4)};
+t.p+=8;
+O(w,A(222090315,((o-1))*16+2),9,5,13,9);
+local T=C("\000\000\000\000\000\000\000\000");
+p(T,0,w[1]);
+p(T,4,w[2]);
+v[o]=S(T,0)
+elseif
+ w==4
+ then
+
+local w=L(E,t.p);
+t.p+=4;
+local T=w;
+if w%4~=0 then
+T=w+((4-w%4))
+end;
+local d=z(E,t.p,T);
+t.p+=T;
+if w==0 then
+v[o]=""
+else
+
+v[o]=l(d,w,A(3838218075,o-1))
 end
--- 29-bit xorshift step (report §2.5): shifts 13/13/14, mask 2^29-1.
-local function xsStep(l)
-  l = band(bxor(l, lshift(l, 13)), 536870911)
-  l = bxor(l, rshift(l, 13))
-  l = band(bxor(l, lshift(l, 14)), 536870911)
-  return l
+ else
+ error("prom-uvm: bad const tag "..tostring(w),0)
 end
-local function bswap32(x)
-  return bor(
-    lshift(band(x, 255), 24),
-    bor(lshift(band(x, 65280), 8), bor(rshift(band(x, 16711680), 8), rshift(x, 24)))
-  )
+ end;
+local H=j*16;
+if t.p+H>t.len then
+ error("prom-uvm: truncated instruction segment",0)
+end;
+local y=K(j);
+local b=K(j);
+local Q=K(j);
+local i=K(j);
+local n=F(J(A(969682212,d),268435455));
+local N=J(g(n,J(W(n,29),7)),536870911);
+local X=0;
+for o=1,j,1 do
+ local w=L(E,t.p);
+local T=L(E,t.p+4);
+local d=L(E,t.p+8);
+local S=L(E,t.p+12);
+t.p+=16;
+local z,f,K,r;
+if o==1 then
+ z=g(w,N);
+X=k(z);
+f=g(T,J(W(X,0),127));
+K=g(d,J(W(X,7),127));
+r=g(S,J(W(X,21),127))
+else
+ X=k(X);
+z=g(w,J(W(X,14),127));
+f=g(T,J(W(X,0),127));
+K=g(d,J(W(X,7),127));
+r=g(S,J(W(X,21),127))
+end;
+y[o]=z;
+b[o]=f>=2147483648 and f-m or f;
+Q[o]=K>=2147483648 and K-m or K;
+i[o]=r>=2147483648 and r-m or r
+ end;
+if j>0 then
+ local E=K(j);
+for o=1,j,1 do
+ E[o]=o-1
+ end;
+local o=A(480115253,d);
+for t=j,2,-1 do
+ o=e(o);
+local w=h((o*t)/m);
+E[t],E[w+1]=E[w+1],E[t]
+end;
+local t=K(j);
+for o=1,j,1 do
+ t[E[o]+1]=o-1
+ end;
+for E=1,j,1 do
+ local o=y[E];
+if
+ o==18 or
+ o==36 or
+ o==1
+ then
+ local o=b[E];
+if o<0 or o>=j then
+ error("prom-uvm: bad jump target",0)
+end;
+b[E]=t[o+1]
 end
--- v4 constant-pool string cipher, decrypt direction (mirror of
--- encoder.rs str_decrypt): six rounds over LE words in a scratch
--- buffer, inverted in reverse round/word order. `raw` is the padded
--- ciphertext; returns the original-length plaintext string.
--- Unified const-cipher round keys (mirror of encoder.rs
--- word_round_keys): (chain, post-xor, additive) per round from the LCG.
-local function wordRoundKeys(seed, rounds)
-  local rk1, rk2, adk = tableCreate(rounds), tableCreate(rounds), tableCreate(rounds)
-  local s = seed
-  for r = 1, rounds do
-    s = lcgNext(s)
-    rk1[r] = bxor(s, lrotate(s, 11))
-    s = lcgNext(s)
-    rk2[r] = bxor(s, rrotate(s, 7))
-    s = lcgNext(s)
-    adk[r] = s
-  end
-  return rk1, rk2, adk
+ end
+ end;
+local M=K(f);
+for E=1,f,1 do
+ M[E]=o:decode(t,w+1)
+end;
+
+
+local D={};
+D[134073453]=y;
+D[1644608589]=b;
+D[38881658]=Q;
+D[1134196241]=i;
+D[902536338]=v;
+D[284133092]=M;
+D[1115783851]={Z,s,c,j};
+return D
+ end
+;
+run
+=
+function(E,T,L,d,...)
+
+
+
+
+
+local S=T;
+local z=L;
+local f=E:pack(...);
+while true do
+local T=S[1115783851];
+local L=T[1];
+local g=T[2];
+local J=T[3];
+local j=T[4];
+local W=K(L);
+local Z={};
+local s={n=0};
+for E=1,g,1 do
+W[E]=f[E]
+end;
+if J then
+local E=f.n-g;
+if E>0 then
+s.n=E;
+for E=1,E,1 do
+s[E]=f[g+E]
 end
-local function decryptStr(raw, origLen, seed)
-  local buf = bufferFromString(raw)
-  local nw = #raw / 4
-  local rk1, rk2, adk = wordRoundKeys(seed, 6)
-  for r = 6, 1, -1 do
-    for i = nw, 1, -1 do
-      local chain = rk1[r]
-      if i > 1 then
-        chain = readu32(buf, (i - 2) * 4)
-      end
-      local x = bxor(readu32(buf, (i - 1) * 4), rk2[r])
-      x = (x - adk[r]) % MOD32
-      if r % 2 == 0 then
-        x = bswap32(x)
-      end
-      local rot = ((r - 1) * 7 + (i - 1) * 5 + 3) % 31 + 1
-      x = rrotate(x, rot)
-      x = bxor(x, chain)
-      writeu32(buf, (i - 1) * 4, x)
-    end
-  end
-  return readstring(buf, 0, origLen)
+ end
+ end;
+local c=S[134073453];
+local p=S[1644608589];
+local C=S[38881658];
+local v=S[1134196241];
+local H=S[902536338];
+local y=S[284133092];
+
+local b=0;
+local h=nil;
+local m=false;
+local e=1;
+while not m do
+if e>j then
+error("prom-uvm: pc out of range at "..tostring(e-1),0)
+end;
+local T=c[e];
+local L=p[e];
+local S=C[e];
+local f=v[e];
+e+=1;
+
+if T==39 then
+if S<0 then
+W[L+1]=H[-S]
+else
+
+W[L+1]=W[S+1]
 end
--- v5 byte cipher (bool/nil), decrypt direction (mirror of encoder.rs
--- byte_decrypt): 10 rounds of keystream-xor / bit-rotate / xor-fold.
--- Unified const word cipher, decrypt direction (mirror of encoder.rs
--- decipher_words): same rounds as decryptStr with per-type iteration
--- parameters (rounds, rotation coeffs ra/rb/rc). Mutates `words` in place.
-local function decryptWords(words, seed, rounds, ra, rb, rc)
-  local rk1, rk2, adk = wordRoundKeys(seed, rounds)
-  local n = #words
-  for r = rounds, 1, -1 do
-    local r0 = r - 1
-    for i = n, 1, -1 do
-      local chain = rk1[r]
-      if i > 1 then
-        chain = words[i - 1]
-      end
-      local x = bxor(words[i], rk2[r])
-      x = (x - adk[r]) % MOD32
-      if r0 % 2 == 1 then
-        x = bswap32(x)
-      end
-      local rot = ((r0 * ra + (i - 1) * rb + rc) % 31) + 1
-      x = rrotate(x, rot)
-      words[i] = bxor(x, chain)
-    end
-  end
+ elseif
+ T==2
+ then
+ local E=Z[S+1];
+if E then
+W[L+1]=E[1]
+else
+
+W[L+1]=nil
+ end
+ elseif
+ T==26
+ then
+ local E=Z[L+1];
+if not E then
+E={};
+Z[L+1]=E
+ end;
+E[1]=W[S+1]
+elseif
+ T==32
+ then
+
+if S<0 then
+W[L+1]=H[-S]
+else
+
+W[L+1]=W[S+1]
 end
+ elseif
+ T==41
+ then
+ local o=W[L+1];
+local t=S;
+if t<0 then
+t=b-((L+1))
+end;
+local w=E:pack(o(r(W,L+2,(L+1)+t)));
+if f<0 then
+for E=1,w.n,1 do
+W[L+E]=w[E]
+end;
+b=L+w.n
+ else
 
--- Compiled closure -> { proto = ..., upvals = ... }, for the tail-call
--- trampoline. Weak keys: closures stay collectable with the program.
-local compiled = setmetatable({}, { __mode = "k" })
+for E=1,f,1 do
+W[L+E]=w[E]
+end;
+b=L+f
+ end
+ elseif
+ T==34
+ then
+ local E=S;
+if E<0 then
+ E=b-L
+ end;
+if E<=0 then
+return
+ end;
+return r(W,L+1,L+E)
+elseif
+ T==20
+ then
 
-return ({
-  pack = function(self, ...)
-    return { n = select("#", ...), ... }
-  end,
-  decode = function(self, cur, depth)
-  if depth > 256 then
-    error("prom-uvm: proto nesting too deep", 0)
-  end
-  local myIdx = cur.idx
-  cur.idx = myIdx + 1
-  local childCount = readu32(R, cur.p) - 864845
-  cur.p += 4
-  local constCount = readu32(R, cur.p) - 837330
-  cur.p += 4
-  local instrCount = readu32(R, cur.p) - 698484
-  cur.p += 4
-  if
-    childCount < 0
-    or constCount < 0
-    or instrCount < 0
-    or constCount > cur.len
-    or instrCount > cur.len
-  then
-    error("prom-uvm: bad segment counts (layout mismatch?)", 0)
-  end
-  local maxRegs = readu32(R, cur.p)
-  cur.p += 4
-  if maxRegs > 16777216 then
-    error("prom-uvm: implausible register count", 0)
-  end
-  local params = readu8(R, cur.p)
-  cur.p += 1
-  local vararg = readu8(R, cur.p) ~= 0
-  cur.p += 3 -- vararg u8 + reserved u16
-
-  local consts = tableCreate(constCount)
-  for i = 1, constCount do
-    local tag = readu8(R, cur.p)
-    cur.p += 1
-    if tag == 0 then
-      local words = { readu32(R, cur.p) }
-      cur.p += 4
-      decryptWords(words, mixSeed(222090315, (i - 1) * 16 + 4), 6, 13, 0, 11)
-      if words[1] ~= 78 then
-        error("prom-uvm: bad nil marker (layout mismatch?)", 0)
-      end
-      consts[i] = nil
-    elseif tag == 1 then
-      local words = { readu32(R, cur.p) }
-      cur.p += 4
-      decryptWords(words, mixSeed(222090315, (i - 1) * 16 + 3), 5, 13, 0, 3)
-      consts[i] = words[1] ~= 0
-    elseif tag == 2 then
-      local words = { readu32(R, cur.p), readu32(R, cur.p + 4) }
-      cur.p += 8
-      decryptWords(words, mixSeed(222090315, (i - 1) * 16 + 1), 8, 11, 7, 5)
-      local lo, hi = words[1], words[2]
-      if hi >= 2147483648 then
-        -- Sign-extend through hi_signed * 2^32 (exact for |v| < 2^53).
-        consts[i] = lo + (hi - 4294967296) * 4294967296
-      else
-        consts[i] = lo + hi * 4294967296
-      end
-    elseif tag == 3 then
-      local words = { readu32(R, cur.p), readu32(R, cur.p + 4) }
-      cur.p += 8
-      decryptWords(words, mixSeed(222090315, (i - 1) * 16 + 2), 9, 5, 13, 9)
-      local fb = bufferFromString("\0\0\0\0\0\0\0\0")
-      writeu32(fb, 0, words[1])
-      writeu32(fb, 4, words[2])
-      consts[i] = readf64(fb, 0)
-    elseif tag == 4 then
-      local len = readu32(R, cur.p)
-      cur.p += 4
-      local storedLen = len
-      if len % 4 ~= 0 then
-        storedLen = len + (4 - len % 4)
-      end
-      local raw = readstring(R, cur.p, storedLen)
-      cur.p += storedLen
-      if len == 0 then
-        consts[i] = ""
-      else
-        consts[i] = decryptStr(raw, len, mixSeed(3838218075, i - 1))
-      end
-    else
-      error("prom-uvm: bad const tag " .. tostring(tag), 0)
-    end
-  end
-
-  local instrBytes = instrCount * 16
-  if cur.p + instrBytes > cur.len then
-    error("prom-uvm: truncated instruction segment", 0)
-  end
-  local opCol = tableCreate(instrCount)
-  local aCol = tableCreate(instrCount)
-  local bCol = tableCreate(instrCount)
-  local cCol = tableCreate(instrCount)
-  -- v3 instruction cipher (report §2.5 29-bit xorshift; mirror of
-  -- encoder.rs): kf from the 28-bit LCG state; instr 1's op word
-  -- recovers the xorshift seed L = plain op, then one step per
-  -- instruction XORs 7-bit chunks into the low bits (a@0, b@7, op@14, c@21).
-  local m0 = lcg28(band(mixSeed(969682212, myIdx), 268435455))
-  local kf = band(bxor(m0, band(rshift(m0, 29), 7)), 536870911)
-  local xsL = 0
-  for i = 1, instrCount do
-    local w0 = readu32(R, cur.p)
-    local w1 = readu32(R, cur.p + 4)
-    local w2 = readu32(R, cur.p + 8)
-    local w3 = readu32(R, cur.p + 12)
-    cur.p += 16
-    local p0, p1, p2, p3
-    if i == 1 then
-      p0 = bxor(w0, kf)
-      xsL = xsStep(p0)
-      p1 = bxor(w1, band(rshift(xsL, 0), 127))
-      p2 = bxor(w2, band(rshift(xsL, 7), 127))
-      p3 = bxor(w3, band(rshift(xsL, 21), 127))
-    else
-      xsL = xsStep(xsL)
-      p0 = bxor(w0, band(rshift(xsL, 14), 127))
-      p1 = bxor(w1, band(rshift(xsL, 0), 127))
-      p2 = bxor(w2, band(rshift(xsL, 7), 127))
-      p3 = bxor(w3, band(rshift(xsL, 21), 127))
-    end
-    opCol[i] = p0
-    aCol[i] = p1 >= 2147483648 and p1 - MOD32 or p1
-    bCol[i] = p2 >= 2147483648 and p2 - MOD32 or p2
-    cCol[i] = p3 >= 2147483648 and p3 - MOD32 or p3
-  end
-
-  -- Invert this proto's jump-target permutation (encoder.rs jump_perm).
-  if instrCount > 0 then
-    local perm = tableCreate(instrCount)
-    for i = 1, instrCount do
-      perm[i] = i - 1
-    end
-    local js = mixSeed(480115253, myIdx)
-    for i = instrCount, 2, -1 do
-      js = lcgNext(js)
-      local j = mathFloor(js * i / MOD32)
-      perm[i], perm[j + 1] = perm[j + 1], perm[i]
-    end
-    local inv = tableCreate(instrCount)
-    for real = 1, instrCount do
-      inv[perm[real] + 1] = real - 1
-    end
-    for i = 1, instrCount do
-      local op = opCol[i]
-      if
-        op == 18
-        or op == 36
-        or op == 1
-      then
-        local t = aCol[i]
-        if t < 0 or t >= instrCount then
-          error("prom-uvm: bad jump target", 0)
-        end
-        aCol[i] = inv[t + 1]
-      end
-    end
-  end
-
-  local children = tableCreate(childCount)
-  for i = 1, childCount do
-    children[i] = self:decode(cur, depth + 1)
-  end
-
-  local p = {}
-  p[134073453] = opCol
-  p[1644608589] = aCol
-  p[38881658] = bCol
-  p[1134196241] = cCol
-  p[902536338] = consts
-  p[284133092] = children
-  p[1115783851] = { maxRegs, params, vararg, instrCount }
-  return p
-end,
+local E=W[L+1];
+local t=S;
+if t<0 then
+t=b-((L+1))
+end;
+local T=n[E];
+if T then
+local d={n=t};
+for E=1,t,1 do
+d[E]=W[(L+1)+E]
+end;
+h={
+proto
+=
+T.proto
+,
+upvals
+=
+T.upvals
+;
+fenv
+=
+(w and w(E))or o
+;
+pack
+=
+d
+};
 
 
 
-  run = function(self, startProto, startUpvals, fenv, ...)
-  local proto = startProto
-  local upvals = startUpvals
-  local argPack = self:pack(...)
-  while true do
-    local meta = proto[1115783851]
-    local maxRegs = meta[1]
-    local params = meta[2]
-    local varargFlag = meta[3]
-    local instrCount = meta[4]
-    local regs = tableCreate(maxRegs)
-    local cells = {}
-    local va = { n = 0 }
-    for i = 1, params do
-      regs[i] = argPack[i]
-    end
-    if varargFlag then
-      local extra = argPack.n - params
-      if extra > 0 then
-        va.n = extra
-        for i = 1, extra do
-          va[i] = argPack[params + i]
-        end
-      end
-    end
-    local OP = proto[134073453]
-    local A = proto[1644608589]
-    local B = proto[38881658]
-    local C = proto[1134196241]
-    local consts = proto[902536338]
-    local children = proto[284133092]
 
-    local top0 = 0
-    local tailReq = nil
-    local stop = false
-    local pc = 1
-    while not stop do
-      if pc > instrCount then
-        error("prom-uvm: pc out of range at " .. tostring(pc - 1), 0)
-      end
-      local op = OP[pc]
-      local a = A[pc]
-      local b = B[pc]
-      local c = C[pc]
-      pc += 1
 
-      if op == 39 then
-        if b < 0 then
-          regs[a + 1] = consts[-b]
-        else
-          regs[a + 1] = regs[b + 1]
-        end
-      elseif op == 2 then
-        local cell = cells[b + 1]
-        if cell then
-          regs[a + 1] = cell[1]
-        else
-          regs[a + 1] = nil
-        end
-      elseif op == 26 then
-        local cell = cells[a + 1]
-        if not cell then
-          cell = {}
-          cells[a + 1] = cell
-        end
-        cell[1] = regs[b + 1]
-      elseif op == 32 then
-        if b < 0 then
-          regs[a + 1] = consts[-b]
-        else
-          regs[a + 1] = regs[b + 1]
-        end
-      elseif op == 41 then
-        local f = regs[a + 1]
-        local nargs = b
-        if nargs < 0 then
-          nargs = top0 - (a + 1)
-        end
-        local res = self:pack(f(unpack(regs, a + 2, a + 1 + nargs)))
-        if c < 0 then
-          for i = 1, res.n do
-            regs[a + i] = res[i]
-          end
-          top0 = a + res.n
-        else
-          for i = 1, c do
-            regs[a + i] = res[i]
-          end
-          top0 = a + c
-        end
-      elseif op == 34 then
-        local nret = b
-        if nret < 0 then
-          nret = top0 - a
-        end
-        if nret <= 0 then
-          return
-        end
-        return unpack(regs, a + 1, a + nret)
-      elseif op == 20 then
-        local f = regs[a + 1]
-        local nargs = b
-        if nargs < 0 then
-          nargs = top0 - (a + 1)
-        end
-        local info = compiled[f]
-        if info then
-          local np = { n = nargs }
-          for i = 1, nargs do
-            np[i] = regs[a + 1 + i]
-          end
-          tailReq = {
-            proto = info.proto,
-            upvals = info.upvals,
-            fenv = (hostGetfenv and hostGetfenv(f)) or env0,
-            pack = np,
-          }
-          stop = true
-        else
-          return f(unpack(regs, a + 2, a + 1 + nargs))
-        end
-      elseif op == 30 then
-        local cell = upvals[b + 1]
-        if cell then
-          regs[a + 1] = cell[1]
-        else
-          regs[a + 1] = nil
-        end
-      elseif op == 31 then
-        upvals[a + 1][1] = regs[b + 1]
-      elseif op == 18 then
-        pc = a + 1
-      elseif op == 36 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        if not bv then
-          pc = a + 1
-        end
-      elseif op == 1 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        if bv then
-          pc = a + 1
-        end
-      elseif op == 38 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        local cv = c
-        if cv < 0 then cv = consts[-cv] else cv = regs[cv + 1] end
-        regs[a + 1] = bv[cv]
-      elseif op == 21 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        local cv = c
-        if cv < 0 then cv = consts[-cv] else cv = regs[cv + 1] end
-        regs[a + 1][bv] = cv
-      elseif op == 40 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        local cv = c
-        if cv < 0 then cv = consts[-cv] else cv = regs[cv + 1] end
-        regs[a + 1] = bv + cv
-      elseif op == 35 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        local cv = c
-        if cv < 0 then cv = consts[-cv] else cv = regs[cv + 1] end
-        regs[a + 1] = bv - cv
-      elseif op == 25 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        local cv = c
-        if cv < 0 then cv = consts[-cv] else cv = regs[cv + 1] end
-        regs[a + 1] = bv * cv
-      elseif op == 17 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        local cv = c
-        if cv < 0 then cv = consts[-cv] else cv = regs[cv + 1] end
-        regs[a + 1] = bv / cv
-      elseif op == 28 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        local cv = c
-        if cv < 0 then cv = consts[-cv] else cv = regs[cv + 1] end
-        regs[a + 1] = bv // cv
-      elseif op == 9 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        local cv = c
-        if cv < 0 then cv = consts[-cv] else cv = regs[cv + 1] end
-        regs[a + 1] = bv % cv
-      elseif op == 24 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        local cv = c
-        if cv < 0 then cv = consts[-cv] else cv = regs[cv + 1] end
-        regs[a + 1] = bv ^ cv
-      elseif op == 11 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        local cv = c
-        if cv < 0 then cv = consts[-cv] else cv = regs[cv + 1] end
-        regs[a + 1] = bv .. cv
-      elseif op == 16 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        local cv = c
-        if cv < 0 then cv = consts[-cv] else cv = regs[cv + 1] end
-        regs[a + 1] = bv == cv
-      elseif op == 19 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        local cv = c
-        if cv < 0 then cv = consts[-cv] else cv = regs[cv + 1] end
-        regs[a + 1] = bv ~= cv
-      elseif op == 42 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        local cv = c
-        if cv < 0 then cv = consts[-cv] else cv = regs[cv + 1] end
-        regs[a + 1] = bv < cv
-      elseif op == 4 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        local cv = c
-        if cv < 0 then cv = consts[-cv] else cv = regs[cv + 1] end
-        regs[a + 1] = bv <= cv
-      elseif op == 10 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        local cv = c
-        if cv < 0 then cv = consts[-cv] else cv = regs[cv + 1] end
-        regs[a + 1] = bv > cv
-      elseif op == 37 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        local cv = c
-        if cv < 0 then cv = consts[-cv] else cv = regs[cv + 1] end
-        regs[a + 1] = bv >= cv
-      elseif op == 7 then
-        for i = 1, b do
-          regs[a + i] = nil
-        end
-      elseif op == 22 then
-        regs[a + 1] = b ~= 0
-      elseif op == 6 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        regs[a + 1] = -bv
-      elseif op == 29 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        regs[a + 1] = not bv
-      elseif op == 14 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        regs[a + 1] = #bv
-      elseif op == 5 then
-        local cnt = b
-        if cnt < 0 then
-          cnt = va.n
-        end
-        for i = 1, cnt do
-          regs[a + i] = va[i]
-        end
-        top0 = a + cnt
-      elseif op == 3 then
-        if b > 0 then
-          regs[a + 1] = tableCreate(b)
-        else
-          regs[a + 1] = {}
-        end
-      elseif op == 33 then
-        local t = regs[a + 1]
-        local cnt = top0 - b
-        for i = 1, cnt do
-          t[c + i - 1] = regs[b + i]
-        end
-      elseif op == 27 then
-        cells[a + 1] = {}
-      elseif op == 13 then
-        local child = children[b + 1]
-        local ups = tableCreate(c)
-        for i = 1, c do
-          local dop = OP[pc + i - 1]
-          local da = A[pc + i - 1]
-          if dop == 23 then
-            local cell = cells[da + 1]
-            if not cell then
-              cell = {}
-              cells[da + 1] = cell
-            end
-            ups[i] = cell
-          elseif dop == 8 then
-            ups[i] = upvals[da + 1]
-          end
-        end
-        pc += c
-        local clos
-        clos = function(...)
-          return self:run(child, ups, (hostGetfenv and hostGetfenv(clos)) or env0, ...)
-        end
-        if hostSetfenv then
-          hostSetfenv(clos, fenv)
-        end
-        compiled[clos] = { proto = child, upvals = ups }
-        regs[a + 1] = clos
-      elseif op == 12 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        regs[a + 1] = fenv[bv]
-      elseif op == 15 then
-        local bv = b
-        if bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end
-        fenv[bv] = regs[a + 1]
-      elseif op == 23 or op == 8 then
-        error("prom-uvm: upvalue descriptor executed outside Closure", 0)
-      else
-        error(
-          "prom-uvm: bad opcode "
-            .. tostring(op)
-            .. " at pc "
-            .. tostring(pc - 1)
-            .. " (layout mismatch?)",
-          0
-        )
-      end
-    end
+m=true
+ else
 
-    if not tailReq then
-      return
-    end
-    proto = tailReq.proto
-    upvals = tailReq.upvals
-    fenv = tailReq.fenv
-    argPack = tailReq.pack
-  end
-end,
-  F = function(self)
-    local containerLen = bufferLen(R)
-    if containerLen < 8 or readu32(R, 0) ~= 1297503568 then
-      error("prom-uvm: bad container magic", 0)
-    end
-    local version = readu8(R, 4)
-    if version ~= 6 then
-      error("prom-uvm: unsupported container version " .. tostring(version), 0)
-    end
-    -- flags u8 + reserved u16 skipped; root proto starts at offset 8.
-    local root = self:decode({ p = 8, len = containerLen, idx = 0 }, 0)
-    local rootClosure
-    rootClosure = function(...)
-      return self:run(root, {}, (hostGetfenv and hostGetfenv(rootClosure)) or env0, ...)
-    end
-    if hostSetfenv then
-      hostSetfenv(rootClosure, env0)
-    end
-    compiled[rootClosure] = { proto = root, upvals = {} }
-    return rootClosure
-  end,
+return E(r(W,L+2,(L+1)+t))
+end
+ elseif
+ T==30
+ then
+ local E=z[S+1];
+if E then
+ W[L+1]=E[1]
+else
+ W[L+1]=nil
+ end
+ elseif
+ T==31
+ then
+ z[L+1][1]=W[S+1]
+elseif
+ T==18
+ then
+ e=L+1
+ elseif
+ T==36
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+if not E then
+e=L+1
+ end
+ elseif
+ T==1
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+if E then
+e=L+1
+ end
+ elseif
+ T==38
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+local o=f;
+if o<0 then o=H[-o]else o=W[o+1]end;
+W[L+1]=E[o]
+elseif
+ T==21
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+local o=f;
+if o<0 then o=H[-o]else o=W[o+1]end;
+W[L+1][E]=o
+ elseif
+ T==40
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+local o=f;
+if o<0 then o=H[-o]else o=W[o+1]end;
+W[L+1]=E+o
+ elseif
+ T==35
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+local o=f;
+if o<0 then o=H[-o]else o=W[o+1]end;
+W[L+1]=E-o
+ elseif
+ T==25
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+local o=f;
+if o<0 then o=H[-o]else o=W[o+1]end;
+W[L+1]=E*o
+ elseif
+ T==17
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+local o=f;
+if o<0 then o=H[-o]else o=W[o+1]end;
+W[L+1]=E/o
+ elseif
+ T==28
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+local o=f;
+if o<0 then o=H[-o]else o=W[o+1]end;
+W[L+1]=E//o
+ elseif
+ T==9
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+local o=f;
+if o<0 then o=H[-o]else o=W[o+1]end;
+W[L+1]=E%o
+ elseif
+ T==24
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+local o=f;
+if o<0 then o=H[-o]else o=W[o+1]end;
+W[L+1]=E^o
+ elseif
+ T==11
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+local o=f;
+if o<0 then o=H[-o]else o=W[o+1]end;
+W[L+1]=E..o
+ elseif
+ T==16
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+local o=f;
+if o<0 then o=H[-o]else o=W[o+1]end;
+W[L+1]=E==o
+ elseif
+ T==19
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+local o=f;
+if o<0 then o=H[-o]else o=W[o+1]end;
+W[L+1]=E~=o
+ elseif
+ T==42
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+local o=f;
+if o<0 then o=H[-o]else o=W[o+1]end;
+W[L+1]=E<o
+ elseif
+ T==4
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+local o=f;
+if o<0 then o=H[-o]else o=W[o+1]end;
+W[L+1]=E<=o
+ elseif
+ T==10
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+local o=f;
+if o<0 then o=H[-o]else o=W[o+1]end;
+W[L+1]=E>o
+ elseif
+ T==37
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+local o=f;
+if o<0 then o=H[-o]else o=W[o+1]end;
+W[L+1]=E>=o
+ elseif
+ T==7
+ then
+
+for E=1,S,1 do
+W[L+E]=nil
+ end
+ elseif
+ T==22
+ then
+
+W[L+1]=S~=0
+ elseif
+ T==6
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+W[L+1]=-E
+ elseif
+ T==29
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+W[L+1]=not E
+ elseif
+ T==14
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+W[L+1]=#E
+ elseif
+ T==5
+ then
+
+local E=S;
+if E<0 then
+E=s.n
+ end;
+for E=1,E,1 do
+W[L+E]=s[E]
+end;
+b=L+E
+ elseif
+ T==3
+ then
+
+if S>0 then
+W[L+1]=K(S)
+else
+
+W[L+1]={}
+end
+ elseif
+ T==33
+ then
+ local E=W[L+1];
+local o=b-S;
+for o=1,o,1 do
+E[(f+o)-1]=W[S+o]
+end
+ elseif
+ T==27
+ then
+
+Z[L+1]={}
+elseif
+ T==13
+ then
+
+local T=y[S+1];
+local r=K(f);
+for E=1,f,1 do
+local o=c[(e+E)-1];
+local t=p[(e+E)-1];
+if o==23 then
+local o=Z[t+1];
+if not o then
+o={};
+Z[t+1]=o
+ end;
+r[E]=o
+ elseif
+ o==8
+ then
+
+r[E]=z[t+1]
+end
+ end;
+e+=f;
+local g;
+g=function(...)
+return E:run(T,r,(w and w(g))or o,...)
+end;
+if t then
+ t(g,d)
+end;
+n[g]={proto=T;upvals=r};
+W[L+1]=g
+ elseif
+ T==12
+ then
+ local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+W[L+1]=d[E]
+elseif
+ T==15
+ then
+
+local E=S;
+if E<0 then E=H[-E]else E=W[E+1]end;
+d[E]=W[L+1]
+elseif
+ T==23 or T==8
+ then
+
+error("prom-uvm: upvalue descriptor executed outside Closure",0)
+else
+
+error(
+"prom-uvm: bad opcode "..(
+tostring(T)..(
+" at pc "..(
+tostring(e-1)..
+" (layout mismatch?)"
+)
+)
+)
+,
+0
+)
+end
+ end;
+if not h then
+ return
+ end;
+S=h.proto;
+z=h.upvals;
+d=h.fenv;
+f=h.pack
+ end
+ end
+;
+F
+=
+function(d)
+local S=f(E);
+if S<8 or L(E,0)~=1297503568 then
+ error("prom-uvm: bad container magic",0)
+end;
+local z=T(E,4);
+if z~=6 then
+ error("prom-uvm: unsupported container version "..tostring(z),0)
+end;
+local K=d:decode({p=8,len=S;idx=0},0);
+local r;
+r=function(...)
+return d:run(K,{},(w and w(r))or o,...)
+end;
+if t then
+ t(r,o)
+end;
+n[r]={proto=K,upvals={}};
+return r
+ end
 }):F()

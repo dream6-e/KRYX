@@ -33,9 +33,31 @@ pub fn pack_source(src: &str) -> String {
     loader::render(&base85::encode(&comp))
 }
 
+/// Phase 3 (PLAN §4.4): pack the prom-uvm VM body and its container as two
+/// independent base85(LZMA) payloads.  Unlike `pack_source` there is no
+/// name header (the VM body needs no trusted `load` lookup) and the two
+/// segments share nothing, so either can be swapped/rebuilt on its own.
+pub fn pack_double(vm_src: &str, container: &[u8]) -> String {
+    let vm_payload = base85::encode(&lzma::compress(vm_src.as_bytes()));
+    let container_payload = base85::encode(&lzma::compress(container));
+    loader::render_double(&vm_payload, &container_payload)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_double_has_no_name_header_or_hook_hunt() {
+        let out = pack_double("return 1", b"\x50\x55\x56\x4d\x02\x00\x00\x00");
+        assert!(!out.contains("__PAYLOAD"));
+        // The single-payload container embeds the loader name table in
+        // plaintext-before-compression; the double VM segment must not
+        // need it (nothing readable survives compression either way, so
+        // this pins the template shape: decoder head + two segments).
+        assert!(out.starts_with("return(function()local a,Z,l,f,x,b,R,L,O,Y,E,m="));
+        assert!(!out.contains("prom-uvm"));
+    }
 
     #[test]
     fn container_carries_the_names() {

@@ -1,0 +1,17 @@
+[package]
+name = "prom-uvm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standalone custom register VM (final layer, Luau-only) for the Prometheus0x5b Lua obfuscator"
+
+# Dependency direction (PLAN §2.3): prom-uvm depends on prom-core's frontend
+# (lex/parse/ast/bind) only; prom-core never depends on prom-uvm. The VM
+# compiler/opcode/layout/encoder/runtime in this crate are all new code.
+
+[[bin]]
+name = "prom-uvm"
+path = "src/main.rs"
+
+[dependencies]
+prom-core = { path = "../prom-core" }

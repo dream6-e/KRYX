@@ -5,3 +5,9 @@
 # cargo 构建产物
 Prometheus-Rust/src/target/
 target/
+
+# Arena agent workspace scratch
+.arena/
+
+# Python bytecode
+__pycache__/

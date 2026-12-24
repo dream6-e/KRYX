@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["prom-core", "prom-cli"]
+members = ["prom-core", "prom-cli", "prom-uvm"]
 
 [workspace.package]
 version = "0.3.0"
