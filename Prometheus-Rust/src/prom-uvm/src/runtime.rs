@@ -16,28 +16,25 @@
 //! `bit32.bxor(<core> and <P> or <Q>,<K>) <CMP> <C> and <D>`,
 //! followed by paren-free constant-watermark opaque forms: an
 //! always-false splice operand inside the selector's or-chain
-//! (`or k<LIT and k or`) and one always-true and-form at the tail
-//! (`and k<=LIT and k`). In every comparison only one operand is
-//! obfuscated (a scaled `op`, the bound watermark variable `k`,
-//! or the state magic `y`); the other operand is written directly
-//! as a plain five-digit literal drawn from the interval that
-//! preserves the comparison's fixed outcome (for `k`/`y`, the side
-//! of the current bound value that keeps <=/>= always true and
-//! </> always false). `k` is a five-digit constant bound once at
-//! dispatch start (`local k = ...` beside `y`), so each form is a
-//! fixed truthy constant (tail) or a fixed false operand (splice)
-//! in rotating shapes, adding no paren nesting. The core
+//! (`or k<k and k or`) and one always-true bxor comparison at the
+//! tail (`and bxor(k<=k and k or <X>,<K>) >= <C>`), whose selector
+//! picks `k` (or the fallback constant) with `k` compared against
+//! itself, and whose plain threshold on the other side makes the
+//! comparison hold always. `k` is a five-digit constant bound once
+//! at dispatch start (`local k = ...` beside `y`), so each form is
+//! a fixed truthy constant (tail) or a fixed false operand
+//! (splice) in rotating shapes, adding no paren nesting. The core
 //! test (`op < thr` / `op == w`) is disguised per node (reversed,
 //! scaled or column-aliased forms -- all call-free,
 //! so comparison nesting stays within two levels: the memo bxor
 //! call around one core comparison, never bare `op < t` /
 //! `op == w` or plain +/- shifts) and the P/Q/K/C/D judgement
-//! constants -- like the scaled thresholds and bracket bounds --
-//! are all random five-digit magic numbers
+//! constants -- like the scaled products and thresholds -- are all
+//! random five-digit magic numbers
 //! (10000..=99999), drawn per node so the outer comparison holds
 //! exactly when the core test holds. A state magic `y` is fixed at
-//! dispatch start, reset to its initial value at the top of every
-//! dispatch iteration, and rewritten at every tree branch and leaf entry;
+//! dispatch start, reset at the top of every dispatch iteration,
+//! and rewritten at every tree branch and leaf entry;
 //! at least 60% of the node conditions also reference the current
 //! `y` through an always-true conjunct in the condition tail (quota-forced
 //! per build), and no dispatch condition uses `==` at all (leaf
@@ -144,7 +141,8 @@ struct Gen<'a> {
     k_init: u32,
     /// Value `y` holds at the node currently being emitted
     /// (loop-top reset to `y_init`, then the ancestor branch
-    /// assignment on the path to this node).
+    /// assignment on the path to this node); used to pick the
+    /// plain threshold of the tail bxor comparison.
     y_cur: u32,
     wrap_calls: u32,
     wrap_y: u32,
@@ -414,23 +412,13 @@ impl<'a> Gen<'a> {
     }
 
     /// Draw a plain five-digit literal in `[lo, hi]` (clamped to
-    /// the five-digit range): the directly written, unobfuscated
-    /// operand of a comparison.
+    /// the five-digit range): a threshold written directly as the
+    /// plain operand of a comparison.
     fn pick_between(&mut self, lo: u32, hi: u32) -> u32 {
         let lo = lo.max(10000);
         let hi = hi.min(99999);
         debug_assert!(lo <= hi, "empty five-digit interval {lo}..={hi}");
         lo + self.tree_next() % (hi - lo + 1)
-    }
-
-    /// Plain five-digit literal >= `v` (`v` itself five-digit).
-    fn plain_ge(&mut self, v: u32) -> u32 {
-        self.pick_between(v, 99999)
-    }
-
-    /// Plain five-digit literal <= `v` (`v` itself five-digit).
-    fn plain_le(&mut self, v: u32) -> u32 {
-        self.pick_between(10000, v)
     }
 
     /// Pick a scale `s` so `base * s` lands in the five-digit magic
@@ -448,37 +436,28 @@ impl<'a> Gen<'a> {
     /// (valid wire ids) in one of five equivalent call-free forms --
     /// reversed, scaled or column-aliased comparisons. Never a
     /// bare `op < thr`, never plain +/- shifts and never a nested
-    /// call nested inside the memo bxor. Only the `op` side is
-    /// scaled (obfuscated); the other operand is written directly
-    /// as a plain five-digit literal separator drawn from the
-    /// interval that preserves the test ((thr-1)*s, thr*s] for the
-    /// `<` forms, [(thr-1)*s, thr*s) for the `<=` form against
-    /// thr-1), not as the exact product thr*s.
+    /// call nested inside the memo bxor. Scaled forms put the
+    /// threshold product in the five-digit magic range.
     fn cond_lt(&mut self, thr: u32) -> String {
         match self.pick_variant(5) {
             0 => {
-                let (s, prod) = self.pick_scaled(thr);
-                let ts = self.pick_between((thr - 1) * s + 1, prod);
+                let (s, ts) = self.pick_scaled(thr);
                 format!("{ts} > op * {s}")
             }
             1 => {
-                let (s, prod) = self.pick_scaled(thr);
-                let ts = self.pick_between((thr - 1) * s + 1, prod);
+                let (s, ts) = self.pick_scaled(thr);
                 format!("op * {s} < {ts}")
             }
             2 => {
-                let (s, prod) = self.pick_scaled(thr);
-                let ts = self.pick_between((thr - 1) * s + 1, prod);
+                let (s, ts) = self.pick_scaled(thr);
                 format!("OP[pc - 1] * {s} < {ts}")
             }
             3 => {
-                let (s, prod) = self.pick_scaled(thr - 1);
-                let ts = self.pick_between(prod, thr * s - 1);
+                let (s, ts) = self.pick_scaled(thr - 1);
                 format!("OP[pc - 1] * {s} <= {ts}")
             }
             _ => {
-                let (s, prod) = self.pick_scaled(thr);
-                let ts = self.pick_between((thr - 1) * s + 1, prod);
+                let (s, ts) = self.pick_scaled(thr);
                 format!("{ts} > OP[pc - 1] * {s}")
             }
         }
@@ -486,85 +465,94 @@ impl<'a> Gen<'a> {
 
     /// Disguised core test for a leaf: `op == w` semantics in
     /// injective call-free forms only (positive scaling,
-    /// column alias, reversed operands, plain five-digit bracket
-    /// bounds), written as <=/>= pairs -- no `==` appears in any
-    /// dispatch condition and no call nests inside the memo bxor.
-    /// Invalid op values never false-positive into a leaf body.
-    /// Only the `op` side is scaled (obfuscated); the bracket
-    /// bounds are plain five-digit literals drawn from the
-    /// intervals ((w-1)*s, w*s] and [w*s, (w+1)*s) that keep the
-    /// pair pinpointing exactly `op == w`, rather than repeating
-    /// the exact product w*s on both comparisons.
+    /// column alias, reversed operands), written as
+    /// <=/>= pairs -- no `==` appears in any dispatch condition
+    /// and no call nests inside the memo bxor. Invalid op values
+    /// never false-positive into a leaf body. Scaled products are
+    /// five-digit magic numbers.
     fn cond_eq(&mut self, w: u32) -> String {
-        let (s, ws) = self.pick_scaled(w);
-        let lo = self.pick_between((w - 1) * s + 1, ws);
-        let hi = self.pick_between(ws, (w + 1) * s - 1);
         match self.pick_variant(4) {
-            0 => format!("op * {s} <= {hi} and op * {s} >= {lo}"),
-            1 => format!("OP[pc - 1] * {s} <= {hi} and OP[pc - 1] * {s} >= {lo}"),
-            2 => format!("{lo} <= op * {s} and {hi} >= op * {s}"),
-            _ => format!("{lo} <= OP[pc - 1] * {s} and {hi} >= OP[pc - 1] * {s}"),
+            0 => {
+                let (s, ws) = self.pick_scaled(w);
+                format!("op * {s} <= {ws} and op * {s} >= {ws}")
+            }
+            1 => {
+                let (s, ws) = self.pick_scaled(w);
+                format!("OP[pc - 1] * {s} <= {ws} and OP[pc - 1] * {s} >= {ws}")
+            }
+            2 => {
+                let (s, ws) = self.pick_scaled(w);
+                format!("{ws} >= op * {s} and {ws} <= op * {s}")
+            }
+            _ => {
+                let (s, ws) = self.pick_scaled(w);
+                format!("{ws} >= OP[pc - 1] * {s} and {ws} <= OP[pc - 1] * {s}")
+            }
         }
     }
 
     /// Constant-watermark opaque conjunct for the condition tail,
-    /// in paren-free and-chain form. Only one side of the
-    /// comparison is the bound watermark variable `k`; the other
-    /// side is written directly as a plain five-digit literal
-    /// drawn from the side of `k`'s bound value that keeps the
-    /// shape always true (LIT >= k for `<=`, LIT <= k for `>=`),
-    /// so each shape evaluates to a fixed truthy constant (`k`
-    /// itself or another five-digit `x`). Shapes rotate, adjacent
-    /// shapes never repeat.
-    fn opaque_and(&mut self) -> String {
+    /// as its own memo-style comparison:
+    /// `bxor(<var><=<var> and <var> or <X>,<K2>) <CMP> <C2>`. The
+    /// selector compares the bound variable with itself (always
+    /// true for <=/>=) and picks the variable's value -- or the
+    /// five-digit fallback `X` in the rotated shapes -- then the
+    /// plain threshold `C2` is drawn from the range on the correct
+    /// side of `bxor(selected, K2)` so the comparison holds
+    /// always. It is a sibling call of the outer memo bxor (same
+    /// nesting level, no extra parens), carrying either the `k`
+    /// watermark or, for the >=60% quota, the state magic `y` at
+    /// its current node value.
+    fn opaque_bxor_tail(&mut self, var: &str, base_val: u32) -> String {
         let x = self.five_digit();
         let mut v = self.tree_next() % 4;
         if v == self.prev_opaque {
             v = (v + 1 + self.tree_next() % 3) % 4;
         }
         self.prev_opaque = v;
-        match v {
-            0 => format!("k<={} and k", self.plain_ge(self.k_init)),
-            1 => format!("k>={} and k", self.plain_le(self.k_init)),
-            2 => format!("k<={} and {x}", self.plain_ge(self.k_init)),
-            _ => format!("k>={} and {x}", self.plain_le(self.k_init)),
-        }
-    }
-
-    /// Tail-form variant over the state magic `y` instead of `k`:
-    /// one side is `y`, the other is a plain five-digit literal
-    /// drawn from the side of the current node value `y_cur` that
-    /// keeps the shape always true (LIT >= y_cur for `<=`,
-    /// LIT <= y_cur for `>=`), so each shape evaluates to `y`
-    /// itself or another five-digit constant. Carries the >=60%
-    /// `y`-reference quota at the tail, keeping `y` out of the
-    /// selector (and its paren depth) entirely.
-    fn opaque_and_y(&mut self) -> String {
-        let x = self.five_digit();
-        match self.tree_next() % 4 {
-            0 => format!("y<={} and y", self.plain_ge(self.y_cur)),
-            1 => format!("y>={} and y", self.plain_le(self.y_cur)),
-            2 => format!("y<={} and {x}", self.plain_ge(self.y_cur)),
-            _ => format!("y>={} and {x}", self.plain_le(self.y_cur)),
+        let (pred, sel) = match v {
+            0 => (format!("{var}<={var} and {var} or {x}"), base_val),
+            1 => (format!("{var}>={var} and {var} or {x}"), base_val),
+            2 => (format!("{var}<={var} and {x} or {var}"), x),
+            _ => (format!("{var}>={var} and {x} or {var}"), x),
+        };
+        loop {
+            let key = self.five_digit();
+            let bv = sel ^ key;
+            if !(10000..=99999).contains(&bv) {
+                continue;
+            }
+            // Always-true comparator/threshold pairs for bv: the
+            // plain threshold sits in the five-digit range that
+            // keeps the comparison fixed true.
+            let mut ranges: Vec<(&'static str, u32, u32)> =
+                vec![(">=", 10000, bv), ("<=", bv, 99999)];
+            if bv > 10000 {
+                ranges.push((">", 10000, bv - 1));
+            }
+            if bv < 99999 {
+                ranges.push(("<", bv + 1, 99999));
+            }
+            let (cmp, lo, hi) = ranges[(self.tree_next() as usize) % ranges.len()];
+            let c = self.pick_between(lo, hi);
+            let bx = self.cond_lib("bxor");
+            return format!("{bx}({pred},{key}) {cmp} {c}");
         }
     }
 
     /// Constant-watermark opaque operand spliced into the
     /// selector's or-chain as an always-false middle operand
-    /// (`... or k<LIT and k or Q`): one side is the bound
-    /// watermark variable `k`, the other a plain five-digit
-    /// literal drawn from the side of `k`'s bound value that
-    /// keeps the comparison always false (LIT <= k for `<`,
-    /// LIT >= k for `>`), so the operand contributes nothing and
-    /// the selector value stays exactly P (core true) or Q
-    /// (false). Flat or-chain form -- no parens needed.
+    /// (`... or k<k and k or Q`): the self-comparison is always
+    /// false for </>, so the operand contributes nothing and the
+    /// selector value stays exactly P (core true) or Q (false).
+    /// Flat or-chain form -- no parens needed.
     fn opaque_splice(&mut self) -> String {
         let x = self.five_digit();
         match self.tree_next() % 4 {
-            0 => format!("k<{} and k", self.plain_le(self.k_init)),
-            1 => format!("k>{} and k", self.plain_ge(self.k_init)),
-            2 => format!("k<{} and {x}", self.plain_le(self.k_init)),
-            _ => format!("k>{} and {x}", self.plain_ge(self.k_init)),
+            0 => "k<k and k".to_string(),
+            1 => "k>k and k".to_string(),
+            2 => format!("k<k and {x}"),
+            _ => format!("k>k and {x}"),
         }
     }
 
@@ -624,9 +612,9 @@ impl<'a> Gen<'a> {
             let bx = self.cond_lib("bxor");
             // Constant-watermark opaque forms, paren-free by
             // construction: an always-false splice operand in the
-            // selector's or-chain, one always-true and-form at the
-            // tail. Neither adds nesting beyond the memo idiom's
-            // own two levels (bxor call + core comparison).
+            // selector's or-chain, one always-true bxor comparison
+            // at the tail (a sibling call at the same nesting
+            // level as the memo bxor, never nested inside it).
             let splice = self.opaque_splice();
             let mut out = format!(
                 "{bx}({core} and {p_val} or {splice} or {q_val},{k}) {cmp} {c} and {d}"
@@ -634,9 +622,9 @@ impl<'a> Gen<'a> {
             out.push_str(&format!(
                 " and {}",
                 if use_y {
-                    self.opaque_and_y()
+                    self.opaque_bxor_tail("y", self.y_cur)
                 } else {
-                    self.opaque_and()
+                    self.opaque_bxor_tail("k", self.k_init)
                 }
             ));
             return out;
@@ -1597,14 +1585,36 @@ mod tests {
             "no == in dispatch conditions"
         );
         assert!(
-            conds.iter().all(|c| !["k<=k", "k>=k", "k<k", "k>k", "y<=y", "y>=y", "y<y", "y>y"]
-                .iter()
-                .any(|p| c.contains(p))),
-            "every comparison obfuscates only one side; the other is a plain literal"
-        );
-        assert!(
-            conds.iter().all(|c| !c.contains("bt[")),
-            "no nested calls inside the memo bxor (nesting <= 2 levels)"
+            conds.iter().all(|c| {
+                // The split above consumed the memo call's `bt[`
+                // prefix, so exactly one remains per condition: the
+                // tail watermark call, a sibling of (never nested
+                // inside) the memo bxor.
+                if c.matches("bt[").count() != 1 {
+                    return false;
+                }
+                let open = c.find('(').unwrap_or(usize::MAX);
+                let mut depth = 0i32;
+                let mut close = usize::MAX;
+                for (i, ch) in c.char_indices() {
+                    if i < open {
+                        continue;
+                    }
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = i;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                close != usize::MAX && !c[open + 1..close].contains("bt[")
+            }),
+            "two sibling bxor calls, none nested inside the memo bxor"
         );
         assert!(
             conds.iter().all(|c| {
@@ -1689,13 +1699,15 @@ mod tests {
                 .filter(|t| !t.is_empty())
                 .map(|t| t.parse().unwrap())
                 .collect();
-            // tokens: bt outer/inner indices (two-digit), 22 (core),
-            // then P/Q/K/C/D, the plain-literal comparison operands
-            // and the selected constants -- all five-digit.
-            let tail = &nums[3..];
+            // Numbers are: bt outer/inner indices (two-digit, twice
+            // -- memo and tail calls), the fake core 22, and every
+            // P/Q/K/C/D, splice fallback and tail fallback/key/
+            // threshold constant -- all five-digit. Nothing else.
             assert!(
-                tail.iter().all(|&n| (10000..=99999).contains(&n)),
-                "{s} -> {tail:?}"
+                nums.iter().all(|&n| {
+                    n == 22 || (10..=99).contains(&n) || (10000..=99999).contains(&n)
+                }),
+                "{s} -> {nums:?}"
             );
         }
     }
