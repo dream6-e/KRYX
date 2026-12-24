@@ -46,7 +46,7 @@
 //! keep changing as execution proceeds.
 //!
 //! Outer shape mirrors the dismantled vm.lua 1:1 where our VM has the
-//! same organ: `local R = ...; local __gate__ = {} ...; return ({...}):entry()` single line (the gate anchor local precedes the shell; slot 3 holds a load-time private nonce),
+//! same organ: `local R = ...; return ({...}):entry()` single line (all logic lives in shell fields; the gate state is the `gate` field table),
 //! library captures as table fields dispersed by a per-build shuffle,
 //! method fragments threaded through one numeric-keyed state table
 //! (state slots hold cursor/counters, library calls go through shell
@@ -91,6 +91,7 @@ const KEYS: &[&str] = &[
     "sTagNil", "sTagBool", "sTagInt", "sTagFloat", "sTagStr",
     "sCfgStr", "sCfgInt", "sCfgFloat", "sCfgBool", "sCfgNil",
     "sColOp", "sColA", "sColB", "sColC", "sColConsts", "sColChildren", "sColMeta",
+    "gate", "gatechk", "unx32",
 ];
 
 fn lcg32(mut s: u32) -> u32 {
@@ -131,7 +132,7 @@ const LIB_TABLE: &[(&str, &str)] = &[
     ("tcreate", "table.create"),
     ("unpack", "(table.unpack or unpack)"),
 ];
-const LIB_MATH: &[(&str, &str)] = &[("floor", "math.floor")];
+const LIB_MATH: &[(&str, &str)] = &[("floor", "math.floor"), ("rand", "math.random")];
 const LIB_GLOBAL: &[(&str, &str)] = &[
     ("err", "error"),
     ("typ", "type"),
@@ -199,13 +200,11 @@ struct Gen<'a> {
     /// emit_shares and spliced into the entry fragment via @D:x@.
     derive_code: String,
     /// Running slot index for share values: transformed share at
-    /// anchor[10+idx], chain state at anchor[60+idx].
+    /// gate[10+idx], chain state at gate[60+idx].
     share_idx: u32,
-    /// Name of the chunk-local gate anchor table (`local __gate__ = {}`):
-    /// slot 1 holds the rolling share ticket, slot 2 the call counter.
-    /// It is a closure upvalue of every fragment -- never a shell
-    /// field -- so exported-table tricks cannot read or set it.
-    anchor: String,
+    /// Per-value derivation rows (p, ci, c2, k2, ki) collected by
+    /// derive_value and turned into the entry derivation loop.
+    derive_rows: Vec<(u32, u32, u32, u32, u32)>,
     /// Initial ticket seeded by the entry fragment on every load.
     ticket0: u32,
     /// Rotation used when mixing the load-time private nonce (anchor
@@ -255,7 +254,7 @@ impl<'a> Gen<'a> {
             share_state: layout.mask_seed ^ layout.num_seed.rotate_left(3) ^ 0x2545_F491,
             derive_code: String::new(),
             share_idx: 0,
-            anchor: "__gate__".to_string(),
+            derive_rows: Vec::new(),
             ticket0: layout.mask_seed
                 ^ layout.jump_seed.rotate_left(9)
                 ^ layout.num_seed.rotate_left(17)
@@ -327,18 +326,16 @@ impl<'a> Gen<'a> {
 
     /// Register one share value for entry-time derivation: pick
     /// plain shares (p in the entry derivation, q in the fragment)
-    /// with v = bxor(p, q), append this value's chain-step and mix
-    /// statements to derive_code, and return (slot index, q, ki)
-    /// for the fragment body.
+    /// with v = bxor(p, q), record the derivation row, and return
+    /// (slot index, q, ki) for the fragment body.
     ///
-    /// Entry derives, per value in order: chain state s_i from the
-    /// load-time private nonce (anchor slot 3, previous state kept
-    /// in anchor slot 4) by a rotate/multiply mix, stores s_i at
-    /// anchor[60+i], then mixes the plain share through a
-    /// state-rotated xor and a full xorshift32 round (via scratch
-    /// slot 99) into anchor[10+i]. Fragments invert that mix with
-    /// a statement block (unxorshift steps in reverse order), not
-    /// a paired local rewrite: recovering p statically requires
+    /// Entry derives, per value in order (see build_derive_code):
+    /// chain state s_i from the load-time private nonce (gate
+    /// slot 3) by a rotate/multiply mix, stored at gate[60+i],
+    /// then mixes the plain share through a state-rotated xor and
+    /// a full xorshift32 round into gate[10+i]. Fragments hold no
+    /// p literal: they invert the mix via the shared unx32
+    /// fragment and xor q. Recovering p statically requires
     /// simulating the statement sequence and inverting xorshift
     /// arithmetic wholesale, with the unknown load nonce inside
     /// every chain state.
@@ -351,76 +348,93 @@ impl<'a> Gen<'a> {
         let c2 = self.share_rand() | 1;
         let k2 = 1 + self.share_rand() % 31;
         let ki = 1 + self.share_rand() % 31;
-        let a = self.anchor.clone();
-        let bx = self.lib("bxor");
-        let ba = self.lib("band");
-        let lr = self.lib("lrotate");
-        let ls = self.lib("lshift");
-        let rs = self.lib("rshift");
-        self.derive_code.push_str(&format!(
-            "{a}[4] = {lr}({ba}({bx}({a}[4], {ci}) * {c2}, 4294967295), {k2})\n{a}[{s}] = {a}[4]\n{a}[99] = {bx}({p}, {lr}({a}[4], {ki}))\n{a}[99] = {bx}({a}[99], {ls}({a}[99], 13))\n{a}[99] = {bx}({a}[99], {rs}({a}[99], 17))\n{a}[99] = {bx}({a}[99], {ls}({a}[99], 5))\n{a}[{t}] = {a}[99]\n",
-            s = 60 + idx,
-            t = 10 + idx,
-            a = a, lr = lr, ba = ba, bx = bx, ls = ls, rs = rs,
-            ci = ci, c2 = c2, k2 = k2, p = p, ki = ki
-        ));
+        self.derive_rows.push((p, ci, c2, k2, ki));
         (idx, q, ki)
     }
 
-    /// Fragment-side inverse block (marker template statements):
-    /// unxorshift the stored transformed share in a local temp
-    /// (inverse steps in reverse order), then strip the state
-    /// rotation. There is no syntactic counterpart line to cancel
-    /// against -- the inverse is a whole arithmetic inversion.
-    fn slot_inverse(&self, temp: &str, idx: u32, ki: u32) -> String {
-        let slot = format!("{}[{}]", self.anchor, 10 + idx);
-        let st = format!("{}[{}]", self.anchor, 60 + idx);
-        format!(
-            "local {temp} = {slot}\n{temp} = @S:bxor@({temp}, @S:lshift@({temp}, 5))\n{temp} = @S:bxor@({temp}, @S:lshift@({temp}, 10))\n{temp} = @S:bxor@({temp}, @S:lshift@({temp}, 20))\n{temp} = @S:bxor@({temp}, @S:rshift@({temp}, 17))\n{temp} = @S:bxor@({temp}, @S:lshift@({temp}, 13))\n{temp} = @S:bxor@({temp}, @S:lshift@({temp}, 26))\n{temp} = @S:bxor@({temp}, @S:lrotate@({st}, {ki}))"
-        )
-    }
-
-    /// Gate prologue for one share fragment: the caller must present
-    /// the current ticket (anchor slot 1, seeded by entry and rolled
-    /// by every legitimate share call); on success the counter
-    /// (anchor slot 2) advances and the ticket rolls to a per-fragment
-    /// next value. A fragment called with a fabricated `self` (or no
-    /// ticket) sees anchor slot 1 == nil pre-entry and never matches
-    /// a number, so it booms instead of returning the true value.
-    fn gate_prefix(&mut self) -> String {
-        let a = self.share_rand();
-        let b = self.share_rand();
-        let k = 1 + self.share_rand() % 31;
-        format!(
-            "if tk ~= @TK:x@ then\n  @ERR@\nend\n@TN:x@ = @TN:x@ + 1\n@TK:x@ = @S:bxor@(@S:lrotate@(@S:band@(tk + {a}, 4294967295), {k}), @TN:x@ + {b})"
-        )
+    /// Build the entry-time derivation loop from the registered
+    /// rows: one chain step + one xst32 mix per value over literal
+    /// arrays, instead of per-value statement blocks. Spliced into
+    /// the entry fragment (inside the shell) via @D:x@.
+    fn build_derive_code(&mut self) {
+        let gf = format!("c.{}", self.field("gate"));
+        let bx = self.lib("bxor");
+        let ba = self.lib("band");
+        let lr = self.lib("lrotate");
+        let xs = format!("c:{}", self.field("xst32"));
+        let join = |col: usize| {
+            self.derive_rows
+                .iter()
+                .map(|r| {
+                    let v = match col {
+                        0 => r.0,
+                        1 => r.1,
+                        2 => r.2,
+                        3 => r.3,
+                        _ => r.4,
+                    };
+                    v.to_string()
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let n = self.derive_rows.len();
+        self.derive_code = format!(
+            "local ps = {{{}}}\nlocal cis = {{{}}}\nlocal c2s = {{{}}}\nlocal k2s = {{{}}}\nlocal kis = {{{}}}\nlocal dst = {gf}[3]\nfor di = 1, {n} do\ndst = {lr}({ba}({bx}(dst, cis[di]) * c2s[di], 4294967295), k2s[di])\n{gf}[59 + di] = dst\n{gf}[9 + di] = {xs}({bx}(ps[di], {lr}(dst, kis[di])))\nend",
+            join(0),
+            join(1),
+            join(2),
+            join(3),
+            join(4),
+            gf = gf,
+            bx = bx,
+            ba = ba,
+            lr = lr,
+            xs = xs,
+            n = n
+        );
     }
 
     fn share_one(&mut self, key: &str, v: u32) {
-        let gate = self.gate_prefix();
+        let ga = self.share_rand();
+        let gb = self.share_rand();
+        let gk = 1 + self.share_rand() % 31;
         let (idx, q, ki) = self.derive_value(v);
-        let inv = self.slot_inverse("t", idx, ki);
-        // Masked with the freshly rolled ticket (anchor slot 1 was
-        // just set to it by the gate); the call site re-reads the
-        // anchor after the call and unmasks (see share_call). The
+        let gf = format!("c.{}", self.field("gate"));
+        // Masked with the freshly rolled ticket returned by the
+        // shared gate fragment; the call site re-reads the gate
+        // slot after the call and unmasks (see share_call). The
         // fragment body itself contains no share literal for p --
-        // only anchor slot references and q.
-        let body = format!("{gate}\n{inv}\nreturn @S:bxor@(@S:bxor@(t, {q}), @TK:x@)");
+        // only gate slot references and q.
+        let body = format!(
+            "local nt = @C:gatechk@(tk, {ga}, {gb}, {gk})\nlocal t = @C:unx32@({gf}[{s}])\nt = @S:bxor@(t, @S:lrotate@({gf}[{st}], {ki}))\nreturn @S:bxor@(@S:bxor@(t, {q}), nt)",
+            s = 10 + idx,
+            st = 60 + idx,
+            gf = gf, ga = ga, gb = gb, gk = gk, ki = ki, q = q
+        );
         self.frag(key, ", tk", &body);
     }
 
     fn cfg_frag(&mut self, key: &str, cfg: (u32, u32, u32, u32)) {
         let (rounds, ra, rb, rc) = cfg;
-        let gate = self.gate_prefix();
+        let ga = self.share_rand();
+        let gb = self.share_rand();
+        let gk = 1 + self.share_rand() % 31;
+        let gf = format!("c.{}", self.field("gate"));
+        let mut lines = vec![format!("local nt = @C:gatechk@(tk, {ga}, {gb}, {gk})")];
         let mut comps = Vec::new();
-        let mut blocks = Vec::new();
         for (i, comp) in [rounds, ra, rb, rc].into_iter().enumerate() {
             let (idx, q, ki) = self.derive_value(comp);
             let temp = format!("t{i}");
-            blocks.push(self.slot_inverse(&temp, idx, ki));
-            comps.push(format!("@S:bxor@(@S:bxor@({temp}, {q}), @TK:x@)"));
+            lines.push(format!("local {temp} = @C:unx32@({gf}[{}])", 10 + idx));
+            lines.push(format!(
+                "{temp} = @S:bxor@({temp}, @S:lrotate@({gf}[{}], {ki}))",
+                60 + idx
+            ));
+            comps.push(format!("@S:bxor@(@S:bxor@({temp}, {q}), nt)"));
         }
-        let body = format!("{gate}\n{}\nreturn {}", blocks.join("\n"), comps.join(", "));
+        lines.push(format!("return {}", comps.join(", ")));
+        let body = lines.join("\n");
         self.frag(key, ", tk", &body);
     }
 
@@ -428,8 +442,6 @@ impl<'a> Gen<'a> {
     /// layout value (seeds, offsets, stream domain tags, per-type cfg
     /// quads, proto column keys) from random share literals.
     fn emit_shares(&mut self) {
-        self.derive_code
-            .push_str(&format!("{}[4] = {}[3]\n", self.anchor, self.anchor));
         let l = self.layout;
         let singles: [(&str, u32); 19] = [
             ("sNum", l.num_seed),
@@ -460,6 +472,7 @@ impl<'a> Gen<'a> {
         self.cfg_frag("sCfgFloat", CFG_FLOAT);
         self.cfg_frag("sCfgBool", CFG_BOOL);
         self.cfg_frag("sCfgNil", CFG_NIL);
+        self.build_derive_code();
     }
 
     /// Reference for a library function key: `c.<tab>[<outer>][<inner>]`
@@ -513,13 +526,8 @@ impl<'a> Gen<'a> {
         // Lua evaluates call arguments left-to-right: the getter
         // runs first and rolls the anchor to the next ticket, the
         // second argument then reads that fresh ticket and unmasks.
-        format!(
-            "{}(c:{}({}[1]), {}[1])",
-            self.lib("bxor"),
-            self.field(key),
-            self.anchor,
-            self.anchor
-        )
+        let tr = format!("c.{}[1]", self.field("gate"));
+        format!("{}(c:{}({}), {})", self.lib("bxor"), self.field(key), tr, tr)
     }
 
     fn layout_value(&self, key: &str) -> String {
@@ -596,10 +604,10 @@ impl<'a> Gen<'a> {
                         out.push_str(self.field(key));
                     }
                     "V" => out.push_str(&self.layout_value(key)),
-                    "TK" => out.push_str(&format!("{}[1]", self.anchor)),
-                    "T3" => out.push_str(&format!("{}[3]", self.anchor)),
+                    "TK" => out.push_str(&format!("c.{}[1]", self.field("gate"))),
+                    "T3" => out.push_str(&format!("c.{}[3]", self.field("gate"))),
                     "D" => out.push_str(&self.derive_code),
-                    "TN" => out.push_str(&format!("{}[2]", self.anchor)),
+                    "TN" => out.push_str(&format!("c.{}[2]", self.field("gate"))),
                     "K" => out.push_str(&format!(
                         "[{}]",
                         self.rkeys
@@ -1002,9 +1010,31 @@ impl<'a> Gen<'a> {
         }
         self.push_field("compiled", "setmetatable({}, { __mode = \"k\" })");
         self.push_field("mod32", "4294967296");
+        self.push_field("gate", "{}");
     }
 
     fn emit_cipher_helpers(&mut self) {
+        self.frag(
+            "gatechk",
+            ", tk, ga, gb, gk",
+            r##"if tk ~= @TK:x@ then
+  @ERR@
+end
+@TN:x@ = @TN:x@ + 1
+@TK:x@ = @S:bxor@(@S:lrotate@(@S:band@(tk + ga, 4294967295), gk), @TN:x@ + gb)
+return @TK:x@"##,
+        );
+        self.frag(
+            "unx32",
+            ", x",
+            r##"x = @S:bxor@(x, @S:lshift@(x, 5))
+x = @S:bxor@(x, @S:lshift@(x, 10))
+x = @S:bxor@(x, @S:lshift@(x, 20))
+x = @S:bxor@(x, @S:rshift@(x, 17))
+x = @S:bxor@(x, @S:lshift@(x, 13))
+x = @S:bxor@(x, @S:lshift@(x, 26))
+return x"##,
+        );
         self.frag(
             "lcg",
             ", s",
@@ -1409,7 +1439,8 @@ H[11] = 0"##,
         self.frag(
             "entry",
             "",
-            r##"@TK:x@ = @S:bxor@(@S:lrotate@(@T3:x@, @V:ticketRot@), @S:blen@(R) + @V:ticket@)
+            r##"@T3:x@ = @S:floor@(@S:rand@() * 4294967296)
+@TK:x@ = @S:bxor@(@S:lrotate@(@T3:x@, @V:ticketRot@), @S:blen@(R) + @V:ticket@)
 @TN:x@ = 0
 @D:x@
 local H = {}
@@ -1776,11 +1807,6 @@ end
         self.emit_run();
         let mut out = String::with_capacity(32768);
         out.push_str("local R = ...\n");
-        out.push_str(&format!("local {} = {{}}\n", self.anchor));
-        out.push_str(&format!(
-            "{}[3] = math.floor(math.random() * 4294967296)\n",
-            self.anchor
-        ));
         out.push_str("return ({\n");
         out.push_str(&self.fields.join(",\n"));
         out.push_str(&format!("\n}}):{}()\n", self.field("entry")));
@@ -2115,8 +2141,8 @@ mod tests {
         );
         // vm.lua idiom: single chunk local, one-line minified body whose
         // only string literals are functional (no readable messages).
-        assert!(src.starts_with("local R = ... local __gate__ = {} __gate__[3] = math.floor(math.random() * 4294967296) return ({" ));
-        assert!(src.contains("local __gate__ = {}"), "gate anchor local precedes the shell");
+        assert!(src.starts_with("local R = ... return ({" ));
+        assert!(!src.contains("__gate__"), "no preamble gate local");
         assert!(src.ends_with("()"));
         assert!(!src.contains('\n'));
         assert!(!src.contains("prom-uvm"));
