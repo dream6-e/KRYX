@@ -13,11 +13,15 @@
 //! binary-search tree over wire ids (vm.lua §6 idiom) driven by per-op
 //! descriptors -- no `%%TOKEN%%` substitution over a fixed text. Tree
 //! node conditions all use the vm.lua memo idiom
-//! `bit32.bxor(<core> and <P> or <Q>,<K>) <CMP> <C> and <D>`,
+//! `<OP>(<core> and <P> or <Q>,<K>) <CMP> <C> and <D>`, where
+//! `<OP>` is a per-call randomly drawn bit32 binary operation
+//! (bxor/band/bor/lshift/rshift/lrotate/rrotate through the
+//! aliased two-level subtable; keys are five-digit except shift
+//! counts, which are drawn below 32),
 //! followed by paren-free constant-watermark opaque forms: an
 //! always-false splice operand inside the selector's or-chain
-//! (`or k<k and k or`) and one always-true bxor comparison at the
-//! tail (`and bxor(k<=k and k or <X>,<K>) >= <C>`), whose selector
+//! (`or k<k and k or`) and one always-true bit32 comparison at the
+//! tail (`and <OP>(k<=k and k or <X>,<K>) >= <C>`), whose selector
 //! picks `k` (or the fallback constant) with `k` compared against
 //! itself, and whose plain threshold on the other side makes the
 //! comparison hold always. `k` is a five-digit constant bound once
@@ -26,7 +30,7 @@
 //! (splice) in rotating shapes, adding no paren nesting. The core
 //! test (`op < thr` / `op == w`) is disguised per node (reversed,
 //! scaled or column-aliased forms -- all call-free,
-//! so comparison nesting stays within two levels: the memo bxor
+//! so comparison nesting stays within two levels: the memo bit32
 //! call around one core comparison, never bare `op < t` /
 //! `op == w` or plain +/- shifts) and the P/Q/K/C/D judgement
 //! constants -- like the scaled products and thresholds -- are all
@@ -421,6 +425,56 @@ impl<'a> Gen<'a> {
         lo + self.tree_next() % (hi - lo + 1)
     }
 
+    /// Mirror of the Luau `bit32` binary operations for condition
+    /// generation (unsigned 32-bit results; shift counts >= 32
+    /// yield 0, rotate counts are taken modulo 32).
+    fn bit32_apply(op: &str, a: u32, b: u32) -> u32 {
+        match op {
+            "bxor" => a ^ b,
+            "band" => a & b,
+            "bor" => a | b,
+            "lshift" => {
+                if b >= 32 {
+                    0
+                } else {
+                    a << b
+                }
+            }
+            "rshift" => {
+                if b >= 32 {
+                    0
+                } else {
+                    a >> b
+                }
+            }
+            "lrotate" => a.rotate_left(b % 32),
+            "rrotate" => a.rotate_right(b % 32),
+            _ => unreachable!("unknown bit32 op {op}"),
+        }
+    }
+
+    /// Draw the bit32 operation for one condition call: uniform
+    /// over the bit32 binary family, so memo and tail calls are
+    /// spread across bxor/band/bor/shifts/rotates in every build.
+    fn pick_cond_op(&mut self) -> &'static str {
+        const OPS: &[&str] = &[
+            "bxor", "band", "bor", "lshift", "rshift", "lrotate", "rrotate",
+        ];
+        OPS[(self.tree_next() as usize) % OPS.len()]
+    }
+
+    /// Key/second argument for a condition bit32 call: a five-digit
+    /// magic key for xor/and/or/rotates (rotates reduce it modulo
+    /// 32), a plain shift count below 32 for the shifts (a count
+    /// >= 32 would always yield 0).
+    fn cond_key(&mut self, op: &str) -> u32 {
+        if op == "lshift" || op == "rshift" {
+            self.tree_next() % 32
+        } else {
+            self.five_digit()
+        }
+    }
+
     /// Pick a scale `s` so `base * s` lands in the five-digit magic
     /// range [10000, 99999] (base is a small structural value:
     /// threshold, wire id, or threshold-1).
@@ -492,18 +546,20 @@ impl<'a> Gen<'a> {
     }
 
     /// Constant-watermark opaque conjunct for the condition tail,
-    /// as its own memo-style comparison:
-    /// `bxor(<var><=<var> and <var> or <X>,<K2>) <CMP> <C2>`. The
+    /// as its own memo-style comparison with a randomly drawn
+    /// bit32 operation:
+    /// `<OP>(<var><=<var> and <var> or <X>,<K2>) <CMP> <C2>`. The
     /// selector compares the bound variable with itself (always
     /// true for <=/>=) and picks the variable's value -- or the
     /// five-digit fallback `X` in the rotated shapes -- then the
     /// plain threshold `C2` is drawn from the range on the correct
-    /// side of `bxor(selected, K2)` so the comparison holds
-    /// always. It is a sibling call of the outer memo bxor (same
-    /// nesting level, no extra parens), carrying either the `k`
-    /// watermark or, for the >=60% quota, the state magic `y` at
-    /// its current node value.
-    fn opaque_bxor_tail(&mut self, var: &str, base_val: u32) -> String {
+    /// side of `<OP>(selected, K2)` so the comparison holds
+    /// always (rejection-sampled until that value is five-digit).
+    /// It is a sibling call of the outer memo call (same nesting
+    /// level, no extra parens), carrying either the `k` watermark
+    /// or, for the >=60% quota, the state magic `y` at its current
+    /// node value.
+    fn opaque_tail(&mut self, var: &str, base_val: u32) -> String {
         let x = self.five_digit();
         let mut v = self.tree_next() % 4;
         if v == self.prev_opaque {
@@ -516,9 +572,10 @@ impl<'a> Gen<'a> {
             2 => (format!("{var}<={var} and {x} or {var}"), x),
             _ => (format!("{var}>={var} and {x} or {var}"), x),
         };
+        let op = self.pick_cond_op();
         loop {
-            let key = self.five_digit();
-            let bv = sel ^ key;
+            let key = self.cond_key(op);
+            let bv = Self::bit32_apply(op, sel, key);
             if !(10000..=99999).contains(&bv) {
                 continue;
             }
@@ -535,7 +592,7 @@ impl<'a> Gen<'a> {
             }
             let (cmp, lo, hi) = ranges[(self.tree_next() as usize) % ranges.len()];
             let c = self.pick_between(lo, hi);
-            let bx = self.cond_lib("bxor");
+            let bx = self.cond_lib(op);
             return format!("{bx}({pred},{key}) {cmp} {c}");
         }
     }
@@ -556,11 +613,13 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Wrap a core test in the vm.lua memo idiom:
-    /// `bit32.bxor(<core> and <P> or <Q>,<K>) <CMP> <C> and <D>`.
-    /// P, Q, K, C, D are all random five-digit magic numbers:
-    /// P/Q/K are drawn five-digit, Vp=P^K and Vf=Q^K are required
-    /// five-digit too (rejection sampling), and the comparator /
+    /// Wrap a core test in the vm.lua memo idiom with a randomly
+    /// drawn bit32 operation:
+    /// `<OP>(<core> and <P> or <Q>,<K>) <CMP> <C> and <D>`.
+    /// P, Q, C, D are random five-digit magic numbers; K is a
+    /// five-digit key (a small shift count for lshift/rshift);
+    /// Vp=<OP>(P,K) and Vf=<OP>(Q,K) are required five-digit and
+    /// distinct (rejection sampling), and the comparator /
     /// threshold pair is picked from the valid separators of
     /// (Vp, Vf), so the outer comparison holds exactly when the
     /// core test holds.
@@ -583,12 +642,13 @@ impl<'a> Gen<'a> {
         if use_y {
             self.wrap_y += 1;
         }
+        let op = self.pick_cond_op();
         loop {
-            let k = self.five_digit();
+            let k = self.cond_key(op);
             let p_val = self.five_digit();
             let q_val = self.five_digit();
-            let vp = p_val ^ k;
-            let vf = q_val ^ k;
+            let vp = Self::bit32_apply(op, p_val, k);
+            let vf = Self::bit32_apply(op, q_val, k);
             if vp == vf
                 || !(10000..=99999).contains(&vp)
                 || !(10000..=99999).contains(&vf)
@@ -609,12 +669,12 @@ impl<'a> Gen<'a> {
             }
             let (cmp, c) = cands[(self.tree_next() as usize) % cands.len()];
             let d = self.five_digit();
-            let bx = self.cond_lib("bxor");
+            let bx = self.cond_lib(op);
             // Constant-watermark opaque forms, paren-free by
             // construction: an always-false splice operand in the
-            // selector's or-chain, one always-true bxor comparison
+            // selector's or-chain, one always-true bit32 comparison
             // at the tail (a sibling call at the same nesting
-            // level as the memo bxor, never nested inside it).
+            // level as the memo call, never nested inside it).
             let splice = self.opaque_splice();
             let mut out = format!(
                 "{bx}({core} and {p_val} or {splice} or {q_val},{k}) {cmp} {c} and {d}"
@@ -622,9 +682,9 @@ impl<'a> Gen<'a> {
             out.push_str(&format!(
                 " and {}",
                 if use_y {
-                    self.opaque_bxor_tail("y", self.y_cur)
+                    self.opaque_tail("y", self.y_cur)
                 } else {
-                    self.opaque_bxor_tail("k", self.k_init)
+                    self.opaque_tail("k", self.k_init)
                 }
             ));
             return out;
@@ -1616,6 +1676,29 @@ mod tests {
             }),
             "two sibling bxor calls, none nested inside the memo bxor"
         );
+        // Condition calls are spread over multiple bit32 operations,
+        // not bxor alone (memo inner index from the segment head,
+        // tail inner index from its bt[...] call).
+        let mut cond_ops = std::collections::HashSet::new();
+        for c in &conds {
+            if let Some(i) = c.find("][") {
+                if let Some(j) = c[i..].find("](") {
+                    cond_ops.insert(&c[i + 2..i + j]);
+                }
+            }
+            if let Some(i) = c.rfind("bt[") {
+                let rest = &c[i + 3..];
+                if let Some(j) = rest.find("][") {
+                    if let Some(k) = rest[j..].find("](") {
+                        cond_ops.insert(&rest[j + 2..j + k]);
+                    }
+                }
+            }
+        }
+        assert!(
+            cond_ops.len() >= 4,
+            "multiple bit32 ops spread across conditions: {cond_ops:?}"
+        );
         assert!(
             conds.iter().all(|c| {
                 let (mut d, mut m) = (0i32, 0i32);
@@ -1699,14 +1782,14 @@ mod tests {
                 .filter(|t| !t.is_empty())
                 .map(|t| t.parse().unwrap())
                 .collect();
-            // Numbers are: bt outer/inner indices (two-digit, twice
-            // -- memo and tail calls), the fake core 22, and every
-            // P/Q/K/C/D, splice fallback and tail fallback/key/
-            // threshold constant -- all five-digit. Nothing else.
+            // Numbers are: bt outer/inner indices (<= 99, twice --
+            // memo and tail calls), the fake core 22, shift counts
+            // (< 32) when a shift op is drawn, and every P/Q/K/C/D,
+            // splice fallback and tail fallback/key/threshold
+            // constant -- five-digit. Nothing else.
             assert!(
-                nums.iter().all(|&n| {
-                    n == 22 || (10..=99).contains(&n) || (10000..=99999).contains(&n)
-                }),
+                nums.iter()
+                    .all(|&n| n <= 99 || (10000..=99999).contains(&n)),
                 "{s} -> {nums:?}"
             );
         }
