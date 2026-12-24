@@ -52,11 +52,13 @@ fn lcg32(mut s: u32) -> u32 {
 }
 
 
-/// Library-function groups routed through the chunk-local two-level
-/// numeric tables (`local a = {}`, `a[<outer>] = { [<inner>] = fn }`,
-/// calls `a[<outer>][<inner>](...)`). Outer indices are per library,
-/// inner keys per function; both drawn per build, distinct within
-/// their scope.
+/// Library-function groups captured in the chunk preamble. Only the
+/// bit32 group goes through the two-level numeric table
+/// (`local a = {}`, `a[<outer>] = { [<inner>] = fn }`, calls
+/// `a[<outer>][<inner>](...)`); every other group is a plain local
+/// (`local bu8 = buffer.readu8`, called as `bu8(...)`). Table outer
+/// indices are per library, inner keys per function; both drawn per
+/// build, distinct within their scope.
 const LIB_BIT32: &[(&str, &str)] = &[
     ("bxor", "bit32.bxor"),
     ("band", "bit32.band"),
@@ -100,23 +102,29 @@ fn draw_distinct(st: &mut u32, used: &mut Vec<u32>, lo: u32, span: u32) -> u32 {
     }
 }
 
-/// Build semantic-key -> `a[<outer>][<inner>]` references plus the
-/// preamble assignment lines, per build.
+/// Build semantic-key -> reference strings plus the preamble lines,
+/// per build. bit32 keys map to `a[<outer>][<inner>]` (two-level
+/// numeric table, one assignment line); all other keys map to their
+/// plain local name and get a `local <key> = <expr>` preamble line.
 fn build_lib_table(layout: &Layout) -> (BTreeMap<&'static str, String>, Vec<String>) {
     let mut st = layout.str_seed ^ layout.num_seed.rotate_left(5) ^ 0x51AB_3F9D;
     let mut map: BTreeMap<&'static str, String> = BTreeMap::new();
     let mut lines: Vec<String> = Vec::new();
     let mut outers: Vec<u32> = Vec::new();
-    for group in [LIB_BIT32, LIB_BUFFER, LIB_TABLE, LIB_MATH, LIB_GLOBAL] {
-        let o = draw_distinct(&mut st, &mut outers, 10, 90);
-        let mut inners: Vec<u32> = Vec::new();
-        let mut entries: Vec<String> = Vec::new();
+    let o = draw_distinct(&mut st, &mut outers, 10, 90);
+    let mut inners: Vec<u32> = Vec::new();
+    let mut entries: Vec<String> = Vec::new();
+    for (key, expr) in LIB_BIT32 {
+        let i = draw_distinct(&mut st, &mut inners, 10, 90);
+        map.insert(key, format!("a[{o}][{i}]"));
+        entries.push(format!("[{i}] = {expr}"));
+    }
+    lines.push(format!("a[{o}] = {{ {} }}", entries.join(", ")));
+    for group in [LIB_BUFFER, LIB_TABLE, LIB_MATH, LIB_GLOBAL] {
         for (key, expr) in group {
-            let i = draw_distinct(&mut st, &mut inners, 10, 90);
-            map.insert(key, format!("a[{o}][{i}]"));
-            entries.push(format!("[{i}] = {expr}"));
+            map.insert(key, key.to_string());
+            lines.push(format!("local {key} = {expr}"));
         }
-        lines.push(format!("a[{o}] = {{ {} }}", entries.join(", ")));
     }
     (map, lines)
 }
@@ -193,15 +201,17 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// `a[<outer>][<inner>]` reference for a library function key.
+    /// Reference for a library function key: `a[<outer>][<inner>]`
+    /// for bit32 keys, the plain local name for everything else.
     fn lib(&self, key: &str) -> &str {
         self.libmap
             .get(key)
             .unwrap_or_else(|| panic!("unknown library key {key}"))
     }
 
-    /// `@S:key@` expansion: library functions go through the `a`
-    /// tables; the three value fields stay table fields on `c`.
+    /// `@S:key@` expansion: bit32 functions go through the `a`
+    /// table, other library functions are plain locals; the three
+    /// value fields stay table fields on `c`.
     fn lib_ref(&self, key: &str) -> String {
         match key {
             "mod32" | "env0" | "compiled" => format!("c.{}", self.field(key)),
