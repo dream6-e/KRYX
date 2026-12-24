@@ -16,9 +16,11 @@
 //! (10000..=99999), drawn per node so the outer comparison holds
 //! exactly when the core test holds. A state magic `y` is fixed at
 //! dispatch start and rewritten at every tree branch and leaf entry;
-//! about half the node conditions also reference the current `y`
-//! through an always-true test inside the selector, so the judgement
-//! constants keep changing as execution proceeds.
+//! at least 60% of the node conditions also reference the current
+//! `y` through an always-true test inside the selector (quota-forced
+//! per build), and no dispatch condition uses `==` at all (leaf
+//! equality is written as <=/>= pairs), so the judgement constants
+//! keep changing as execution proceeds.
 //!
 //! Outer shape mirrors the dismantled vm.lua 1:1 where our VM has the
 //! same organ: `local R = ...; return ({...}):entry()` single line,
@@ -59,6 +61,8 @@ struct Gen<'a> {
     tree_state: u32,
     prev_variant: u32,
     y_init: u32,
+    wrap_calls: u32,
+    wrap_y: u32,
     fields: Vec<String>,
 }
 
@@ -80,6 +84,8 @@ impl<'a> Gen<'a> {
             prev_variant: u32::MAX,
             y_init: 10000
                 + (layout.mask_seed ^ layout.num_seed.rotate_left(3) ^ layout.jump_seed) % 90000,
+            wrap_calls: 0,
+            wrap_y: 0,
             fields: Vec::new(),
         }
     }
@@ -287,33 +293,36 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Disguised core test for a leaf: `op == w` in injective forms
-    /// only (bxor bijection, positive scaling, column alias), so
-    /// invalid op values never false-positive into a leaf body.
-    /// Never a bare `op == w`. Bxor keys/results and scaled products
-    /// are five-digit magic numbers.
+    /// Disguised core test for a leaf: `op == w` semantics in
+    /// injective forms only (bxor bijection, positive scaling,
+    /// column alias), written as <=/>= pairs -- no `==` appears in
+    /// any dispatch condition. Invalid op values never
+    /// false-positive into a leaf body. Bxor keys/results and
+    /// scaled products are five-digit magic numbers.
     fn cond_eq(&mut self, w: u32) -> String {
         match self.pick_variant(5) {
             0 => {
                 let (k, r) = self.pick_bxor5(w);
-                format!("bit32.bxor(op,{k}) == {r}")
+                format!("bit32.bxor(op,{k}) <= {r} and bit32.bxor(op,{k}) >= {r}")
             }
             1 => {
                 let (k, r) = self.pick_bxor5(w);
-                format!("bit32.bxor(OP[pc - 1],{k}) == {r}")
+                format!(
+                    "bit32.bxor(OP[pc - 1],{k}) <= {r} and bit32.bxor(OP[pc - 1],{k}) >= {r}"
+                )
             }
             2 => {
                 let (s, ws) = self.pick_scaled(w);
-                format!("op * {s} == {ws}")
+                format!("op * {s} <= {ws} and op * {s} >= {ws}")
             }
             3 => {
                 let (s, ws) = self.pick_scaled(w);
-                format!("OP[pc - 1] * {s} == {ws}")
+                format!("OP[pc - 1] * {s} <= {ws} and OP[pc - 1] * {s} >= {ws}")
             }
             _ => {
                 let (s, ws) = self.pick_scaled(w);
                 let (k, r) = self.pick_bxor5(ws);
-                format!("bit32.bxor(op * {s},{k}) == {r}")
+                format!("bit32.bxor(op * {s},{k}) <= {r} and bit32.bxor(op * {s},{k}) >= {r}")
             }
         }
     }
@@ -344,7 +353,7 @@ impl<'a> Gen<'a> {
             },
             3 => {
                 let k = self.five_digit();
-                format!("bit32.bxor(y,{k}) == bit32.bxor(y,{k})")
+                format!("bit32.bxor(y,{k}) <= bit32.bxor(y,{k})")
             }
             _ => {
                 let m = [32767u32, 65535][(self.tree_next() % 2) as usize];
@@ -362,9 +371,24 @@ impl<'a> Gen<'a> {
     /// (Vp, Vf), so the outer comparison holds exactly when the
     /// core test holds.
     fn wrap_condition(&mut self, core: String) -> String {
-        // About half the nodes also weave the current `y` into the
-        // selector test as an always-true conjunct.
-        let core = if self.tree_next() % 2 == 0 {
+        // Most nodes weave the current `y` into the selector test
+        // as an always-true conjunct: drawn with 3/4 probability
+        // and quota-forced so at least 60% of the 83 dispatch
+        // conditions (41 internal + 42 leaves) reference `y` in
+        // every build.
+        self.wrap_calls += 1;
+        let use_y = if self.wrap_calls <= 83
+            && self.wrap_y < 50
+            && (50 - self.wrap_y) >= (83 - self.wrap_calls + 1)
+        {
+            true
+        } else {
+            self.tree_next() % 4 != 0
+        };
+        if use_y {
+            self.wrap_y += 1;
+        }
+        let core = if use_y {
             let yt = self.y_test();
             format!("{core} and {yt}")
         } else {
@@ -382,8 +406,9 @@ impl<'a> Gen<'a> {
             {
                 continue;
             }
-            let mut cands: Vec<(&'static str, u32)> =
-                vec![("==", vp), ("~=", vf)];
+            // Inequality comparators only: no `==` (or `~=`)
+            // anywhere in dispatch conditions.
+            let mut cands: Vec<(&'static str, u32)> = Vec::new();
             if vp > vf {
                 cands.push((">=", vp));
                 cands.push((">", vf));
@@ -1352,9 +1377,32 @@ mod tests {
             "no bare threshold comparisons"
         );
         // State magic `y`: initialized once, rewritten at branches
-        // and leaves, referenced by many node conditions.
+        // and leaves, referenced by at least 60% of node conditions;
+        // no dispatch condition contains `==`.
         assert!(src.contains("local y = "));
         assert!(src.matches(" y = ").count() >= 100, "y rewritten along paths");
+        let conds: Vec<&str> = src
+            .split("if bit32.bxor(")
+            .skip(1)
+            .map(|seg| seg.split(" then").next().unwrap_or(""))
+            .collect();
+        assert!(conds.len() >= 80, "wrapped dispatch conditions: {}", conds.len());
+        let with_y = conds
+            .iter()
+            .filter(|c| {
+                c.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                    .any(|t| t == "y")
+            })
+            .count();
+        assert!(
+            with_y * 100 >= conds.len() * 60,
+            "y referenced by {with_y}/{} conditions (<60%)",
+            conds.len()
+        );
+        assert!(
+            conds.iter().all(|c| !c.contains("==")),
+            "no == in dispatch conditions"
+        );
         // vm.lua idiom: single chunk local, one-line minified body whose
         // only string literals are functional (no readable messages).
         assert!(src.starts_with("local R = ... return ({"));
