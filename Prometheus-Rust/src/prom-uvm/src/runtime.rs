@@ -317,10 +317,30 @@ impl<'a> Gen<'a> {
         self.share_state
     }
 
+    /// Rolling-index secret pair for one share fragment: `sk1` mixes
+    /// the load-time private nonce (anchor slot 3) with the rolling
+    /// call index (anchor slot 2); `sk2` is the same value through a
+    /// different syntactic shape (band-wrapped). Both are runtime-only
+    /// quantities -- a static evaluator sees anchor references it
+    /// cannot resolve, and no subexpression of the gated share forms
+    /// below evaluates to the true value from literals alone: the
+    /// secret enters every share literal and cancels only when the
+    /// expression is actually evaluated with the live index/nonce.
+    fn sk_pair(&mut self) -> (String, String) {
+        let kf = 1 + self.share_rand() % 31;
+        let cm = self.share_rand();
+        let core = format!("@S:bxor@(@S:lrotate@(@T3:x@, {kf}), @TN:x@ * {cm})");
+        let sk2 = format!("@S:band@({core} + 0, 4294967295)");
+        (core, sk2)
+    }
+
     /// Lua expression (marker template) computing `v` from two random
-    /// share literals -- the value itself never appears in the shell,
-    /// so seeds/offsets/tags/cfgs/column keys are not readable literals.
-    fn share_expr(&mut self, v: u32) -> String {
+    /// share literals entangled with the rolling-index secret pair:
+    /// every form reduces to the plain two-share value only when
+    /// `sk1 == sk2` at runtime (same call index, same load nonce).
+    /// The value itself never appears in the shell, and neither do
+    /// its generating literals in evaluable form.
+    fn share_expr(&mut self, v: u32, sk1: &str, sk2: &str) -> String {
         let pick = self.share_rand() % 3;
         let r = self.share_rand();
         match pick {
@@ -328,18 +348,20 @@ impl<'a> Gen<'a> {
                 let k = 1 + r % 31;
                 let b = self.share_rand();
                 let a = v ^ b.rotate_left(k);
-                format!("@S:bxor@({a}, @S:lrotate@({b}, {k}))")
+                format!(
+                    "@S:bxor@(@S:bxor@({a}, @S:lrotate@(@S:bxor@({b}, {sk1}), {k})), @S:lrotate@({sk2}, {k}))"
+                )
             }
             1 => {
                 let a = r;
                 let b = v.wrapping_sub(a);
-                format!("@S:band@({a} + {b}, 4294967295)")
+                format!("@S:band@({a} + {b} + {sk1} - {sk2}, 4294967295)")
             }
             _ => {
                 let b = r;
                 let c = self.share_rand();
                 let a = (v ^ c).wrapping_add(b);
-                format!("@S:bxor@(@S:band@({a} - {b}, 4294967295), {c})")
+                format!("@S:bxor@(@S:band@({a} - {b} - {sk1} + {sk2}, 4294967295), {c})")
             }
         }
     }
@@ -362,7 +384,8 @@ impl<'a> Gen<'a> {
 
     fn share_one(&mut self, key: &str, v: u32) {
         let gate = self.gate_prefix();
-        let expr = self.share_expr(v);
+        let (sk1, sk2) = self.sk_pair();
+        let expr = self.share_expr(v, &sk1, &sk2);
         // Masked with the freshly rolled ticket (anchor slot 1 was
         // just set to it by the gate): the fragment body alone no
         // longer evaluates to the true value; the call site re-reads
@@ -374,12 +397,13 @@ impl<'a> Gen<'a> {
     fn cfg_frag(&mut self, key: &str, cfg: (u32, u32, u32, u32)) {
         let (rounds, ra, rb, rc) = cfg;
         let gate = self.gate_prefix();
+        let (sk1, sk2) = self.sk_pair();
         let body = format!(
             "{gate}\nreturn @S:bxor@({}, @TK:x@), @S:bxor@({}, @TK:x@), @S:bxor@({}, @TK:x@), @S:bxor@({}, @TK:x@)",
-            self.share_expr(rounds),
-            self.share_expr(ra),
-            self.share_expr(rb),
-            self.share_expr(rc)
+            self.share_expr(rounds, &sk1, &sk2),
+            self.share_expr(ra, &sk1, &sk2),
+            self.share_expr(rb, &sk1, &sk2),
+            self.share_expr(rc, &sk1, &sk2)
         );
         self.frag(key, ", tk", &body);
     }
