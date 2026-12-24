@@ -45,7 +45,7 @@ pub type Res<T> = Result<T, Error>;
 
 // library surface: Config/Pipeline/SourceMap/trace/presets, plus a one-call obfuscate
 pub use lex::LuaVersion;
-pub use pipeline::{Config, Pipeline, StepSpec};
+pub use pipeline::{Config, Pipeline};
 pub use sourcemap::SourceMap;
 
 pub mod traceback {

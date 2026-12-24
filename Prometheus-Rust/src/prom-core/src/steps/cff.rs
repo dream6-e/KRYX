@@ -82,26 +82,3 @@ impl Step for Cff {
     }
 }
 
-/// AST-level control-flow flattening only: the transform the Cff step
-/// applies in the preset route (per-function block dispatch via
-/// `flatten_dispatch`), without VM compilation and without any other
-/// step. Used by the prom-uvm runtime route.
-pub struct FlattenDispatch;
-
-impl FlattenDispatch {
-    pub fn new(spec: &StepSpec) -> Result<FlattenDispatch, Error> {
-        Settings::parse(spec, "FlattenDispatch", &[])?;
-        Ok(FlattenDispatch)
-    }
-}
-
-impl Step for FlattenDispatch {
-    fn name(&self) -> &'static str {
-        "FlattenDispatch"
-    }
-
-    fn apply(&mut self, ast: &mut Ast, ctx: &mut StepCtx) -> Result<Option<Ast>, Error> {
-        crate::steps::flatten_dispatch(ast, ctx.rng);
-        Ok(None)
-    }
-}

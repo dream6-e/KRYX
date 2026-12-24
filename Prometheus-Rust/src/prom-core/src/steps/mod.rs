@@ -1105,7 +1105,6 @@ pub fn make(spec: &StepSpec) -> Result<Box<dyn Step>, Error> {
         "AddVararg" => Box::new(add_vararg::AddVararg::new(spec)?),
         "SplitStrings" => Box::new(split_strings::SplitStrings::new(spec)?),
         "Cff" | "ControlFlowFlattening" => Box::new(cff::Cff::new(spec)?),
-        "FlattenDispatch" => Box::new(cff::FlattenDispatch::new(spec)?),
         "Vmify" => Box::new(vmify::Vmify::new(spec)?),
         "ConstantArray" => Box::new(constant_array::ConstantArray::new(spec)?),
         "ProxifyLocals" => Box::new(proxify_locals::ProxifyLocals::new(spec)?),
