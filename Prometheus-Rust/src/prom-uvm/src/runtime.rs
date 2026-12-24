@@ -22,10 +22,12 @@
 //! another five-digit constant, so each conjunct is a fixed truthy
 //! constant in eight rotating shapes. The core
 //! test (`op < thr` / `op == w`) is disguised per node (reversed,
-//! scaled, column-aliased, band-masked or bxor-self-inverse forms --
-//! never bare `op < t` / `op == w` or plain +/- shifts) and the
-//! P/Q/K/C/D judgement constants -- like the bxor core keys and
-//! scaled products -- are all random five-digit magic numbers
+//! scaled, column-aliased or double-scaled forms -- all call-free,
+//! so comparison nesting stays within two levels: the memo bxor
+//! call around one core comparison, never bare `op < t` /
+//! `op == w` or plain +/- shifts) and the P/Q/K/C/D judgement
+//! constants -- like the scaled products and thresholds -- are all
+//! random five-digit magic numbers
 //! (10000..=99999), drawn per node so the outer comparison holds
 //! exactly when the core test holds. A state magic `y` is fixed at
 //! dispatch start and rewritten at every tree branch and leaf entry;
@@ -408,25 +410,14 @@ impl<'a> Gen<'a> {
         (s, base * s)
     }
 
-    /// Pick a five-digit bxor key `k` whose xor with `val` is itself
-    /// five-digit; returns (k, val ^ k).
-    fn pick_bxor5(&mut self, val: u32) -> (u32, u32) {
-        loop {
-            let k = self.five_digit();
-            let r = val ^ k;
-            if (10000..=99999).contains(&r) {
-                return (k, r);
-            }
-        }
-    }
-
     /// Disguised core test for an internal tree node: `op < thr`
-    /// (valid wire ids) in one of six equivalent forms -- reversed,
-    /// scaled, column-aliased or band-masked comparisons. Never a
-    /// bare `op < thr` and never plain +/- shifts. Scaled forms put
-    /// the threshold product in the five-digit magic range.
+    /// (valid wire ids) in one of five equivalent call-free forms --
+    /// reversed, scaled or column-aliased comparisons. Never a
+    /// bare `op < thr`, never plain +/- shifts and never a nested
+    /// call nested inside the memo bxor. Scaled forms put the
+    /// threshold product in the five-digit magic range.
     fn cond_lt(&mut self, thr: u32) -> String {
-        match self.pick_variant(6) {
+        match self.pick_variant(5) {
             0 => {
                 let (s, ts) = self.pick_scaled(thr);
                 format!("{ts} > op * {s}")
@@ -440,11 +431,6 @@ impl<'a> Gen<'a> {
                 format!("OP[pc - 1] * {s} < {ts}")
             }
             3 => {
-                let m = [32767u32, 65535][(self.tree_next() % 2) as usize];
-                let (s, ts) = self.pick_scaled(thr);
-                format!("{}(op, {m}) * {s} < {ts}", self.cond_lib("band"))
-            }
-            4 => {
                 let (s, ts) = self.pick_scaled(thr - 1);
                 format!("OP[pc - 1] * {s} <= {ts}")
             }
@@ -456,76 +442,70 @@ impl<'a> Gen<'a> {
     }
 
     /// Disguised core test for a leaf: `op == w` semantics in
-    /// injective forms only (bxor bijection, positive scaling,
-    /// column alias), written as <=/>= pairs -- no `==` appears in
-    /// any dispatch condition. Invalid op values never
-    /// false-positive into a leaf body. Library calls go through
-    /// the `a` tables; bxor keys/results and scaled products are
+    /// injective call-free forms only (positive scaling, double
+    /// scaling, column alias, reversed operands), written as
+    /// <=/>= pairs -- no `==` appears in any dispatch condition
+    /// and no call nests inside the memo bxor. Invalid op values
+    /// never false-positive into a leaf body. Scaled products are
     /// five-digit magic numbers.
     fn cond_eq(&mut self, w: u32) -> String {
-        match self.pick_variant(5) {
+        match self.pick_variant(6) {
             0 => {
-                let (k, r) = self.pick_bxor5(w);
-                let bx = self.cond_lib("bxor");
-                format!("{bx}(op,{k}) <= {r} and {bx}(op,{k}) >= {r}")
-            }
-            1 => {
-                let (k, r) = self.pick_bxor5(w);
-                let bx = self.cond_lib("bxor");
-                format!("{bx}(OP[pc - 1],{k}) <= {r} and {bx}(OP[pc - 1],{k}) >= {r}")
-            }
-            2 => {
                 let (s, ws) = self.pick_scaled(w);
                 format!("op * {s} <= {ws} and op * {s} >= {ws}")
             }
-            3 => {
+            1 => {
                 let (s, ws) = self.pick_scaled(w);
                 format!("OP[pc - 1] * {s} <= {ws} and OP[pc - 1] * {s} >= {ws}")
             }
-            _ => {
+            2 => {
                 let (s, ws) = self.pick_scaled(w);
-                let (k, r) = self.pick_bxor5(ws);
-                let bx = self.cond_lib("bxor");
-                format!("{bx}(op * {s},{k}) <= {r} and {bx}(op * {s},{k}) >= {r}")
+                format!("{ws} >= op * {s} and {ws} <= op * {s}")
+            }
+            3 => {
+                let (s, ws) = self.pick_scaled(w);
+                format!("{ws} >= OP[pc - 1] * {s} and {ws} <= OP[pc - 1] * {s}")
+            }
+            4 => {
+                let (s1, mid) = self.pick_scaled(w);
+                let (s2, ws) = self.pick_scaled(mid);
+                format!("op * {s1} * {s2} <= {ws} and op * {s1} * {s2} >= {ws}")
+            }
+            _ => {
+                let (s1, mid) = self.pick_scaled(w);
+                let (s2, ws) = self.pick_scaled(mid);
+                format!("OP[pc - 1] * {s1} * {s2} <= {ws} and OP[pc - 1] * {s1} * {s2} >= {ws}")
             }
         }
     }
 
     /// Always-true test over the evolving state magic `y` (every
-    /// value `y` can hold is a five-digit literal: the init value
-    /// and every branch/leaf assignment), in the memo idiom --
-    /// including the `y < y and y or N` selector form. Embedded as
-    /// an extra conjunct in the selector test, it never changes the
-    /// outcome, but its operands keep changing as `y` is rewritten
-    /// along the execution path. Library calls use the `a` tables.
+    /// value `y` can hold is a five-digit literal in [10000, 99999]:
+    /// the init value and every branch/leaf assignment). Call-free
+    /// scaled or reversed bounds only, so embedding the test as a
+    /// selector conjunct never adds a nested call level; it never
+    /// changes the outcome, but its operands keep changing as `y`
+    /// is rewritten along the execution path.
     fn y_test(&mut self) -> String {
         match self.tree_next() % 5 {
             0 => {
-                let k = self.five_digit();
-                format!("{}(y,{k}) >= 0", self.cond_lib("bxor"))
+                let (s, t) = self.pick_scaled(10000);
+                format!("y * {s} >= {t}")
             }
             1 => {
-                let m = [32767u32, 65535][(self.tree_next() % 2) as usize];
-                format!("{}(y,{m}) <= {m}", self.cond_lib("band"))
+                let (s, t) = self.pick_scaled(10000);
+                format!("{t} <= y * {s}")
             }
-            2 => loop {
-                let n = self.five_digit();
-                let k = self.five_digit();
-                let v = n ^ k;
-                if v <= 99999 {
-                    let lo = v.max(10000);
-                    let c = lo + self.tree_next() % (99999 - lo + 1);
-                    return format!("{}(y < y and y or {n},{k}) <= {c}", self.cond_lib("bxor"));
-                }
-            },
+            2 => format!("y <= 99999"),
             3 => {
-                let k = self.five_digit();
-                let bx = self.cond_lib("bxor");
-                format!("{bx}(y,{k}) <= {bx}(y,{k})")
+                let s1 = 1 + self.tree_next() % 9;
+                let s2 = 1 + self.tree_next() % (9 / s1);
+                format!("y * {s1} * {s2} >= {}", 10000 * s1 * s2)
             }
             _ => {
-                let m = [32767u32, 65535][(self.tree_next() % 2) as usize];
-                format!("{}(y,{m}) >= 0", self.cond_lib("band"))
+                let s1 = 1 + self.tree_next() % 9;
+                let s2 = 1 + self.tree_next() % (9 / s1);
+                format!("{} <= y * {s1} * {s2}", 10000 * s1 * s2)
             }
         }
     }
@@ -1574,6 +1554,10 @@ mod tests {
         assert!(
             conds.iter().all(|c| !c.contains("==")),
             "no == in dispatch conditions"
+        );
+        assert!(
+            conds.iter().all(|c| !c.contains("bt[")),
+            "no nested calls inside the memo bxor (nesting <= 2 levels)"
         );
         // vm.lua idiom: single chunk local, one-line minified body whose
         // only string literals are functional (no readable messages).
