@@ -8,7 +8,7 @@
 | [`examples/medium/`](examples/medium) | `Medium` 预设混淆示例：原始脚本 + Lua 5.1 / Luau 双目标产物 + 复现命令 + 哈希 |
 | [`环境/`](环境) | Lua 5.1.5、Luau 0.735 运行时（含源码）与 Rust 引导脚本 |
 | [`Luraph15.2_详细逆向分析报告.md`](Luraph15.2_详细逆向分析报告.md) | Luraph 15.2 逆向分析 |
-| `ironbrew-2-master.zip`、`dotnet-sdk-*.tar.gz` | 其它依赖素材 |
+| `ironbrew-2-master.zip` | IronBrew 混淆器参考源码包 |
 
 ## 快速开始
 
