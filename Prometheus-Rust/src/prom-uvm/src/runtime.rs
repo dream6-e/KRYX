@@ -195,6 +195,12 @@ struct Gen<'a> {
     fields: Vec<String>,
     err_rr: std::cell::Cell<u32>,
     share_state: u32,
+    /// Entry-time derivation code (anchor slot fills) built by
+    /// emit_shares and spliced into the entry fragment via @D:x@.
+    derive_code: String,
+    /// Running slot index for share values: transformed share at
+    /// anchor[10+idx], chain state at anchor[60+idx].
+    share_idx: u32,
     /// Name of the chunk-local gate anchor table (`local __gate__ = {}`):
     /// slot 1 holds the rolling share ticket, slot 2 the call counter.
     /// It is a closure upvalue of every fragment -- never a shell
@@ -247,6 +253,8 @@ impl<'a> Gen<'a> {
             fields: Vec::new(),
             err_rr: std::cell::Cell::new(0),
             share_state: layout.mask_seed ^ layout.num_seed.rotate_left(3) ^ 0x2545_F491,
+            derive_code: String::new(),
+            share_idx: 0,
             anchor: "__gate__".to_string(),
             ticket0: layout.mask_seed
                 ^ layout.jump_seed.rotate_left(9)
@@ -317,53 +325,57 @@ impl<'a> Gen<'a> {
         self.share_state
     }
 
-    /// Rolling-index secret pair for one share fragment: `sk1` mixes
-    /// the load-time private nonce (anchor slot 3) with the rolling
-    /// call index (anchor slot 2); `sk2` is the same value through a
-    /// different syntactic shape (band-wrapped). Both are runtime-only
-    /// quantities -- a static evaluator sees anchor references it
-    /// cannot resolve, and no subexpression of the gated share forms
-    /// below evaluates to the true value from literals alone: the
-    /// secret enters every share literal and cancels only when the
-    /// expression is actually evaluated with the live index/nonce.
-    fn sk_pair(&mut self) -> (String, String) {
-        let kf = 1 + self.share_rand() % 31;
-        let cm = self.share_rand();
-        let core = format!("@S:bxor@(@S:lrotate@(@T3:x@, {kf}), @TN:x@ * {cm})");
-        let sk2 = format!("@S:band@({core} + 0, 4294967295)");
-        (core, sk2)
+    /// Register one share value for entry-time derivation: pick
+    /// plain shares (p in the entry derivation, q in the fragment)
+    /// with v = bxor(p, q), append this value's chain-step and
+    /// transform statements to derive_code, and return (slot index,
+    /// q, multiplier) for the fragment body.
+    ///
+    /// Entry derives, per value in order: chain state s_i from the
+    /// load-time private nonce (anchor slot 3, previous state kept
+    /// in anchor slot 4) by a rotate/multiply mix, stores s_i at
+    /// anchor[60+i], and stores the transformed share
+    /// T(p, s_i) = bxor(lrotate(p, (s_i % 31) + 1), band(s_i*C, M))
+    /// at anchor[10+i]. Fragments hold no p literal at all: they
+    /// invert T with the stored s_i (rotation amount written in the
+    /// equal-but-different floor form) and xor q. A static evaluator
+    /// sees only anchor references in fragments; substituting the
+    /// entry definitions still leaves the unknown load nonce inside
+    /// a non-cancelling transform (state-dependent rotation amount
+    /// and multiply), so literal or distributivity-only symbolic
+    /// evaluation cannot recover the value.
+    fn derive_value(&mut self, v: u32) -> (u32, u32, u32) {
+        let idx = self.share_idx;
+        self.share_idx += 1;
+        let p = self.share_rand();
+        let q = v ^ p;
+        let ci = self.share_rand();
+        let c2 = self.share_rand() | 1;
+        let k2 = 1 + self.share_rand() % 31;
+        let c = self.share_rand();
+        let a = self.anchor.clone();
+        let bx = self.lib("bxor");
+        let ba = self.lib("band");
+        let lr = self.lib("lrotate");
+        self.derive_code.push_str(&format!(
+            "{a}[4] = {lr}({ba}({bx}({a}[4], {ci}) * {c2}, 4294967295), {k2})\n{a}[{s}] = {a}[4]\n{a}[{t}] = {bx}({lr}({p}, ({a}[4] % 31) + 1), {ba}({a}[4] * {c}, 4294967295))\n",
+            s = 60 + idx,
+            t = 10 + idx,
+            a = a, lr = lr, ba = ba, bx = bx, ci = ci, c2 = c2, k2 = k2, p = p, c = c
+        ));
+        (idx, q, c)
     }
 
-    /// Lua expression (marker template) computing `v` from two random
-    /// share literals entangled with the rolling-index secret pair:
-    /// every form reduces to the plain two-share value only when
-    /// `sk1 == sk2` at runtime (same call index, same load nonce).
-    /// The value itself never appears in the shell, and neither do
-    /// its generating literals in evaluable form.
-    fn share_expr(&mut self, v: u32, sk1: &str, sk2: &str) -> String {
-        let pick = self.share_rand() % 3;
-        let r = self.share_rand();
-        match pick {
-            0 => {
-                let k = 1 + r % 31;
-                let b = self.share_rand();
-                let a = v ^ b.rotate_left(k);
-                format!(
-                    "@S:bxor@(@S:bxor@({a}, @S:lrotate@(@S:bxor@({b}, {sk1}), {k})), @S:lrotate@({sk2}, {k}))"
-                )
-            }
-            1 => {
-                let a = r;
-                let b = v.wrapping_sub(a);
-                format!("@S:band@({a} + {b} + {sk1} - {sk2}, 4294967295)")
-            }
-            _ => {
-                let b = r;
-                let c = self.share_rand();
-                let a = (v ^ c).wrapping_add(b);
-                format!("@S:bxor@(@S:band@({a} - {b} - {sk1} + {sk2}, 4294967295), {c})")
-            }
-        }
+    /// Fragment-side inverse transform (marker template) recovering
+    /// the plain share p from the anchor slots for value idx. The
+    /// rotation amount uses the floor form, equal to the entry
+    /// derivation's `% 31` form only as a runtime identity.
+    fn slot_expr(&self, idx: u32, c: u32) -> String {
+        let slot = format!("{}[{}]", self.anchor, 10 + idx);
+        let st = format!("{}[{}]", self.anchor, 60 + idx);
+        format!(
+            "@S:rrotate@(@S:bxor@({slot}, @S:band@({st} * {c} + 0, 4294967295)), ({st} - 31 * @S:floor@({st} / 31)) + 1)"
+        )
     }
 
     /// Gate prologue for one share fragment: the caller must present
@@ -384,27 +396,27 @@ impl<'a> Gen<'a> {
 
     fn share_one(&mut self, key: &str, v: u32) {
         let gate = self.gate_prefix();
-        let (sk1, sk2) = self.sk_pair();
-        let expr = self.share_expr(v, &sk1, &sk2);
+        let (idx, q, c) = self.derive_value(v);
+        let pexpr = self.slot_expr(idx, c);
         // Masked with the freshly rolled ticket (anchor slot 1 was
-        // just set to it by the gate): the fragment body alone no
-        // longer evaluates to the true value; the call site re-reads
-        // the anchor after the call and unmasks (see share_call).
-        let body = format!("{gate}\nreturn @S:bxor@({expr}, @TK:x@)");
+        // just set to it by the gate); the call site re-reads the
+        // anchor after the call and unmasks (see share_call). The
+        // fragment body itself contains no share literal for p --
+        // only anchor slot references and q.
+        let body = format!("{gate}\nreturn @S:bxor@(@S:bxor@({pexpr}, {q}), @TK:x@)");
         self.frag(key, ", tk", &body);
     }
 
     fn cfg_frag(&mut self, key: &str, cfg: (u32, u32, u32, u32)) {
         let (rounds, ra, rb, rc) = cfg;
         let gate = self.gate_prefix();
-        let (sk1, sk2) = self.sk_pair();
-        let body = format!(
-            "{gate}\nreturn @S:bxor@({}, @TK:x@), @S:bxor@({}, @TK:x@), @S:bxor@({}, @TK:x@), @S:bxor@({}, @TK:x@)",
-            self.share_expr(rounds, &sk1, &sk2),
-            self.share_expr(ra, &sk1, &sk2),
-            self.share_expr(rb, &sk1, &sk2),
-            self.share_expr(rc, &sk1, &sk2)
-        );
+        let mut comps = Vec::new();
+        for comp in [rounds, ra, rb, rc] {
+            let (idx, q, c) = self.derive_value(comp);
+            let pexpr = self.slot_expr(idx, c);
+            comps.push(format!("@S:bxor@(@S:bxor@({pexpr}, {q}), @TK:x@)"));
+        }
+        let body = format!("{gate}\nreturn {}", comps.join(", "));
         self.frag(key, ", tk", &body);
     }
 
@@ -412,6 +424,8 @@ impl<'a> Gen<'a> {
     /// layout value (seeds, offsets, stream domain tags, per-type cfg
     /// quads, proto column keys) from random share literals.
     fn emit_shares(&mut self) {
+        self.derive_code
+            .push_str(&format!("{}[4] = {}[3]\n", self.anchor, self.anchor));
         let l = self.layout;
         let singles: [(&str, u32); 19] = [
             ("sNum", l.num_seed),
@@ -580,6 +594,7 @@ impl<'a> Gen<'a> {
                     "V" => out.push_str(&self.layout_value(key)),
                     "TK" => out.push_str(&format!("{}[1]", self.anchor)),
                     "T3" => out.push_str(&format!("{}[3]", self.anchor)),
+                    "D" => out.push_str(&self.derive_code),
                     "TN" => out.push_str(&format!("{}[2]", self.anchor)),
                     "K" => out.push_str(&format!(
                         "[{}]",
@@ -1392,6 +1407,7 @@ H[11] = 0"##,
             "",
             r##"@TK:x@ = @S:bxor@(@S:lrotate@(@T3:x@, @V:ticketRot@), @S:blen@(R) + @V:ticket@)
 @TN:x@ = 0
+@D:x@
 local H = {}
 @C:S@(H)
 @C:o@(H)
