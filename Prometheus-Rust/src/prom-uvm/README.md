@@ -56,7 +56,7 @@ prom-uvm 内部沿用 Luraph canonical VM 的三分结构（`vm.lua_研究报告
 | `src/opcode.rs` | 自有指令集定义、操作码编号 |
 | `src/layout.rs` | 每构建随机布局与参数束（列键、opcode 置换、段计数偏移等） |
 | `src/encoder.rs` | 容器 v1 编码/纯 Rust 解码（格式定义见模块文档；掩码/字符串加密是阶段 3） |
-| `src/runtime.rs` + `src/runtime_template.lua` | VM 本体模板（`local x = ...` → buffer 读取器 → 解码建 SoA 列 → 返回闭包；按构建参数束替换令牌） |
+| `src/runtime.rs` | VM 本体代码生成器（无模板文件）：逐构建分配字段名、编码 buffer 方法名字段、生成数字键状态表安装 + 分片入口链 + 二分分发树，输出 vm.lua 外层形态（`local x = ...` → 解码建 SoA 列 → 返回闭包） |
 | `prom-core/src/pack/`（现有代码扩展） | 双 payload 外壳：`pack_two` + 双 payload 模板（容器转 buffer、无防 hook） |
 
 前端不新建模块：prom-uvm 直接调用 `prom-core` 的 `Parser::parse_top_with`（LuaU）+ `bind::analyze`
@@ -88,7 +88,7 @@ luau bench.lua        # 期望输出: RESULT 110 / COUNT 1
 ./target/release/prom-uvm --from-luau --seed 42 --dump stage1.luau.lua
 ```
 
-无 Rust 工具链时可先跑 Lua 侧检查（容器格式镜像编码器 + 真实模板渲染 + Luau 实跑）：
+Lua 侧检查（容器/布局镜像编码器 + 本二进制生成的真实 VM 本体 + Luau 实跑，需先构建二进制）：
 
 ```bash
 python3 tests/phase1_lua_check.py

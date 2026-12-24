@@ -13,7 +13,7 @@
 use std::process::exit;
 
 const USAGE: &str = "usage: prom-uvm --from-luau [--seed N] --out-bench FILE \
-                     [--out-container FILE] [--out-runtime FILE] [--pack-out FILE] [--dump] <stage1.lua>";
+                     [--out-container FILE] [--out-runtime FILE] [--out-runtime-raw FILE] [--pack-out FILE] [--dump] <stage1.lua>";
 
 fn fail(msg: &str, code: i32) -> ! {
     eprintln!("{msg}");
@@ -27,6 +27,7 @@ fn main() {
     let mut out_bench: Option<String> = None;
     let mut out_container: Option<String> = None;
     let mut out_runtime: Option<String> = None;
+    let mut out_runtime_raw: Option<String> = None;
     let mut out_pack: Option<String> = None;
     let mut dump = false;
     let mut input: Option<String> = None;
@@ -50,6 +51,7 @@ fn main() {
             "--out-bench" => out_bench = Some(value(&mut i)),
             "--out-container" => out_container = Some(value(&mut i)),
             "--out-runtime" => out_runtime = Some(value(&mut i)),
+            "--out-runtime-raw" => out_runtime_raw = Some(value(&mut i)),
             "--pack-out" => out_pack = Some(value(&mut i)),
             "--dump" => dump = true,
             "-h" | "--help" => fail(USAGE, 0),
@@ -72,6 +74,7 @@ fn main() {
         && out_bench.is_none()
         && out_container.is_none()
         && out_runtime.is_none()
+        && out_runtime_raw.is_none()
         && out_pack.is_none()
     {
         fail(
@@ -112,6 +115,13 @@ fn main() {
         std::fs::write(path, &rt)
             .unwrap_or_else(|e| fail(&format!("prom-uvm: cannot write {path}: {e}"), 1));
         println!("wrote {path} ({} bytes)", rt.len());
+    }
+    if let Some(path) = &out_runtime_raw {
+        // Pre-rename generated VM body (codegen output as-is), for
+        // inspection and cross-checks (phase1_lua_check.py).
+        std::fs::write(path, &built.runtime_src)
+            .unwrap_or_else(|e| fail(&format!("prom-uvm: cannot write {path}: {e}"), 1));
+        println!("wrote {path} ({} bytes)", built.runtime_src.len());
     }
     write_pack(&built, &out_pack, seed);
 }
