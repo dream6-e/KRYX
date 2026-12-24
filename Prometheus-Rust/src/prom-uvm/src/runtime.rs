@@ -11,7 +11,13 @@
 //! binary-search tree over wire ids (vm.lua §6 idiom) driven by per-op
 //! descriptors -- no `%%TOKEN%%` substitution over a fixed text. Tree
 //! node conditions all use the vm.lua memo idiom
-//! `bit32.bxor(<core> and <P> or <Q>,<K>) <CMP> <C> and <D>`: the core
+//! `bit32.bxor(<core> and <P> or <Q>,<K>) <CMP> <C> and <D>`,
+//! followed by one or two constant-watermark opaque conjuncts
+//! (`and (k<=k and k or X)`, `and (k<k and X or k)`, ...): a
+//! five-digit constant `k` compared with itself (always true for
+//! <=/>=, always false for </>) selects via and/or either `k` or
+//! another five-digit constant, so each conjunct is a fixed truthy
+//! constant in eight rotating shapes. The core
 //! test (`op < thr` / `op == w`) is disguised per node (reversed,
 //! scaled, column-aliased, band-masked or bxor-self-inverse forms --
 //! never bare `op < t` / `op == w` or plain +/- shifts) and the
@@ -119,6 +125,7 @@ struct Gen<'a> {
     rkeys: BTreeMap<&'static str, u32>,
     tree_state: u32,
     prev_variant: u32,
+    prev_opaque: u32,
     y_init: u32,
     wrap_calls: u32,
     wrap_y: u32,
@@ -145,6 +152,7 @@ impl<'a> Gen<'a> {
                 ^ layout.str_seed.wrapping_mul(2654435761)
                 ^ layout.num_seed,
             prev_variant: u32::MAX,
+            prev_opaque: u32::MAX,
             y_init: 10000
                 + (layout.mask_seed ^ layout.num_seed.rotate_left(3) ^ layout.jump_seed) % 90000,
             wrap_calls: 0,
@@ -489,6 +497,33 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Opaque watermark predicate over five-digit constants: `k`
+    /// compared with itself (always true for <=/>=, always false
+    /// for </>) selects via and/or either `k` or another five-digit
+    /// constant `x` -- the whole expression is a fixed truthy
+    /// constant, in eight rotating shapes (adjacent shapes never
+    /// repeat). Appended to dispatch conditions as an always-true
+    /// conjunct, it never changes the outcome.
+    fn opaque_pred(&mut self) -> String {
+        let k = self.five_digit();
+        let x = self.five_digit();
+        let mut v = self.tree_next() % 8;
+        if v == self.prev_opaque {
+            v = (v + 1 + self.tree_next() % 7) % 8;
+        }
+        self.prev_opaque = v;
+        match v {
+            0 => format!("{k}<={k} and {k} or {x}"),
+            1 => format!("{k}>={k} and {k} or {x}"),
+            2 => format!("{k}>{k} and {k} or {x}"),
+            3 => format!("{k}<{k} and {k} or {x}"),
+            4 => format!("{k}>={k} and {x} or {k}"),
+            5 => format!("{k}<={k} and {x} or {k}"),
+            6 => format!("{k}>{k} and {x} or {k}"),
+            _ => format!("{k}<{k} and {x} or {k}"),
+        }
+    }
+
     /// Wrap a core test in the vm.lua memo idiom:
     /// `bit32.bxor(<core> and <P> or <Q>,<K>) <CMP> <C> and <D>`.
     /// P, Q, K, C, D are all random five-digit magic numbers:
@@ -548,7 +583,14 @@ impl<'a> Gen<'a> {
             let (cmp, c) = cands[(self.tree_next() as usize) % cands.len()];
             let d = self.five_digit();
             let bx = self.lib("bxor");
-            return format!("{bx}({core} and {p_val} or {q_val},{k}) {cmp} {c} and {d}");
+            let mut out = format!("{bx}({core} and {p_val} or {q_val},{k}) {cmp} {c} and {d}");
+            // Constant-watermark opaque conjuncts (always true):
+            // one per condition, a second on a 1/3 draw.
+            out.push_str(&format!(" and ({})", self.opaque_pred()));
+            if self.tree_next() % 3 == 0 {
+                out.push_str(&format!(" and ({})", self.opaque_pred()));
+            }
+            return out;
         }
     }
 
