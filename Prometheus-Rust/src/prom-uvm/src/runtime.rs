@@ -43,7 +43,7 @@ use crate::opcode::{name, Op, ALL};
 
 /// Semantic field keys in allocation order (values first, then methods).
 const KEYS: &[&str] = &[
-    "env0", "compiled", "mod32", "lcg", "mix", "lcg28", "xstep", "bswap",
+    "compiled", "mod32", "lcg", "mix", "lcg28", "xstep", "bswap",
     "wrk", "decStr", "decWords", "pack", "decode", "hdr", "consts", "instrs", "invj", "childs",
     "run", "S", "o", "a", "entry",
 ];
@@ -116,6 +116,7 @@ struct Gen<'a> {
     bit32_outer: u32,
     bit32_inner: BTreeMap<&'static str, u32>,
     libnames: BTreeMap<&'static str, String>,
+    rkeys: BTreeMap<&'static str, u32>,
     tree_state: u32,
     prev_variant: u32,
     y_init: u32,
@@ -130,6 +131,7 @@ impl<'a> Gen<'a> {
             bit32_outer: 0,
             bit32_inner: BTreeMap::new(),
             libnames: BTreeMap::new(),
+            rkeys: BTreeMap::new(),
             layout,
             names: BTreeMap::new(),
             used: Vec::new(),
@@ -167,6 +169,14 @@ impl<'a> Gen<'a> {
                 let n = g.alloc();
                 g.libnames.insert(key, n);
             }
+        }
+        // Numeric keys for the internal records (closure info,
+        // tail-call request, vararg pack): drawn per build, distinct.
+        let mut st2 = layout.mask_seed ^ layout.num_seed.rotate_left(9) ^ 0x77C3_1D5B;
+        let mut used_keys: Vec<u32> = Vec::new();
+        for key in ["proto", "upvals", "fenv", "pack", "n"] {
+            let v = draw_distinct(&mut st2, &mut used_keys, 100, 900);
+            g.rkeys.insert(key, v);
         }
         g
     }
@@ -217,7 +227,10 @@ impl<'a> Gen<'a> {
     /// shell fields; the three value fields are shell fields too.
     fn lib_ref(&self, key: &str) -> String {
         match key {
-            "mod32" | "env0" | "compiled" => format!("c.{}", self.field(key)),
+            "mod32" | "compiled" => format!("c.{}", self.field(key)),
+            // No env0 field: the default environment is _G itself,
+            // library functions are taken from it as globals.
+            "env0" => "_G".to_string(),
             _ => self.lib(key),
         }
     }
@@ -267,7 +280,8 @@ impl<'a> Gen<'a> {
 
     /// Expand `@F:key@` (field name), `@S:key@` (`c.name`), `@C:key@`
     /// (`c:name`), `@V:key@` (layout number), `@W:OP@` / `@WF:OP@` (wire
-    /// id, plain / `.0` float), `@ERR@` (`c.<error>("", 0)`).
+    /// id, plain / `.0` float), `@K:key@` (`[<n>]` numeric record key),
+    /// `@ERR@` (`c.<error>("", 0)`).
     fn subst(&self, tpl: &str) -> String {
         let mut out = String::with_capacity(tpl.len() + 64);
         let mut rest = tpl;
@@ -292,6 +306,12 @@ impl<'a> Gen<'a> {
                         out.push_str(self.field(key));
                     }
                     "V" => out.push_str(&self.layout_value(key)),
+                    "K" => out.push_str(&format!(
+                        "[{}]",
+                        self.rkeys
+                            .get(key)
+                            .unwrap_or_else(|| panic!("unknown record key {key}"))
+                    )),
                     "W" => out.push_str(&self.wire_value(key, false)),
                     "WF" => out.push_str(&self.wire_value(key, true)),
                     _ => panic!("unknown marker kind {kind}"),
@@ -548,7 +568,7 @@ impl<'a> Gen<'a> {
         // its two-level numeric table as one field, the rest are
         // plain function-valued fields. Field initializers run
         // inside the constructor and cannot reference `c`, so
-        // env0/compiled use the raw globals.
+        // compiled uses the raw global.
         let entries: Vec<String> = LIB_BIT32
             .iter()
             .map(|(k, e)| format!("[{}] = {e}", self.bit32_inner[*k]))
@@ -565,7 +585,6 @@ impl<'a> Gen<'a> {
                 self.fields.push(format!("{n} = {expr}"));
             }
         }
-        self.push_field("env0", "(getfenv and getfenv(0)) or _G");
         self.push_field("compiled", "setmetatable({}, { __mode = \"k\" })");
         self.push_field("mod32", "4294967296");
     }
@@ -669,7 +688,7 @@ end"##,
         self.method(
             "pack",
             ", ...",
-            r##"return { n = @S:sel@("#", ...), ... }"##,
+            r##"return { @K:n@ = @S:sel@("#", ...), ... }"##,
         );
     }
 
@@ -911,10 +930,7 @@ local rootClosure
 rootClosure = function(...)
   return @C:run@(root, {}, (@S:getfenv@ and @S:getfenv@(rootClosure)) or @S:env0@, ...)
 end
-if @S:setfenv@ then
-  @S:setfenv@(rootClosure, @S:env0@)
-end
-@S:compiled@[rootClosure] = { proto = root, upvals = {} }
+@S:compiled@[rootClosure] = { @K:proto@ = root, @K:upvals@ = {} }
 return rootClosure"##,
         );
     }
@@ -966,10 +982,10 @@ if nargs < 0 then
 end
 local res = @C:pack@(f(@S:unpack@(regs, g + 2, g + 1 + nargs)))
 if d < 0 then
-  for i = 1, res.n do
+  for i = 1, res@K:n@ do
     regs[g + i] = res[i]
   end
-  top0 = g + res.n
+  top0 = g + res@K:n@
 else
   for i = 1, d do
     regs[g + i] = res[i]
@@ -995,15 +1011,15 @@ if nargs < 0 then
 end
 local info = @S:compiled@[f]
 if info then
-  local np = { n = nargs }
+  local np = { @K:n@ = nargs }
   for i = 1, nargs do
     np[i] = regs[g + 1 + i]
   end
   tailReq = {
-    proto = info.proto,
-    upvals = info.upvals,
-    fenv = (@S:getfenv@ and @S:getfenv@(f)) or @S:env0@,
-    pack = np,
+    @K:proto@ = info@K:proto@,
+    @K:upvals@ = info@K:upvals@,
+    @K:fenv@ = (@S:getfenv@ and @S:getfenv@(f)) or @S:env0@,
+    @K:pack@ = np,
   }
   stop = true
 else
@@ -1059,7 +1075,7 @@ end"##,
                 Op::Vararg => gen.subst(
                     r##"local cnt = b
 if cnt < 0 then
-  cnt = va.n
+  cnt = va@K:n@
 end
 for i = 1, cnt do
   regs[g + i] = va[i]
@@ -1106,7 +1122,7 @@ end
 if @S:setfenv@ then
   @S:setfenv@(clos, fenv)
 end
-@S:compiled@[clos] = { proto = child, upvals = ups }
+@S:compiled@[clos] = { @K:proto@ = child, @K:upvals@ = ups }
 regs[g + 1] = clos"##,
                 ),
                 Op::GetGlobal => format!("{RK_B}regs[g + 1] = fenv[bv]"),
@@ -1165,14 +1181,14 @@ while true do
   local instrCount = meta[4]
   local regs = @S:tcreate@(maxRegs)
   local cells = {}
-  local va = { n = 0 }
+  local va = { @K:n@ = 0 }
   for i = 1, params do
     regs[i] = argPack[i]
   end
   if varargFlag then
-    local extra = argPack.n - params
+    local extra = argPack@K:n@ - params
     if extra > 0 then
-      va.n = extra
+      va@K:n@ = extra
       for i = 1, extra do
         va[i] = argPack[params + i]
       end
@@ -1205,10 +1221,10 @@ while true do
   if not tailReq then
     return
   end
-  proto = tailReq.proto
-  upvals = tailReq.upvals
-  fenv = tailReq.fenv
-  argPack = tailReq.pack
+  proto = tailReq@K:proto@
+  upvals = tailReq@K:upvals@
+  fenv = tailReq@K:fenv@
+  argPack = tailReq@K:pack@
 end"##,
         );
         let body = format!("{head}{tree}{tail}");
