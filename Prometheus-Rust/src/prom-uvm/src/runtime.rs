@@ -46,7 +46,7 @@ pub fn render(layout: &Layout) -> String {
         !out.contains("%%"),
         "unsubstituted token left in rendered runtime"
     );
-    minify(&out)
+    shuffle_top_fields(&minify(&out), layout.mask_seed ^ layout.str_seed)
 }
 
 /// Substitute per-build field-name tokens (`%%F_<name>%%`) with distinct
@@ -155,6 +155,102 @@ fn minify(src: &str) -> String {
     String::from_utf8(out).expect("template is utf-8")
 }
 
+/// Shuffle the top-level fields of the returned table per build
+/// (Fisher-Yates from the layout seeds), so library-capture fields
+/// (`xx=buffer.readu8`) are dispersed among the method fields instead
+/// of clustered at the head -- the vm.lua field-order idiom. Runs on
+/// the minified chunk: fields split at commas seen at nesting depth
+/// zero, where one counter tracks every Lua block opener (`function`,
+/// `if`, `do` -- also terminating for/while headers -- and `repeat`,
+/// closed by `end`/`until`) plus `{`/`(` (closed by `}`/`)`); string
+/// literals are skipped. Any shape mismatch leaves the source
+/// untouched (debug-asserted in tests); field initializers are
+/// side-effect-free reads and method references resolve at call time,
+/// so order is purely cosmetic.
+fn shuffle_top_fields(src: &str, seed: u32) -> String {
+    let b = src.as_bytes();
+    let Some(open) = src.find("return ({") else {
+        return src.to_string();
+    };
+    let body_start = open + "return ({".len();
+    let Some(close) = src.rfind("}):") else {
+        return src.to_string();
+    };
+    let suffix = &src[close..];
+    debug_assert!(
+        suffix.len() == 7 && suffix.ends_with("()"),
+        "unexpected entry-call suffix: {suffix}"
+    );
+    if suffix.len() != 7 || !suffix.ends_with("()") || close < body_start {
+        return src.to_string();
+    }
+    let body = &src[body_start..close];
+    let bb = body.as_bytes();
+    let mut fields: Vec<String> = Vec::new();
+    let mut depth: i32 = 0;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bb.len() {
+        let c = bb[i];
+        if c == b'"' {
+            i += 1;
+            while i < bb.len() {
+                if bb[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                let d = bb[i];
+                i += 1;
+                if d == b'"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let ws = i;
+            while i < bb.len() && (bb[i].is_ascii_alphanumeric() || bb[i] == b'_') {
+                i += 1;
+            }
+            match &body[ws..i] {
+                "function" | "if" | "do" | "repeat" => depth += 1,
+                "end" | "until" => depth -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            b'{' | b'(' => depth += 1,
+            b'}' | b')' => depth -= 1,
+            b',' if depth == 0 => {
+                fields.push(body[start..i].trim().to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = body[start..].trim();
+    if !tail.is_empty() {
+        fields.push(tail.to_string());
+    }
+    debug_assert!(depth == 0, "unbalanced field scan: depth {depth}");
+    if fields.len() < 2 {
+        return src.to_string();
+    }
+    let mut state = seed;
+    for i in (1..fields.len()).rev() {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let j = (state % (i as u32 + 1)) as usize;
+        fields.swap(i, j);
+    }
+    let mut out = String::with_capacity(src.len());
+    out.push_str(&src[..body_start]);
+    out.push_str(&fields.join(","));
+    out.push_str(suffix);
+    out
+}
+
 /// Escape bytes as a double-quoted Lua string literal body (`\ddd` triplets).
 fn lua_escape_bytes(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 4);
@@ -208,6 +304,14 @@ mod tests {
         assert!(src.starts_with("local R = ... return ({"));
         assert!(!src.contains('\n'));
         assert!(!src.contains("prom-uvm"));
+        // Library captures are dispersed among method fields (never all
+        // clustered before the first method), and rendering is
+        // deterministic per seed.
+        let first_fn = src.find("function(self").expect("method fields");
+        assert!(["= buffer.", "= bit32.", "= table.", "= string.", "= math.", "= setmetatable("]
+            .iter()
+            .any(|p| src[first_fn..].contains(p)));
+        assert_eq!(src, render(&l));
     }
 
     #[test]

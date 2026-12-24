@@ -5,7 +5,9 @@
 -- rendered output are per-build two-letter identifiers substituted by
 -- runtime.rs from the Layout bundle (F_-prefixed tokens, like the
 -- numeric layout tokens); runtime.rs also minifies the rendered chunk
--- to a single line, so this file stays readable multi-line source and
+-- to a single line and shuffles the field order per build (captures
+-- dispersed among methods, like vm.lua), so this file stays readable
+-- multi-line source and
 -- the phase1 Python mirror exercises the same text with its own
 -- field-name substitution. loadstring chunk name for runtime errors
 -- carries no message text (vm.lua format parity).
