@@ -153,11 +153,11 @@ const CFG_NIL: WordCfg = WordCfg { rounds: 8, ra: 13, rb: 0, rc: 11 };
 
 /// Stream domain tags (v7): folded into the per-constant seed advance
 /// so each type's key stream diverges even at equal pool positions.
-const STAG_NIL: u32 = 0x9E37;
-const STAG_BOOL: u32 = 0x51AB;
-const STAG_INT: u32 = 0xC3D2;
-const STAG_FLOAT: u32 = 0x77E1;
-const STAG_STR: u32 = 0x2B59;
+pub(crate) const STAG_NIL: u32 = 0x9E37;
+pub(crate) const STAG_BOOL: u32 = 0x51AB;
+pub(crate) const STAG_INT: u32 = 0xC3D2;
+pub(crate) const STAG_FLOAT: u32 = 0x77E1;
+pub(crate) const STAG_STR: u32 = 0x2B59;
 
 /// Full-width 32-bit xorshift step (13/17/5): pure bit32 shifts/xors,
 /// period 2^32-1 over nonzero states (seeds are forced nonzero).

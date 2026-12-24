@@ -66,19 +66,31 @@
 
 use std::collections::BTreeMap;
 
-use crate::encoder::{MAGIC, VERSION};
+use crate::encoder::{MAGIC, STAG_BOOL, STAG_FLOAT, STAG_INT, STAG_NIL, STAG_STR, VERSION};
 use crate::layout::Layout;
 use crate::opcode::{name, Op, ALL};
 
 /// Semantic field keys in allocation order (values first, then methods).
+/// Mirror of encoder.rs WordCfg (rounds, ra, rb, rc) per const type;
+/// the runtime never embeds these directly -- cfg share fragments do.
+const CFG_STR: (u32, u32, u32, u32) = (8, 7, 5, 3);
+const CFG_INT: (u32, u32, u32, u32) = (10, 11, 7, 5);
+const CFG_FLOAT: (u32, u32, u32, u32) = (12, 5, 13, 9);
+const CFG_BOOL: (u32, u32, u32, u32) = (6, 13, 0, 3);
+const CFG_NIL: (u32, u32, u32, u32) = (8, 13, 0, 11);
+
 const KEYS: &[&str] = &[
     "compiled", "mod32", "lcg", "mix", "lcg28", "xstep", "bswap",
     "wrk", "pack", "decode", "hdr", "consts", "instrs", "invj", "childs",
     "run", "S", "o", "a", "entry",
     "boom", "boom2", "boom3", "xsA", "bshi", "bslo", "wkr",
     "prota", "hcnt", "hlim", "ctag", "cNil", "cBool", "cInt",
-    "cFloat", "cStr", "irow", "jperm", "jinv", "o2",
+    "cFloat", "cStr", "irow", "jperm", "jinv",
     "xst32", "snext", "decBuf",
+    "sNum", "sStr", "sMask", "sJump", "sOffChild", "sOffConst", "sOffInstr",
+    "sTagNil", "sTagBool", "sTagInt", "sTagFloat", "sTagStr",
+    "sCfgStr", "sCfgInt", "sCfgFloat", "sCfgBool", "sCfgNil",
+    "sColOp", "sColA", "sColB", "sColC", "sColConsts", "sColChildren", "sColMeta",
 ];
 
 fn lcg32(mut s: u32) -> u32 {
@@ -182,6 +194,7 @@ struct Gen<'a> {
     wrap_y_target: u32,
     fields: Vec<String>,
     err_rr: std::cell::Cell<u32>,
+    share_state: u32,
 }
 
 impl<'a> Gen<'a> {
@@ -223,6 +236,7 @@ impl<'a> Gen<'a> {
             wrap_y_target,
             fields: Vec::new(),
             err_rr: std::cell::Cell::new(0),
+            share_state: layout.mask_seed ^ layout.num_seed.rotate_left(3) ^ 0x2545_F491,
         };
         // bit32 two-level table indices, drawn per build.
         let mut st = layout.str_seed ^ layout.num_seed.rotate_left(5) ^ 0x51AB_3F9D;
@@ -282,6 +296,91 @@ impl<'a> Gen<'a> {
         }
     }
 
+    fn share_rand(&mut self) -> u32 {
+        self.share_state = lcg32(self.share_state);
+        self.share_state
+    }
+
+    /// Lua expression (marker template) computing `v` from two random
+    /// share literals -- the value itself never appears in the shell,
+    /// so seeds/offsets/tags/cfgs/column keys are not readable literals.
+    fn share_expr(&mut self, v: u32) -> String {
+        let pick = self.share_rand() % 3;
+        let r = self.share_rand();
+        match pick {
+            0 => {
+                let k = 1 + r % 31;
+                let b = self.share_rand();
+                let a = v ^ b.rotate_left(k);
+                format!("@S:bxor@({a}, @S:lrotate@({b}, {k}))")
+            }
+            1 => {
+                let a = r;
+                let b = v.wrapping_sub(a);
+                format!("@S:band@({a} + {b}, 4294967295)")
+            }
+            _ => {
+                let b = r;
+                let c = self.share_rand();
+                let a = (v ^ c).wrapping_add(b);
+                format!("@S:bxor@(@S:band@({a} - {b}, 4294967295), {c})")
+            }
+        }
+    }
+
+    fn share_one(&mut self, key: &str, v: u32) {
+        let body = format!("return {}", self.share_expr(v));
+        self.frag(key, "", &body);
+    }
+
+    fn cfg_frag(&mut self, key: &str, cfg: (u32, u32, u32, u32)) {
+        let (rounds, ra, rb, rc) = cfg;
+        let body = format!(
+            "return {}, {}, {}, {}",
+            self.share_expr(rounds),
+            self.share_expr(ra),
+            self.share_expr(rb),
+            self.share_expr(rc)
+        );
+        self.frag(key, "", &body);
+    }
+
+    /// Emit the share fragments reconstructing every crypto-relevant
+    /// layout value (seeds, offsets, stream domain tags, per-type cfg
+    /// quads, proto column keys) from random share literals.
+    fn emit_shares(&mut self) {
+        let l = self.layout;
+        let singles: [(&str, u32); 19] = [
+            ("sNum", l.num_seed),
+            ("sStr", l.str_seed),
+            ("sMask", l.mask_seed),
+            ("sJump", l.jump_seed),
+            ("sOffChild", l.off_child),
+            ("sOffConst", l.off_const),
+            ("sOffInstr", l.off_instr),
+            ("sTagNil", STAG_NIL),
+            ("sTagBool", STAG_BOOL),
+            ("sTagInt", STAG_INT),
+            ("sTagFloat", STAG_FLOAT),
+            ("sTagStr", STAG_STR),
+            ("sColOp", l.col_op as u32),
+            ("sColA", l.col_a as u32),
+            ("sColB", l.col_b as u32),
+            ("sColC", l.col_c as u32),
+            ("sColConsts", l.col_consts as u32),
+            ("sColChildren", l.col_children as u32),
+            ("sColMeta", l.col_meta as u32),
+        ];
+        for (key, v) in singles {
+            self.share_one(key, v);
+        }
+        self.cfg_frag("sCfgStr", CFG_STR);
+        self.cfg_frag("sCfgInt", CFG_INT);
+        self.cfg_frag("sCfgFloat", CFG_FLOAT);
+        self.cfg_frag("sCfgBool", CFG_BOOL);
+        self.cfg_frag("sCfgNil", CFG_NIL);
+    }
+
     /// Reference for a library function key: `c.<tab>[<outer>][<inner>]`
     /// for bit32 keys (method contexts; conditions use the `bt`
     /// local alias, see `cond_lib`), `c.<field>` for everything else.
@@ -327,25 +426,30 @@ impl<'a> Gen<'a> {
             .unwrap_or_else(|| panic!("unallocated field key {key}"))
     }
 
+    /// Share-fragment call producing a layout value at runtime: the
+    /// true value never appears as a literal anywhere in the shell.
+    fn share_call(&self, key: &str) -> String {
+        format!("c:{}()", self.field(key))
+    }
+
     fn layout_value(&self, key: &str) -> String {
-        let l = self.layout;
         match key {
             "magic" => MAGIC.to_string(),
             "version" => VERSION.to_string(),
-            "offChild" => l.off_child.to_string(),
-            "offConst" => l.off_const.to_string(),
-            "offInstr" => l.off_instr.to_string(),
-            "colOp" => l.col_op.to_string(),
-            "colA" => l.col_a.to_string(),
-            "colB" => l.col_b.to_string(),
-            "colC" => l.col_c.to_string(),
-            "colConsts" => l.col_consts.to_string(),
-            "colChildren" => l.col_children.to_string(),
-            "colMeta" => l.col_meta.to_string(),
-            "maskSeed" => l.mask_seed.to_string(),
-            "strSeed" => l.str_seed.to_string(),
-            "jumpSeed" => l.jump_seed.to_string(),
-            "numSeed" => l.num_seed.to_string(),
+            "offChild" => self.share_call("sOffChild"),
+            "offConst" => self.share_call("sOffConst"),
+            "offInstr" => self.share_call("sOffInstr"),
+            "colOp" => self.share_call("sColOp"),
+            "colA" => self.share_call("sColA"),
+            "colB" => self.share_call("sColB"),
+            "colC" => self.share_call("sColC"),
+            "colConsts" => self.share_call("sColConsts"),
+            "colChildren" => self.share_call("sColChildren"),
+            "colMeta" => self.share_call("sColMeta"),
+            "maskSeed" => self.share_call("sMask"),
+            "strSeed" => self.share_call("sStr"),
+            "jumpSeed" => self.share_call("sJump"),
+            "numSeed" => self.share_call("sNum"),
             "yInit" => self.y_init.to_string(),
             "kInit" => self.k_init.to_string(),
             _ => panic!("unknown layout value key {key}"),
@@ -367,9 +471,8 @@ impl<'a> Gen<'a> {
 
     /// Expand `@F:key@` (field name), `@S:key@` (`c.name`), `@C:key@`
     /// (`c:name`), `@ERR@` (`c:boom(0)`, rotating boom chain), `@V:key@`
-    /// (layout number), `@W:OP@` / `@WF:OP@` (wire
-    /// id, plain / `.0` float), `@K:key@` (`[<n>]` numeric record key),
-    /// `@ERR@` (`c.<error>("", 0)`).
+    /// (layout number or share-fragment call), `@W:OP@` / `@WF:OP@` (wire
+    /// id, plain / `.0` float), `@K:key@` (`[<n>]` numeric record key).
     fn subst(&self, tpl: &str) -> String {
         let mut out = String::with_capacity(tpl.len() + 64);
         let mut rest = tpl;
@@ -1002,31 +1105,28 @@ H[9] = H[9] + 3"##,
         self.frag(
             "cNil",
             ", H, i",
-            r##"H[40] = @C:snext@(H[40], 40503)
+            r##"H[40] = @C:snext@(H[40], @C:sTagNil@())
 local buf = @S:bfrom@(@S:bstr@(R, H[9], 4))
 H[9] = H[9] + 4
-@C:decBuf@(buf, H[40], 8, 13, 0, 11)
-if @S:bu32@(buf, 0) ~= 78 then
-  @ERR@
-end
+@C:decBuf@(buf, H[40], @C:sCfgNil@())
 H[24][i] = nil"##,
         );
         self.frag(
             "cBool",
             ", H, i",
-            r##"H[40] = @C:snext@(H[40], 20907)
+            r##"H[40] = @C:snext@(H[40], @C:sTagBool@())
 local buf = @S:bfrom@(@S:bstr@(R, H[9], 4))
 H[9] = H[9] + 4
-@C:decBuf@(buf, H[40], 6, 13, 0, 3)
+@C:decBuf@(buf, H[40], @C:sCfgBool@())
 H[24][i] = @S:bu32@(buf, 0) ~= 0"##,
         );
         self.frag(
             "cInt",
             ", H, i",
-            r##"H[40] = @C:snext@(H[40], 50130)
+            r##"H[40] = @C:snext@(H[40], @C:sTagInt@())
 local buf = @S:bfrom@(@S:bstr@(R, H[9], 8))
 H[9] = H[9] + 8
-@C:decBuf@(buf, H[40], 10, 11, 7, 5)
+@C:decBuf@(buf, H[40], @C:sCfgInt@())
 local lo, hi = @S:bu32@(buf, 0), @S:bu32@(buf, 4)
 if hi >= 2147483648 then
   H[24][i] = lo + (hi - 4294967296) * 4294967296
@@ -1037,16 +1137,16 @@ end"##,
         self.frag(
             "cFloat",
             ", H, i",
-            r##"H[40] = @C:snext@(H[40], 30689)
+            r##"H[40] = @C:snext@(H[40], @C:sTagFloat@())
 local buf = @S:bfrom@(@S:bstr@(R, H[9], 8))
 H[9] = H[9] + 8
-@C:decBuf@(buf, H[40], 12, 5, 13, 9)
+@C:decBuf@(buf, H[40], @C:sCfgFloat@())
 H[24][i] = @S:bf64@(buf, 0)"##,
         );
         self.frag(
             "cStr",
             ", H, i",
-            r##"H[40] = @C:snext@(H[40], 11097)
+            r##"H[40] = @C:snext@(H[40], @C:sTagStr@())
 local len = @S:bu32@(R, H[9])
 H[9] = H[9] + 4
 local storedLen = len
@@ -1059,7 +1159,7 @@ if len == 0 then
   H[24][i] = ""
 else
   local buf = @S:bfrom@(raw)
-  @C:decBuf@(buf, H[40], 8, 7, 5, 3)
+  @C:decBuf@(buf, H[40], @C:sCfgStr@())
   H[24][i] = @S:bstr@(buf, 0, len)
 end"##,
         );
@@ -1166,10 +1266,9 @@ for i = 1, instrCount do
   local op = opCol[i]
   if op == @W:JMP@ or op == @W:JFALSE@ or op == @W:JTRUE@ then
     local t = aCol[i]
-    if t < 0 or t >= instrCount then
-      @ERR@
+    if t >= 0 and t < instrCount then
+      aCol[i] = inv[t + 1]
     end
-    aCol[i] = inv[t + 1]
   end
 end"##,
         );
@@ -1201,29 +1300,15 @@ return children"##,
 H[11] = 0"##,
         );
         self.frag(
-            "o2",
-            ", H",
-            r##"if @S:bu8@(R, 4) ~= @V:version@ then
-  @ERR@
-end"##,
-        );
-        self.frag(
             "o",
             ", H",
-            r##"H[12] = @S:blen@(R)
-if H[12] < 8 or @S:bu32@(R, 0) ~= @V:magic@ then
-  @ERR@
-end
-@C:o2@(H)"##,
+            r##"H[12] = @S:blen@(R)"##,
         );
         self.frag("a", ", H", r##"return @C:decode@(H, 0)"##);
         self.frag(
             "entry",
             "",
-            r##"if @S:typ@(R) ~= "buffer" then
-  @ERR@
-end
-local H = {}
+            r##"local H = {}
 @C:S@(H)
 @C:o@(H)
 local root = @C:a@(H)
@@ -1580,6 +1665,7 @@ end
     fn generate(&mut self) -> String {
         self.preallocate();
         self.emit_values();
+        self.emit_shares();
         self.emit_cipher_helpers();
         self.emit_decode_fragments();
         self.emit_entry_fragments();
@@ -1801,7 +1887,10 @@ mod tests {
         let l = Layout::from_seed(5);
         let src = render(&l);
         assert!(!src.contains('@'), "unexpanded marker");
-        assert!(src.contains(&l.col_op.to_string()));
+        assert!(
+            src.matches("function(c)").count() >= 24,
+            "share fragments reconstructing layout values"
+        );
         // Every dispatch node condition uses the bxor memo form;
         // no bare `if op <` / `if op ==` dispatch comparisons remain.
         assert!(
