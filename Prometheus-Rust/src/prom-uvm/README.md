@@ -56,7 +56,7 @@ prom-uvm 内部沿用 Luraph canonical VM 的三分结构（`vm.lua_研究报告
 | `src/opcode.rs` | 自有指令集定义、操作码编号 |
 | `src/layout.rs` | 每构建随机布局与参数束（列键、opcode 置换、段计数偏移等） |
 | `src/encoder.rs` | 容器 v1 编码/纯 Rust 解码（格式定义见模块文档；掩码/字符串加密是阶段 3） |
-| `src/runtime.rs` | VM 本体代码生成器（无模板文件）：逐构建分配字段名、bit32 函数经 `a[外层][内层]` 双层数字键表间接调用、其余库函数为普通 `local` 捕获、生成数字键状态表安装 + 分片入口链 + 二分分发树，输出 vm.lua 外层形态（`local x = ...` → 解码建 SoA 列 → 返回闭包） |
+| `src/runtime.rs` | VM 本体代码生成器（无模板文件）：逐构建分配字段名、全部库函数为返回壳表字段（bit32 经双层数字键子表字段 `c.X[外层][内层]` 调用，其余为普通函数值字段），壳外只留 `local R = ...`、生成数字键状态表安装 + 分片入口链 + 二分分发树，输出 vm.lua 外层形态（`local x = ...` → 解码建 SoA 列 → 返回闭包） |
 | `prom-core/src/pack/`（现有代码扩展） | 双 payload 外壳：`pack_two` + 双 payload 模板（容器转 buffer、无防 hook） |
 
 前端不新建模块：prom-uvm 直接调用 `prom-core` 的 `Parser::parse_top_with`（LuaU）+ `bind::analyze`
