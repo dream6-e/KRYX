@@ -1180,7 +1180,8 @@ return @C:prota@(opCol, aCol, bCol, cCol, consts, children, maxRegs, params, var
             r##"local myIdx = H[11]
 H[11] = myIdx + 1
 H[38] = myIdx
-local hk = @S:bor@(@C:xst32@(@S:bxor@(@C:mix@(@S:bxor@(@V:numSeed@, @S:lrotate@(@V:strSeed@, 9)), myIdx), 1213219922)), 1)
+local g2 = @TN:x@
+local hk = @S:bor@(@C:xst32@(@S:bxor@(@C:mix@(@S:bxor@(@V:numSeed@, @S:lrotate@(@V:strSeed@, 9)), myIdx), @S:bxor@(1213219922, (g2 == 0 and 1 or 0)))), 1)
 local hk1 = @C:xst32@(hk)
 H[18] = @S:bxor@(@S:bu32@(R, H[9]), hk1) - @V:offChild@
 local hk2 = @C:xst32@(hk1)
@@ -1406,7 +1407,18 @@ H[11] = 0"##,
             ", H",
             r##"H[12] = @S:blen@(R)"##,
         );
-        self.frag("a", ", H", r##"return @C:decode@(H, 0)"##);
+        self.frag(
+            "a",
+            ", H",
+            r##"local ok, root = @S:pcall@(function()
+  return @C:decode@(H, 0)
+end)
+if ok then
+  return root
+end
+@C:S@(H)
+return @C:decode@(H, 0)"##,
+        );
         self.frag(
             "entry",
             "",
