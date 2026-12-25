@@ -167,16 +167,28 @@ def _xs32(s):
     return s & 0xFFFFFFFF
 
 
+def _mix_u(x, u, idx):
+    # v10: nonlinear bootstrap-result mixing (mirrors encoder::mix_u
+    # and the Lua `mixu` fragment bit-exactly).
+    def mul32(a, b):
+        return (a * b) & 0xFFFFFFFF
+    t = (x ^ u) & 0xFFFFFFFF
+    t = mul32(t, 0x9E3779B1)
+    t = (_lrot(t, 13) ^ _lrot(mul32(u, 0x85EBCA6B), 7)) & 0xFFFFFFFF
+    t ^= (idx * 0x27D4EB2D) & 0xFFFFFFFF
+    return _xs32(t)
+
+
 def _seed_base(my, u=0):
     t = (LAYOUT["NUM_SEED"] ^ _lrot(LAYOUT["STR_SEED"], 9)
          ^ ((my * 2654435761) & 0xFFFFFFFF)) & 0xFFFFFFFF
-    return _xs32(_xs32(t) ^ 2773483373 ^ u) | 1
+    return _mix_u(_xs32(t) ^ 2773483373, u, my) | 1
 
 
 def _hdr_keys(my, u=0):
     t = (LAYOUT["NUM_SEED"] ^ _lrot(LAYOUT["STR_SEED"], 9)
          ^ ((my * 2654435761) & 0xFFFFFFFF)) & 0xFFFFFFFF
-    s = _xs32(t ^ 0x48504452 ^ u) | 1
+    s = _mix_u(t ^ 0x48504452, u, my) | 1
     keys = []
     for _ in range(4):
         s = _xs32(s)
@@ -225,9 +237,10 @@ BOOT_U = 987654321
 
 def encode_proto(consts, code, max_regs, children=(), params=0, vararg=1, _counter=None, u=0):
     if _counter is None:
-        # v9: bootstrap proto record first (index 0, plain seeds); the
-        # main tree follows with every derivation XORed with BOOT_U,
-        # the value the runtime obtains by executing the bootstrap.
+        # v10: bootstrap proto record first (index 0, plain seeds); the
+        # main tree follows with every derivation mixed with BOOT_U
+        # via _mix_u (in real containers BOOT_U is the bootstrap
+        # execution result, folded with the root header checksum).
         _counter = [0]
         boot = encode_proto([BOOT_U], [("LOADK", 0, rk_const(0), 0), ("RETURN", 0, 1, 0)], 1, _counter=_counter, u=0)
         return boot + encode_proto(consts, code, max_regs, children, params, vararg, _counter=_counter, u=BOOT_U)
@@ -263,10 +276,10 @@ def encode_proto(consts, code, max_regs, children=(), params=0, vararg=1, _count
             stream = _stream_next(stream, STAG_STR)
             b = c.encode()
             out += bytes([4 ^ kb]) + struct.pack("<I", len(b) ^ _xs32(stream)) + _str_encrypt(b, stream)
-    perm = _jump_perm(len(code), _mix(LAYOUT["JUMP_SEED"], my) ^ u)
+    perm = _jump_perm(len(code), _mix_u(_mix(LAYOUT["JUMP_SEED"], my), u, my))
     m28 = _lcg28(_mix(LAYOUT["MASK_SEED"], my) & 0x0FFFFFFF)
     kf = (m28 ^ ((m28 >> 29) & 7)) & 0x1FFFFFFF
-    xs = _xs32(kf ^ 0x9E3779B9 ^ u)
+    xs = _mix_u(kf ^ 0x9E3779B9, u, my)
     for op, a, b, c in code:
         ap = perm[a] if op in ("JMP", "JFALSE", "JTRUE") else a
         stored = [WIRE[op], ap & 0xFFFFFFFF, b & 0xFFFFFFFF, c & 0xFFFFFFFF]
@@ -281,7 +294,7 @@ def encode_proto(consts, code, max_regs, children=(), params=0, vararg=1, _count
 
 
 def encode_container(proto_bytes):
-    # v9: no file header; bootstrap record + main tree (see encode_proto).
+    # v10: no file header; bootstrap record + main tree (see encode_proto).
     return proto_bytes
 
 
@@ -312,6 +325,12 @@ def check(name, cond, detail=""):
 
 
 def main():
+    # v10 mix_u vectors (same constants as the Rust encoder test):
+    # the Lua `mixu` fragment is asserted against these indirectly
+    # by every bench case below (mirror container + real runtime).
+    assert _mix_u(0x12345678, 0x9E3779B9, 3) == 0x6244A358
+    assert _mix_u(0x48504452, 987654321, 1) == 0xDFF95398
+    assert _mix_u(0xFFFFFFFF, 0xFFFFFFFF, 65535) == 0xC365B209
     if not LUAU.exists():
         print(f"luau binary not found at {LUAU} (set LUAU_BIN)")
         return 1

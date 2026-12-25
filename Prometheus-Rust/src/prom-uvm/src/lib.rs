@@ -86,9 +86,12 @@ pub fn build_from_source(
     let _ = fusion::try_fuse(&mut ast, root);
 
     let proto = compiler::compile(&ast, root)?;
-    let boot = compiler::bootstrap_proto(seed);
     let layout = Layout::from_seed(seed);
     layout.assert_invariants()?;
+    // v10: the bootstrap folds in the main root header checksum, so
+    // its execution result `u` binds both trees together.
+    let checksum = encoder::root_header_checksum(&proto, &layout);
+    let boot = compiler::bootstrap_proto(seed, checksum);
     let container = encoder::encode(&boot, &proto, &layout);
     let runtime_src = runtime::render(&layout);
     Ok(BuiltProgram {

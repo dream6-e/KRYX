@@ -91,7 +91,7 @@ const KEYS: &[&str] = &[
     "sTagNil", "sTagBool", "sTagInt", "sTagFloat", "sTagStr",
     "sCfgStr", "sCfgInt", "sCfgFloat", "sCfgBool", "sCfgNil",
     "sColOp", "sColA", "sColB", "sColC", "sColConsts", "sColChildren", "sColMeta",
-    "gate", "gatechk", "unx32",
+    "gate", "gatechk", "unx32", "mixu",
 ];
 
 fn lcg32(mut s: u32) -> u32 {
@@ -132,7 +132,7 @@ const LIB_TABLE: &[(&str, &str)] = &[
     ("tcreate", "table.create"),
     ("unpack", "(table.unpack or unpack)"),
 ];
-const LIB_MATH: &[(&str, &str)] = &[("floor", "math.floor"), ("rand", "math.random")];
+const LIB_MATH: &[(&str, &str)] = &[("floor", "math.floor")];
 const LIB_GLOBAL: &[(&str, &str)] = &[
     ("err", "error"),
     ("typ", "type"),
@@ -207,9 +207,20 @@ struct Gen<'a> {
     derive_rows: Vec<(u32, u32, u32, u32, u32)>,
     /// Initial ticket seeded by the entry fragment on every load.
     ticket0: u32,
-    /// Rotation used when mixing the load-time private nonce (anchor
-    /// slot 3) into the initial ticket.
+    /// Rotation used when mixing the gate slot 3 derivation
+    /// constant into the initial ticket.
     ticket_k: u32,
+    /// Entry derivation chain seeds (v10): constants written into
+    /// gate slots 3/5 by the entry fragment; the derivation chain
+    /// starts at bxor(nonce3, lrotate(nonce5, 9)). No runtime
+    /// entropy feeds the chain: v9's math.random nonce cancelled
+    /// out of the share algebra entirely (see PLAN §11.4).
+    nonce3: u32,
+    nonce5: u32,
+    /// Running derivation chain state, advanced by derive_value in
+    /// registration order exactly as the Lua derive loop in
+    /// build_derive_code advances `dst`.
+    derive_dst: u32,
 }
 
 impl<'a> Gen<'a> {
@@ -223,6 +234,9 @@ impl<'a> Gen<'a> {
                 % 90000;
         let wrap_total = (2 * (ALL.len() + layout.decoy_wires.len()) - 1) as u32;
         let wrap_y_target = (wrap_total * 60 + 99) / 100;
+        let nonce3 = layout.mask_seed ^ layout.num_seed.rotate_left(11) ^ 0xC3D2_9E37;
+        let nonce5 = layout.jump_seed ^ layout.str_seed.rotate_left(5) ^ 0x51AB_77E1;
+        let derive_dst = nonce3 ^ nonce5.rotate_left(9);
         let mut g = Gen {
             bit32_outer: 0,
             bit32_inner: BTreeMap::new(),
@@ -260,6 +274,9 @@ impl<'a> Gen<'a> {
                 ^ layout.num_seed.rotate_left(17)
                 ^ 0xA53A_9D41,
             ticket_k: 1 + ((layout.mask_seed ^ layout.jump_seed) % 31),
+            nonce3,
+            nonce5,
+            derive_dst,
         };
         // bit32 two-level table indices, drawn per build.
         let mut st = layout.str_seed ^ layout.num_seed.rotate_left(5) ^ 0x51AB_3F9D;
@@ -326,30 +343,43 @@ impl<'a> Gen<'a> {
 
     /// Register one share value for entry-time derivation: pick
     /// plain shares (p in the entry derivation, q in the fragment)
-    /// with v = bxor(p, q), record the derivation row, and return
-    /// (slot index, q, ki) for the fragment body.
+    /// and rotations (ki, kj), advance the derivation chain (see
+    /// build_derive_code) and return (slot index, q, ki, kj) for
+    /// the fragment body.
     ///
-    /// Entry derives, per value in order (see build_derive_code):
-    /// chain state s_i from the load-time private nonce (gate
-    /// slot 3) by a rotate/multiply mix, stored at gate[60+i],
-    /// then mixes the plain share through a state-rotated xor and
-    /// a full xorshift32 round into gate[10+i]. Fragments hold no
-    /// p literal: they invert the mix via the shared unx32
-    /// fragment and xor q. Recovering p statically requires
-    /// simulating the statement sequence and inverting xorshift
-    /// arithmetic wholesale, with the unknown load nonce inside
-    /// every chain state.
-    fn derive_value(&mut self, v: u32) -> (u32, u32, u32) {
+    /// Entry derives, per value in order: chain state dst_i by a
+    /// rotate/multiply mix from the previous state (seeded from
+    /// the gate slot 3/5 constants), stored at gate[60+i], then
+    /// mixes the plain share through a state-rotated xor and a
+    /// full xorshift32 round into gate[10+i]. The fragment does
+    /// NOT invert that mix: it xors a differently-rotated chain
+    /// state, so v = p ^ rot(dst,ki) ^ rot(dst,kj) ^ q and no
+    /// literal pair in the shell yields v by XOR alone --
+    /// recovering v requires simulating the whole derivation
+    /// chain in registration order (v10; the v9 form let the
+    /// chain state cancel out of the fragment algebra, which
+    /// made every layout value readable as p ^ q literals).
+    fn derive_value(&mut self, v: u32) -> (u32, u32, u32, u32) {
         let idx = self.share_idx;
         self.share_idx += 1;
         let p = self.share_rand();
-        let q = v ^ p;
         let ci = self.share_rand();
         let c2 = self.share_rand() | 1;
         let k2 = 1 + self.share_rand() % 31;
         let ki = 1 + self.share_rand() % 31;
+        // kj must differ from ki: equal rotations would let the
+        // chain terms cancel and v collapse back to p ^ q.
+        let mut kj = 1 + self.share_rand() % 31;
+        while kj == ki {
+            kj = 1 + self.share_rand() % 31;
+        }
+        // Advance the chain exactly as the Lua derive loop does
+        // (exact 16-bit split multiply; see build_derive_code).
+        self.derive_dst = (self.derive_dst ^ ci).wrapping_mul(c2).rotate_left(k2);
+        let dst = self.derive_dst;
+        let q = v ^ p ^ dst.rotate_left(ki) ^ dst.rotate_left(kj);
         self.derive_rows.push((p, ci, c2, k2, ki));
-        (idx, q, ki)
+        (idx, q, ki, kj)
     }
 
     /// Build the entry-time derivation loop from the registered
@@ -362,6 +392,7 @@ impl<'a> Gen<'a> {
         let ba = self.lib("band");
         let lr = self.lib("lrotate");
         let xs = format!("c:{}", self.field("xst32"));
+        let rs = self.lib("rshift");
         let join = |col: usize| {
             self.derive_rows
                 .iter()
@@ -380,7 +411,7 @@ impl<'a> Gen<'a> {
         };
         let n = self.derive_rows.len();
         self.derive_code = format!(
-            "local ps = {{{}}}\nlocal cis = {{{}}}\nlocal c2s = {{{}}}\nlocal k2s = {{{}}}\nlocal kis = {{{}}}\nlocal dst = {bx}({gf}[3], {lr}({gf}[5], 9))\nfor di = 1, {n} do\ndst = {lr}({ba}({bx}(dst, cis[di]) * c2s[di], 4294967295), k2s[di])\n{gf}[59 + di] = dst\n{gf}[9 + di] = {xs}({bx}(ps[di], {lr}(dst, kis[di])))\nend",
+            "local ps = {{{}}}\nlocal cis = {{{}}}\nlocal c2s = {{{}}}\nlocal k2s = {{{}}}\nlocal kis = {{{}}}\nlocal dst = {bx}({gf}[3], {lr}({gf}[5], 9))\nfor di = 1, {n} do\nlocal x = {bx}(dst, cis[di])\nlocal a0 = {ba}(x, 65535)\nlocal a1 = {ba}({rs}(x, 16), 65535)\nlocal cc = c2s[di]\nlocal c0 = {ba}(cc, 65535)\nlocal c1 = {ba}({rs}(cc, 16), 65535)\nlocal p = a0 * c0\nlocal q = a0 * c1 + a1 * c0\ndst = {lr}({ba}(p + {ba}(q, 65535) * 65536, 4294967295), k2s[di])\n{gf}[59 + di] = dst\n{gf}[9 + di] = {xs}({bx}(ps[di], {lr}(dst, kis[di])))\nend",
             join(0),
             join(1),
             join(2),
@@ -390,6 +421,7 @@ impl<'a> Gen<'a> {
             bx = bx,
             ba = ba,
             lr = lr,
+            rs = rs,
             xs = xs,
             n = n
         );
@@ -399,7 +431,7 @@ impl<'a> Gen<'a> {
         let ga = self.share_rand();
         let gb = self.share_rand();
         let gk = 1 + self.share_rand() % 31;
-        let (idx, q, ki) = self.derive_value(v);
+        let (idx, q, _ki, kj) = self.derive_value(v);
         let gf = format!("c.{}", self.field("gate"));
         // Masked with the freshly rolled ticket returned by the
         // shared gate fragment; the call site re-reads the gate
@@ -407,10 +439,10 @@ impl<'a> Gen<'a> {
         // fragment body itself contains no share literal for p --
         // only gate slot references and q.
         let body = format!(
-            "local nt = @C:gatechk@(tk, {ga}, {gb}, {gk})\nlocal t = @C:unx32@({gf}[{s}])\nt = @S:bxor@(t, @S:lrotate@({gf}[{st}], {ki}))\nreturn @S:bxor@(@S:bxor@(t, {q}), nt)",
+            "local nt = @C:gatechk@(tk, {ga}, {gb}, {gk})\nlocal t = @C:unx32@({gf}[{s}])\nt = @S:bxor@(t, @S:lrotate@({gf}[{st}], {kj}))\nreturn @S:bxor@(@S:bxor@(t, {q}), nt)",
             s = 10 + idx,
             st = 60 + idx,
-            gf = gf, ga = ga, gb = gb, gk = gk, ki = ki, q = q
+            gf = gf, ga = ga, gb = gb, gk = gk, kj = kj, q = q
         );
         self.frag(key, ", tk", &body);
     }
@@ -424,11 +456,11 @@ impl<'a> Gen<'a> {
         let mut lines = vec![format!("local nt = @C:gatechk@(tk, {ga}, {gb}, {gk})")];
         let mut comps = Vec::new();
         for (i, comp) in [rounds, ra, rb, rc].into_iter().enumerate() {
-            let (idx, q, ki) = self.derive_value(comp);
+            let (idx, q, _ki, kj) = self.derive_value(comp);
             let temp = format!("t{i}");
             lines.push(format!("local {temp} = @C:unx32@({gf}[{}])", 10 + idx));
             lines.push(format!(
-                "{temp} = @S:bxor@({temp}, @S:lrotate@({gf}[{}], {ki}))",
+                "{temp} = @S:bxor@({temp}, @S:lrotate@({gf}[{}], {kj}))",
                 60 + idx
             ));
             comps.push(format!("@S:bxor@(@S:bxor@({temp}, {q}), nt)"));
@@ -546,6 +578,8 @@ impl<'a> Gen<'a> {
             "strSeed" => self.share_call("sStr"),
             "jumpSeed" => self.share_call("sJump"),
             "numSeed" => self.share_call("sNum"),
+            "nonce3" => self.nonce3.to_string(),
+            "nonce5" => self.nonce5.to_string(),
             "ticket" => self.ticket0.to_string(),
             "ticketRot" => self.ticket_k.to_string(),
             "yInit" => self.y_init.to_string(),
@@ -1033,6 +1067,27 @@ x = @S:bxor@(x, @S:lshift@(x, 13))
 x = @S:bxor@(x, @S:lshift@(x, 26))
 return x"##,
         );
+        // v10: nonlinear mix of the bootstrap result (gate slot 4)
+        // into derivation seed words; mirrors encoder::mix_u
+        // bit-exactly (16-bit split multiplies, exact under f64).
+        self.frag(
+            "mixu",
+            ", x, u, idx",
+            r##"local t = @S:bxor@(x, u)
+local a0 = @S:band@(t, 65535)
+local a1 = @S:band@(@S:rshift@(t, 16), 65535)
+local p = a0 * 31153
+local q = a0 * 40503 + a1 * 31153
+t = @S:band@(p + @S:band@(q, 65535) * 65536, 4294967295)
+local b0 = @S:band@(u, 65535)
+local b1 = @S:band@(@S:rshift@(u, 16), 65535)
+local p2 = b0 * 51819
+local q2 = b0 * 34283 + b1 * 51819
+local m2 = @S:band@(p2 + @S:band@(q2, 65535) * 65536, 4294967295)
+t = @S:bxor@(@S:lrotate@(t, 13), @S:lrotate@(m2, 7))
+t = @S:bxor@(t, (idx * 668265261) % @S:mod32@)
+return @C:xst32@(t)"##,
+        );
         self.frag(
             "lcg",
             ", s",
@@ -1181,7 +1236,7 @@ return @C:prota@(opCol, aCol, bCol, cCol, consts, children, maxRegs, params, var
 H[11] = myIdx + 1
 H[38] = myIdx
 local g2 = @TN:x@
-local hk = @S:bor@(@C:xst32@(@S:bxor@(@S:bxor@(@C:mix@(@S:bxor@(@V:numSeed@, @S:lrotate@(@V:strSeed@, 9)), myIdx), @S:bxor@(1213219922, (g2 == 0 and 1 or 0))), c.@F:gate@[4])), 1)
+local hk = @S:bor@(@C:mixu@(@S:bxor@(@C:mix@(@S:bxor@(@V:numSeed@, @S:lrotate@(@V:strSeed@, 9)), myIdx), @S:bxor@(1213219922, (g2 == 0 and 1 or 0))), c.@F:gate@[4], myIdx), 1)
 local hk1 = @C:xst32@(hk)
 H[18] = @S:bxor@(@S:bu32@(R, H[9]), hk1) - @V:offChild@
 local hk2 = @C:xst32@(hk1)
@@ -1197,8 +1252,7 @@ H[9] = H[9] + 16
 if H[18] < 0 or H[19] < 0 or H[20] < 0 or H[19] > H[12] or H[20] > H[12] then
   @ERR@
 end
-H[40] = @C:xst32@(@C:mix@(@S:bxor@(@V:numSeed@, @S:lrotate@(@V:strSeed@, 9)), H[38]))
-H[40] = @C:xst32@(@S:bxor@(@S:bxor@(H[40], 2773483373), c.@F:gate@[4]))
+H[40] = @C:mixu@(@S:bxor@(@C:xst32@(@C:mix@(@S:bxor@(@V:numSeed@, @S:lrotate@(@V:strSeed@, 9)), H[38])), 2773483373), c.@F:gate@[4], H[38])
 H[40] = @S:bor@(H[40], 1)"##,
         );
         self.frag(
@@ -1324,7 +1378,7 @@ local buf = @S:bfrom@(@S:bstr@(R, H[9], instrCount * 16))
 H[9] = H[9] + instrCount * 16
 local m0 = @C:lcg28@(@S:band@(@C:mix@(@V:maskSeed@, H[38]), 268435455))
 local kf = @S:band@(@S:bxor@(m0, @S:band@(@S:rshift@(m0, 29), 7)), 536870911)
-local xs0 = @C:xst32@(@S:bxor@(@S:bxor@(kf, 2654435769), c.@F:gate@[4]))
+local xs0 = @C:mixu@(@S:bxor@(kf, 2654435769), c.@F:gate@[4], H[38])
 local inv = @C:jinv@(H, @C:jperm@(H))
 H[35] = @C:pack@(buf, xs0, 1, inv, instrCount)"##,
         );
@@ -1394,7 +1448,7 @@ local perm = @S:tcreate@(instrCount)
 for i = 1, instrCount do
   perm[i] = i - 1
 end
-local js = @S:bxor@(@C:mix@(@V:jumpSeed@, H[38]), c.@F:gate@[4])
+local js = @C:mixu@(@C:mix@(@V:jumpSeed@, H[38]), c.@F:gate@[4], H[38])
 for i = instrCount, 2, -1 do
   js = @C:lcg@(js)
   local j = @S:floor@(js * i / @S:mod32@)
@@ -1454,9 +1508,8 @@ return @C:decode@(H, 0)"##,
         self.frag(
             "entry",
             "",
-            r##"local nw = @S:floor@(@S:rand@() * 9007199254740992)
-@T3:x@ = @S:bxor@(nw, 0)
-c.@F:gate@[5] = @S:bxor@(@S:floor@(@S:rand@() * 9007199254740992), @S:floor@(nw / 4294967296))
+            r##"@T3:x@ = @V:nonce3@
+c.@F:gate@[5] = @V:nonce5@
 @TK:x@ = @S:bxor@(@S:lrotate@(@T3:x@, @V:ticketRot@), @S:blen@(R) + @V:ticket@)
 @TN:x@ = 0
 c.@F:gate@[4] = 0

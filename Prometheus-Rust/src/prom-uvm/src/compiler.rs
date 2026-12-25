@@ -1352,7 +1352,7 @@ impl<'a> Compiler<'a> {
 /// result the encoder reproduces exactly (all intermediates are
 /// integers with |v| < 2^53, exact in f64). Value-tracked during
 /// generation; deterministic per build seed.
-pub fn bootstrap_proto(seed: u64) -> Proto {
+pub fn bootstrap_proto(seed: u64, root_checksum: u32) -> Proto {
     fn add_const(consts: &mut Vec<Const>, v: i64) -> u32 {
         consts.push(Const::Int(v));
         (consts.len() - 1) as u32
@@ -1405,11 +1405,32 @@ pub fn bootstrap_proto(seed: u64) -> Proto {
         vals[dest] = r;
     }
     let src = rng.below(8) as usize;
+    // v10 interlock: fold the main root header checksum into the
+    // result (`(src + checksum) * 3`; all magnitudes stay < 2^52 so
+    // f64 arithmetic in the VM and in `boot_value` agree exactly).
+    // The execution result `u` thereby depends on the main tree's
+    // root header, not on the bootstrap proto alone.
+    let dst = if src == 7 { 6 } else { 7 };
+    let kchk = add_const(&mut consts, root_checksum as i64);
+    code.push(Instr::new(Op::LoadK, reg_op(dst), const_op(kchk), 0));
+    code.push(Instr::new(
+        Op::Add,
+        reg_op(dst),
+        reg_op(src as u32),
+        reg_op(dst),
+    ));
+    let k3 = add_const(&mut consts, 3);
+    code.push(Instr::new(
+        Op::Mul,
+        reg_op(dst),
+        reg_op(dst),
+        const_op(k3),
+    ));
     let kz = add_const(&mut consts, 0);
     code.push(Instr::new(
         Op::Add,
         reg_op(0),
-        reg_op(src as u32),
+        reg_op(dst),
         const_op(kz),
     ));
     code.push(Instr::new(Op::Return, reg_op(0), 1, 0));

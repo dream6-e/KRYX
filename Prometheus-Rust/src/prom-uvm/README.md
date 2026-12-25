@@ -75,8 +75,8 @@ prom-uvm --seed 7 --out final.luau.lua stage1.luau.lua
 **融合组合（C1，Vmify stage1 专用）**：第一层只跑 `Vmify` 时，终层前端会先尝试
 融合（`src/fusion.rs`）：静态模拟内层解码器解出全部 proto，再把每条内层指令的
 handler 体就地内联为 pc-ifchain，删掉字母表/解码器/内层运行时，最后照常编译进
-v9 容器。任一形状不匹配即原样回退嵌套编译（全量 `Medium` 即属此列）；语义与
-v9 加密链不变。`PROM_UVM_NO_FUSION=1` 强制关闭，`PROM_UVM_FUSION_DEBUG=1` 看
+v10 容器。任一形状不匹配即原样回退嵌套编译（全量 `Medium` 即属此列）；语义与
+v10 加密链（执行绑定：引导互锁 + 非线性 `mix_u`，见 PLAN §17 v10 补记）不变。`PROM_UVM_NO_FUSION=1` 强制关闭，`PROM_UVM_FUSION_DEBUG=1` 看
 拒绝原因（成功时 stderr 含 `fusion ok`）。同输入实测（seed 42）：融合容器
 63367 B vs 嵌套 150348 B。细节与验收见 PLAN §11.4。
 

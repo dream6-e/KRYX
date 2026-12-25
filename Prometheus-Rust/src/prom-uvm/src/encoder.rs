@@ -1,6 +1,6 @@
 //! Container writer + independent reader (PLAN §6.5, §6.4).
 //!
-//! Wire format v9 (all integers little-endian; `buffer.read*` native
+//! Wire format v10 (all integers little-endian; `buffer.read*` native
 //! order). The container carries NO file header (no magic, version,
 //! flags or padding), and no debug information of any kind: there are
 //! no line numbers, source names, local/upvalue names or per-instruction
@@ -13,9 +13,12 @@
 //! bootstrap proto record first (plain derivations, index 0), then the
 //! main proto tree (recursive, root first; indices continue preorder
 //! from 1). Every derivation seed of a main-tree proto is additionally
-//! XORed with `u`, the value obtained by executing the bootstrap proto
-//! (straight-line arithmetic, `boot_value` interprets it): header keys,
-//! const stream seed, instruction keystream seed, jump-perm seed.
+//! mixed with `u`, the value obtained by executing the bootstrap proto
+//! (straight-line arithmetic, `boot_value` interprets it), through the
+//! nonlinear `mix_u` (v10): header keys, const stream seed,
+//! instruction keystream seed, jump-perm seed. The bootstrap proto's
+//! arithmetic folds in `root_header_checksum` (main root header
+//! words), so `u` binds the bootstrap to this container's main tree.
 //! proto (recursive, root first; protos numbered in preorder):
 //!   hdr0 u32 = (child_count  + Layout.off_child) XOR hk0
 //!   hdr1 u32 = (const_count  + Layout.off_const) XOR hk1
@@ -47,7 +50,8 @@
 //! - Instruction cipher (v8): a full-width xorshift32 keystream. Per
 //!   proto: `m = lcg28(mix(mask_seed, proto_idx) mod 2^28)` (28-bit LCG
 //!   `772109*x + 99839573 (mod 2^28)`), `kf = (m XOR ((m>>29)&7)) & mask29`,
-//!   stream seeded `xs32(kf XOR 0x9E3779B9 XOR u)`; every stored word is the
+//!   stream seeded `mix_u(kf XOR 0x9E3779B9, u, proto_idx)` (v10; `mix_u`
+//!   ends in an xorshift step); every stored word is the
 //!   plain word XOR the next keystream word, so all 32 bits of every
 //!   instruction word are masked (jump `a` still permuted first). The
 //!   whole proto is one stream decrypted at load.
@@ -82,8 +86,8 @@ use crate::compiler::{Const, Proto};
 use crate::layout::Layout;
 use crate::opcode::{Instr, Op};
 
-/// Container format version (in-code only; v9 stores no header bytes).
-pub const VERSION: u8 = 9;
+/// Container format version (in-code only; v10 stores no header bytes).
+pub const VERSION: u8 = 10;
 const MAX_DEPTH: usize = 256;
 
 const TAG_NIL: u8 = 0;
@@ -117,6 +121,22 @@ const HDR_CONST: u32 = 0x4850_4452;
 /// Domain constant for the instruction keystream seed (v8).
 const INSTR_CONST: u32 = 0x9E37_79B9;
 
+/// Nonlinear mixing of the bootstrap result `u` into a derivation
+/// seed word (v10): `u` enters through an XOR, a full multiply and a
+/// rotated multiply, so no linear relation connects one proto's
+/// seeds to another's or to `u` itself -- knowledge of `u` alone
+/// (e.g. from lifting the bootstrap in isolation) yields nothing
+/// about other protos' keystreams without also knowing each seed
+/// base. Mirrored bit-exactly by the `mixu` fragment in runtime.rs
+/// (16-bit split multiplies, exact under f64).
+fn mix_u(x: u32, u: u32, idx: u32) -> u32 {
+    let mut t = x ^ u;
+    t = t.wrapping_mul(0x9E37_79B1);
+    t = t.rotate_left(13) ^ u.wrapping_mul(0x85EB_CA6B).rotate_left(7);
+    t ^= idx.wrapping_mul(0x27D4_EB2D);
+    xs32(t)
+}
+
 /// Per-proto header mask keys (v8): `hk[i]` XORs header word `i`.
 /// Mirrors `seed_base`'s mixing (num_seed/str_seed rotated, proto idx)
 /// under a different domain constant, then chains xorshift32.
@@ -124,7 +144,7 @@ fn hdr_keys(layout: &Layout, proto_idx: u32, u: u32) -> [u32; 4] {
     let t = layout.num_seed
         ^ layout.str_seed.rotate_left(9)
         ^ proto_idx.wrapping_mul(2654435761);
-    let mut s = xs32(t ^ HDR_CONST ^ u) | 1;
+    let mut s = mix_u(t ^ HDR_CONST, u, proto_idx) | 1;
     let mut keys = [0u32; 4];
     for k in keys.iter_mut() {
         s = xs32(s);
@@ -302,7 +322,7 @@ fn seed_base(layout: &Layout, proto_idx: u32, u: u32) -> u32 {
     let t = layout.num_seed
         ^ layout.str_seed.rotate_left(9)
         ^ proto_idx.wrapping_mul(2654435761);
-    xs32(xs32(t) ^ 2773483373 ^ u) | 1
+    mix_u(xs32(t) ^ 2773483373, u, proto_idx) | 1
 }
 
 fn stream_next(s: u32, domain_tag: u32) -> u32 {
@@ -368,13 +388,28 @@ fn boot_value(boot: &Proto) -> Result<u32, String> {
     Err("prom-uvm container: bootstrap missing return".into())
 }
 
-/// Serialize `boot` + `root` into a container byte string under `layout`.
+/// Checksum over the main root proto's four header plaintext words
+/// (v10 interlock): folded into the bootstrap proto's arithmetic by
+/// `compiler::bootstrap_proto`, so the execution result `u` depends
+/// on the main tree's root header -- the bootstrap cannot be lifted
+/// and executed independently of the container it belongs to.
+pub fn root_header_checksum(root: &Proto, layout: &Layout) -> u32 {
+    let meta = root.max_regs
+        | (root.params << 24)
+        | if root.is_vararg { 1 << 31 } else { 0 };
+    let mut s = xs32((root.children.len() as u32).wrapping_add(layout.off_child) ^ HDR_CONST);
+    s = xs32(s ^ (root.consts.len() as u32).wrapping_add(layout.off_const));
+    s = xs32(s ^ (root.code.len() as u32).wrapping_add(layout.off_instr));
+    xs32(s ^ meta)
+}
 
+/// Serialize `boot` + `root` into a container byte string under `layout`.
 pub fn encode(boot: &Proto, root: &Proto, layout: &Layout) -> Vec<u8> {
-    // v9: no file header. The container starts with the bootstrap
+    // v10: no file header. The container starts with the bootstrap
     // proto record (plain derivations, proto index 0); every main-tree
-    // proto's derivation seeds are additionally XORed with `u`, the
-    // bootstrap execution result (see `boot_value`).
+    // proto's derivation seeds are additionally mixed with `u` (the
+    // bootstrap execution result, itself bound to the main root
+    // header via `root_header_checksum`; see `boot_value`, `mix_u`).
     let mut out = Vec::new();
     let mut idx = 0u32;
     write_proto(boot, layout, &mut out, &mut idx, 0);
@@ -440,11 +475,11 @@ fn write_proto(p: &Proto, layout: &Layout, out: &mut Vec<u8>, idx: &mut u32, u: 
         }
     }
 
-    let perm = jump_perm(p.code.len(), mix_seed(layout.jump_seed, my) ^ u);
+    let perm = jump_perm(p.code.len(), mix_u(mix_seed(layout.jump_seed, my), u, my));
     // v8 instruction cipher: full-width xorshift32 keystream (see module doc).
     let m = lcg28(mix_seed(layout.mask_seed, my) & 0x0FFF_FFFF);
     let kf = xs_seed_key(m);
-    let mut xs = xs32(kf ^ INSTR_CONST ^ u);
+    let mut xs = mix_u(kf ^ INSTR_CONST, u, my);
     for ins in p.code.iter() {
         let a_plain: u32 = if ins.op.is_jump() {
             let t = ins.a;
@@ -591,7 +626,7 @@ fn read_proto(
     // v8 instruction keystream (mirror of encode).
     let m = lcg28(mix_seed(layout.mask_seed, my) & 0x0FFF_FFFF);
     let kf = xs_seed_key(m);
-    let mut xs = xs32(kf ^ INSTR_CONST ^ u);
+    let mut xs = mix_u(kf ^ INSTR_CONST, u, my);
     let mut code = Vec::with_capacity(instr_count.min(1 << 20));
     for _ in 0..instr_count {
         let mut p = [0u32; 4];
@@ -606,7 +641,7 @@ fn read_proto(
     }
     // Invert this proto's jump permutation (stored -> real targets).
     if instr_count > 0 {
-        let perm = jump_perm(instr_count, mix_seed(layout.jump_seed, my) ^ u);
+        let perm = jump_perm(instr_count, mix_u(mix_seed(layout.jump_seed, my), u, my));
         let mut inv = vec![0u32; instr_count];
         for (real, &stored) in perm.iter().enumerate() {
             inv[stored as usize] = real as u32;
@@ -719,5 +754,24 @@ mod tests {
         let mut bad = bytes.clone();
         bad[3] ^= 0xFF;
         assert!(decode(&bad, &layout).is_err());
+    }
+
+    #[test]
+    fn mix_u_vectors() {
+        // Reference values computed independently from the mix_u
+        // definition (mirrors the Lua `mixu` fragment; phase1's
+        // Python mirror asserts the same vectors against Luau).
+        assert_eq!(mix_u(0x1234_5678, 0x9E37_79B9, 3), 0x6244_A358);
+        assert_eq!(mix_u(0x4850_4452, 987_654_321, 1), 0xDFF9_5398);
+        assert_eq!(mix_u(0xFFFF_FFFF, 0xFFFF_FFFF, 65_535), 0xC365_B209);
+        // Nonlinear in u: consecutive u values do not map to
+        // consecutive (or linearly related) outputs.
+        let a = mix_u(0x1234_5678, 100, 7);
+        let b = mix_u(0x1234_5678, 101, 7);
+        assert_eq!(
+            a.wrapping_sub(b) != mix_u(0x1234_5678, 101, 7).wrapping_sub(mix_u(0x1234_5678, 102, 7)),
+            true
+        );
+        assert_ne!(mix_u(0x1234_5678, 100, 7), mix_u(0x1234_5678, 100, 8));
     }
 }
