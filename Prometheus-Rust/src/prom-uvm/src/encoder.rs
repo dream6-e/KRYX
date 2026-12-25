@@ -1,25 +1,34 @@
 //! Container writer + independent reader (PLAN §6.5, §6.4).
 //!
-//! Wire format v6 (all integers little-endian; `buffer.read*` native order):
+//! Wire format v8 (all integers little-endian; `buffer.read*` native
+//! order). The container carries NO file header (no magic, version,
+//! flags or padding), and no debug information of any kind: there are
+//! no line numbers, source names, local/upvalue names or per-instruction
+//! line records anywhere in the format (the IR `Proto` has no such
+//! fields). Every structural field that must remain is masked under
+//! per-build keys (see `hdr_keys`/`tag_key`), so the bytes alone
+//! reveal nothing:
 //!
 //! ```text
-//! header:  magic u32 = 0x4D565550 ("PUVM") | version u8 = 6 | flags u8 = 0 | reserved u16 = 0
 //! proto (recursive, root first; protos numbered in preorder, root = 0):
-//!   stored_child_count u32   (= child_count + Layout.off_child)
-//!   stored_const_count u32   (= const_count + Layout.off_const)
-//!   stored_instr_count u32   (= instr_count + Layout.off_instr)
-//!   max_regs           u32
-//!   params             u8
-//!   is_vararg          u8 (0/1)
-//!   reserved           u16 = 0
+//!   hdr0 u32 = (child_count  + Layout.off_child) XOR hk0
+//!   hdr1 u32 = (const_count  + Layout.off_const) XOR hk1
+//!   hdr2 u32 = (instr_count  + Layout.off_instr) XOR hk2
+//!   hdr3 u32 = meta XOR hk3,
+//!              meta = max_regs | (params << 24) | (is_vararg << 31)
+//!              (encoder asserts max_regs < 2^24 and params < 128)
 //!   constants[const_count]:
+//!       tag byte XOR top byte of xs32(const_stream), then per type:
 //!       tag 0 = nil,   followed by 1 encrypted word (decrypts to 0x4E)
 //!       tag 1 = bool,  followed by 1 encrypted word (decrypts to 0/1)
 //!       tag 2 = int,   followed by 2 encrypted words (lo, hi LE bit pattern)
 //!       tag 3 = float, followed by 2 encrypted words (lo, hi LE bit pattern)
-//!       tag 4 = string, followed by u32 original byte length + encrypted padded bytes
-//!   instructions[instr_count]: 4 masked u32 LE words per instruction
-//!       (wire_opcode, a, b, c as bit patterns; jump `a` permuted first)
+//!       tag 4 = string, followed by (original byte length) XOR
+//!         xs32(const_stream) + encrypted padded bytes
+//!   instructions[instr_count]: 4 fully masked u32 LE words per
+//!         instruction (wire_opcode, a, b, c as bit patterns; jump `a`
+//!         permuted first), each XORed with the next xorshift32
+//!         keystream word
 //!   children[child_count]: nested proto records, same layout
 //! ```
 //!
@@ -29,18 +38,13 @@
 //! - Shared LCG step: `next(s) = s*1664525 + 1013904223 (mod 2^32)`. Every
 //!   intermediate fits f64 exactly (`s < 2^32` => product `< 2^53`).
 //! - Per-index seed mixing: `mix(seed, i) = seed XOR (i*2654435761 mod 2^32)`.
-//! - Instruction cipher (v3, ported from the Luraph 15.2 report §2.5):
-//!   a 29-bit xorshift stream (shifts 13/13/14, mask `2^29-1`). Per proto:
-//!   `m = lcg28(mix(mask_seed, proto_idx) mod 2^28)` (28-bit LCG
-//!   `772109*x + 99839573 (mod 2^28)`), `kf = (m XOR ((m>>29)&7)) & mask29`.
-//!   Instruction 0's op word is stored `plain XOR kf`, so the decoder
-//!   recovers the xorshift seed `L = plain op`; then one xorshift step per
-//!   instruction XORs 7-bit chunks into the low bits of each word
-//!   (a@0, b@7, op@14, c@21 -- the report's o/n/E/e chunk layout).
-//!   Only low 7 bits are masked, exactly like the report; high bits of
-//!   each word are stored plain (jump `a` still permuted first).
-//!   Adaptation: the report decrypts blocks lazily at runtime (SMC);
-//!   here the whole proto is one stream decrypted at load.
+//! - Instruction cipher (v8): a full-width xorshift32 keystream. Per
+//!   proto: `m = lcg28(mix(mask_seed, proto_idx) mod 2^28)` (28-bit LCG
+//!   `772109*x + 99839573 (mod 2^28)`), `kf = (m XOR ((m>>29)&7)) & mask29`,
+//!   stream seeded `xs32(kf XOR 0x9E3779B9)`; every stored word is the
+//!   plain word XOR the next keystream word, so all 32 bits of every
+//!   instruction word are masked (jump `a` still permuted first). The
+//!   whole proto is one stream decrypted at load.
 //! - Jump permutation: per proto a Fisher-Yates shuffle of `0..n` driven by
 //!   `next` from `mix(jump_seed, proto_idx)` (draw `(state*(i+1)) >> 32` for
 //!   descending `i`); jump ops store `perm[target]`. Readers invert at load.
@@ -53,7 +57,10 @@
 //!   holding the fixed marker 0x4E, validated on decode (tripwire);
 //!   string = zero-padded LE words (length field stores the original).
 //!   Per-round keys (chain/add/post) come from a full-width xorshift32
-//!   stream. Seeds are stream-bound (not per-index): `seed_base` mixes
+//!   stream. The type tag byte itself is masked with the top byte of
+//!   `xs32(stream)` (pre-advance) and the string length word with
+//!   `xs32(stream)` (post-advance), so neither tags nor lengths appear
+//!   in plaintext. Seeds are stream-bound (not per-index): `seed_base` mixes
 //!   both build seeds with the proto index, `stream_next` advances once
 //!   per constant folding a type domain tag -- the reader replays the
 //!   same advance order (its H[40] state), so decode order is keyed.
@@ -69,8 +76,8 @@ use crate::compiler::{Const, Proto};
 use crate::layout::Layout;
 use crate::opcode::Instr;
 
-pub const MAGIC: u32 = 0x4D56_5550; // "PUVM" little-endian
-pub const VERSION: u8 = 7;
+/// Container format version (in-code only; v8 stores no header bytes).
+pub const VERSION: u8 = 8;
 const MAX_DEPTH: usize = 256;
 
 const TAG_NIL: u8 = 0;
@@ -97,18 +104,34 @@ fn xs_seed_key(m: u32) -> u32 {
     (m ^ ((m >> 29) & 7)) & 0x1FFF_FFFF
 }
 
-/// 29-bit xorshift step (report §2.5): shifts 13/13/14, mask 2^29-1.
-/// (Middle step carries no band in the report; state < 2^29 keeps it
-/// equivalent.)
-fn xs29(l: u32) -> u32 {
-    let l = (l ^ l.wrapping_shl(13)) & 0x1FFF_FFFF;
-    let l = (l ^ (l >> 13)) & 0x1FFF_FFFF;
-    (l ^ l.wrapping_shl(14)) & 0x1FFF_FFFF
+/// Domain constant for the proto-header key chain (v8): separates the
+/// header keys from the constant-pool `seed_base` stream (which uses
+/// 2773483373) while sharing the same seed-mixing shape.
+const HDR_CONST: u32 = 0x4850_4452;
+/// Domain constant for the instruction keystream seed (v8).
+const INSTR_CONST: u32 = 0x9E37_79B9;
+
+/// Per-proto header mask keys (v8): `hk[i]` XORs header word `i`.
+/// Mirrors `seed_base`'s mixing (num_seed/str_seed rotated, proto idx)
+/// under a different domain constant, then chains xorshift32.
+fn hdr_keys(layout: &Layout, proto_idx: u32) -> [u32; 4] {
+    let t = layout.num_seed
+        ^ layout.str_seed.rotate_left(9)
+        ^ proto_idx.wrapping_mul(2654435761);
+    let mut s = xs32(t ^ HDR_CONST) | 1;
+    let mut keys = [0u32; 4];
+    for k in keys.iter_mut() {
+        s = xs32(s);
+        *k = s;
+    }
+    keys
 }
 
-/// 7-bit chunk of the xorshift state at `shift` (report: band(rshift(L, s), 127)).
-fn xs_chunk(l: u32, shift: u32) -> u32 {
-    (l >> shift) & 127
+/// Mask byte for a constant's type tag (v8): top byte of the pre-advance
+/// stream step. The reader holds the same stream state, so tags never
+/// appear in plaintext.
+fn tag_key(stream: u32) -> u8 {
+    (xs32(stream) >> 24) as u8
 }
 
 fn mix_seed(seed: u32, idx: u32) -> u32 {
@@ -283,11 +306,9 @@ fn stream_next(s: u32, domain_tag: u32) -> u32 {
 /// Serialize `root` into a container byte string under `layout`.
 
 pub fn encode(root: &Proto, layout: &Layout) -> Vec<u8> {
+    // v8: no file header at all -- the container starts directly with
+    // the root proto's masked header words.
     let mut out = Vec::new();
-    out.extend_from_slice(&MAGIC.to_le_bytes());
-    out.push(VERSION);
-    out.push(0); // flags
-    out.extend_from_slice(&0u16.to_le_bytes());
     let mut idx = 0u32;
     write_proto(root, layout, &mut out, &mut idx);
     out
@@ -297,33 +318,34 @@ fn write_proto(p: &Proto, layout: &Layout, out: &mut Vec<u8>, idx: &mut u32) {
     let my = *idx;
     *idx += 1;
     let stored = |count: usize, off: u32| (count as u32).checked_add(off).expect("count overflow");
-    out.extend_from_slice(&stored(p.children.len(), layout.off_child).to_le_bytes());
-    out.extend_from_slice(&stored(p.consts.len(), layout.off_const).to_le_bytes());
-    out.extend_from_slice(&stored(p.code.len(), layout.off_instr).to_le_bytes());
-    out.extend_from_slice(&p.max_regs.to_le_bytes());
-    out.push(p.params as u8);
-    out.push(p.is_vararg as u8);
-    out.extend_from_slice(&0u16.to_le_bytes());
+    let hk = hdr_keys(layout, my);
+    out.extend_from_slice(&(stored(p.children.len(), layout.off_child) ^ hk[0]).to_le_bytes());
+    out.extend_from_slice(&(stored(p.consts.len(), layout.off_const) ^ hk[1]).to_le_bytes());
+    out.extend_from_slice(&(stored(p.code.len(), layout.off_instr) ^ hk[2]).to_le_bytes());
+    assert!(p.params < 128, "prom-uvm encoder: params overflow packed meta");
+    assert!(p.max_regs < (1 << 24), "prom-uvm encoder: max_regs overflow packed meta");
+    let meta = p.max_regs | (p.params << 24) | if p.is_vararg { 1 << 31 } else { 0 };
+    out.extend_from_slice(&(meta ^ hk[3]).to_le_bytes());
 
     let mut stream = seed_base(layout, my);
     for c in p.consts.iter() {
         match c {
             Const::Nil => {
-                out.push(TAG_NIL);
+                out.push(TAG_NIL ^ tag_key(stream));
                 let mut words = [0x4Eu32];
                 stream = stream_next(stream, STAG_NIL);
                 cipher_words(&mut words, stream, &CFG_NIL);
                 out.extend_from_slice(&words[0].to_le_bytes());
             }
             Const::Bool(b) => {
-                out.push(TAG_BOOL);
+                out.push(TAG_BOOL ^ tag_key(stream));
                 let mut words = [*b as u32];
                 stream = stream_next(stream, STAG_BOOL);
                 cipher_words(&mut words, stream, &CFG_BOOL);
                 out.extend_from_slice(&words[0].to_le_bytes());
             }
             Const::Int(i) => {
-                out.push(TAG_INT);
+                out.push(TAG_INT ^ tag_key(stream));
                 let bits = *i as u64;
                 let mut words = [bits as u32, (bits >> 32) as u32];
                 stream = stream_next(stream, STAG_INT);
@@ -332,7 +354,7 @@ fn write_proto(p: &Proto, layout: &Layout, out: &mut Vec<u8>, idx: &mut u32) {
                 out.extend_from_slice(&words[1].to_le_bytes());
             }
             Const::Float(f) => {
-                out.push(TAG_FLOAT);
+                out.push(TAG_FLOAT ^ tag_key(stream));
                 let bits = f.to_bits();
                 let mut words = [bits as u32, (bits >> 32) as u32];
                 stream = stream_next(stream, STAG_FLOAT);
@@ -341,20 +363,20 @@ fn write_proto(p: &Proto, layout: &Layout, out: &mut Vec<u8>, idx: &mut u32) {
                 out.extend_from_slice(&words[1].to_le_bytes());
             }
             Const::Str(bytes) => {
-                out.push(TAG_STR);
-                out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                out.push(TAG_STR ^ tag_key(stream));
                 stream = stream_next(stream, STAG_STR);
+                out.extend_from_slice(&((bytes.len() as u32) ^ xs32(stream)).to_le_bytes());
                 out.extend_from_slice(&str_encrypt(bytes, stream));
             }
         }
     }
 
     let perm = jump_perm(p.code.len(), mix_seed(layout.jump_seed, my));
-    // 29-bit xorshift instruction cipher (report §2.5; see module doc).
+    // v8 instruction cipher: full-width xorshift32 keystream (see module doc).
     let m = lcg28(mix_seed(layout.mask_seed, my) & 0x0FFF_FFFF);
     let kf = xs_seed_key(m);
-    let mut l_state: u32 = 0;
-    for (i, ins) in p.code.iter().enumerate() {
+    let mut xs = xs32(kf ^ INSTR_CONST);
+    for ins in p.code.iter() {
         let a_plain: u32 = if ins.op.is_jump() {
             let t = ins.a;
             assert!(
@@ -366,20 +388,9 @@ fn write_proto(p: &Proto, layout: &Layout, out: &mut Vec<u8>, idx: &mut u32) {
             ins.a as u32
         };
         let mut stored = [layout.wire_id(ins.op), a_plain, ins.b as u32, ins.c as u32];
-        debug_assert!(stored[0] < (1 << 29), "wire id must fit xorshift seed");
-        if i == 0 {
-            l_state = stored[0];
-            stored[0] ^= kf;
-            l_state = xs29(l_state);
-            stored[1] ^= xs_chunk(l_state, 0);
-            stored[2] ^= xs_chunk(l_state, 7);
-            stored[3] ^= xs_chunk(l_state, 21);
-        } else {
-            l_state = xs29(l_state);
-            stored[0] ^= xs_chunk(l_state, 14);
-            stored[1] ^= xs_chunk(l_state, 0);
-            stored[2] ^= xs_chunk(l_state, 7);
-            stored[3] ^= xs_chunk(l_state, 21);
+        for w in stored.iter_mut() {
+            xs = xs32(xs);
+            *w ^= xs;
         }
         for w in stored {
             out.extend_from_slice(&w.to_le_bytes());
@@ -414,11 +425,6 @@ impl<'a> Reader<'a> {
         Ok(self.take(1)?[0])
     }
 
-    fn u16(&mut self) -> Result<u16, String> {
-        let b = self.take(2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
-    }
-
     fn u32(&mut self) -> Result<u32, String> {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -429,19 +435,8 @@ impl<'a> Reader<'a> {
 /// Decode a container (inverse of `encode`; used by `--dump-decode` and
 /// tests — the shipped runtime path never decodes in Rust).
 pub fn decode(bytes: &[u8], layout: &Layout) -> Result<Proto, String> {
+    // v8: no magic/version header -- decoding starts at the root proto.
     let mut r = Reader { bytes, pos: 0 };
-    let magic = r.u32()?;
-    if magic != MAGIC {
-        return Err("prom-uvm container: bad magic".into());
-    }
-    let version = r.u8()?;
-    if version != VERSION {
-        return Err(format!(
-            "prom-uvm container: unsupported version {version}"
-        ));
-    }
-    let _flags = r.u8()?;
-    let _reserved = r.u16()?;
     let mut idx = 0u32;
     let root = read_proto(&mut r, layout, 0, &mut idx)?;
     if r.pos != bytes.len() {
@@ -467,18 +462,19 @@ fn read_proto(
     }
     let my = *idx;
     *idx += 1;
-    let child_count = unoffset(r.u32()?, layout.off_child, "child")? as usize;
-    let const_count = unoffset(r.u32()?, layout.off_const, "const")? as usize;
-    let instr_count = unoffset(r.u32()?, layout.off_instr, "instr")? as usize;
-    let max_regs = r.u32()?;
-    let params = r.u8()? as u32;
-    let is_vararg = r.u8()? != 0;
-    let _reserved = r.u16()?;
+    let hk = hdr_keys(layout, my);
+    let child_count = unoffset(r.u32()? ^ hk[0], layout.off_child, "child")? as usize;
+    let const_count = unoffset(r.u32()? ^ hk[1], layout.off_const, "const")? as usize;
+    let instr_count = unoffset(r.u32()? ^ hk[2], layout.off_instr, "instr")? as usize;
+    let meta = r.u32()? ^ hk[3];
+    let max_regs = meta & 0x00FF_FFFF;
+    let params = (meta >> 24) & 0x7F;
+    let is_vararg = meta & 0x8000_0000 != 0;
 
     let mut consts = Vec::with_capacity(const_count.min(1 << 20));
     let mut stream = seed_base(layout, my);
     for _ in 0..const_count {
-        let tag = r.u8()?;
+        let tag = r.u8()? ^ tag_key(stream);
         let c = match tag {
             TAG_NIL => {
                 let mut words = [r.u32()?];
@@ -508,10 +504,10 @@ fn read_proto(
                 Const::Float(f64::from_bits(((words[1] as u64) << 32) | words[0] as u64))
             }
             TAG_STR => {
-                let len = r.u32()? as usize;
+                stream = stream_next(stream, STAG_STR);
+                let len = (r.u32()? ^ xs32(stream)) as usize;
                 let stored_len = len.div_ceil(4) * 4;
                 let raw = r.take(stored_len)?.to_vec();
-                stream = stream_next(stream, STAG_STR);
                 Const::Str(str_decrypt(&raw, stream, len))
             }
             other => return Err(format!("prom-uvm container: bad const tag {other}")),
@@ -519,38 +515,21 @@ fn read_proto(
         consts.push(c);
     }
 
-    // 29-bit xorshift instruction cipher (report §2.5; mirror of encode).
+    // v8 instruction keystream (mirror of encode).
     let m = lcg28(mix_seed(layout.mask_seed, my) & 0x0FFF_FFFF);
     let kf = xs_seed_key(m);
-    let mut l_state: u32 = 0;
+    let mut xs = xs32(kf ^ INSTR_CONST);
     let mut code = Vec::with_capacity(instr_count.min(1 << 20));
-    for i in 0..instr_count {
-        let w0 = r.u32()?;
-        let w1 = r.u32()?;
-        let w2 = r.u32()?;
-        let w3 = r.u32()?;
-        let (p0, p1, p2, p3) = if i == 0 {
-            let p0 = w0 ^ kf;
-            l_state = xs29(p0);
-            (
-                p0,
-                w1 ^ xs_chunk(l_state, 0),
-                w2 ^ xs_chunk(l_state, 7),
-                w3 ^ xs_chunk(l_state, 21),
-            )
-        } else {
-            l_state = xs29(l_state);
-            (
-                w0 ^ xs_chunk(l_state, 14),
-                w1 ^ xs_chunk(l_state, 0),
-                w2 ^ xs_chunk(l_state, 7),
-                w3 ^ xs_chunk(l_state, 21),
-            )
-        };
+    for _ in 0..instr_count {
+        let mut p = [0u32; 4];
+        for j in 0..4 {
+            xs = xs32(xs);
+            p[j] = r.u32()? ^ xs;
+        }
         let op = layout
-            .semantic(p0)
-            .ok_or_else(|| format!("prom-uvm container: bad opcode id {p0}"))?;
-        code.push(Instr::new(op, p1 as i32, p2 as i32, p3 as i32));
+            .semantic(p[0])
+            .ok_or_else(|| format!("prom-uvm container: bad opcode id {}", p[0]))?;
+        code.push(Instr::new(op, p[1] as i32, p[2] as i32, p[3] as i32));
     }
     // Invert this proto's jump permutation (stored -> real targets).
     if instr_count > 0 {
@@ -642,12 +621,14 @@ mod tests {
     }
 
     #[test]
-    fn truncated_and_bad_magic_fail() {
+    fn truncated_and_corrupt_header_fail() {
         let layout = Layout::from_seed(3);
         let bytes = encode(&sample(), &layout);
         assert!(decode(&bytes[..bytes.len() - 1], &layout).is_err());
+        // v8 has no magic to corrupt: flipping the top byte of the first
+        // masked header word blows up the child count and decode fails.
         let mut bad = bytes.clone();
-        bad[0] ^= 0xFF;
+        bad[3] ^= 0xFF;
         assert!(decode(&bad, &layout).is_err());
     }
 }

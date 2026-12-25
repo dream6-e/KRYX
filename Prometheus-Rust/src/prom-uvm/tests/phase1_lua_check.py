@@ -89,8 +89,6 @@ def _layout_from_seed(seed):
 
 
 LAYOUT, WIRE = _layout_from_seed(SEED)
-MAGIC = 0x4D565550
-VERSION = 7
 
 
 def _lcg(s):
@@ -99,13 +97,6 @@ def _lcg(s):
 
 def _lcg28(x):
     return (772109 * x + 99839573) % 268435456
-
-
-def _xs29(l):
-    l = (l ^ (l << 13)) & 0x1FFFFFFF
-    l = (l ^ (l >> 13)) & 0x1FFFFFFF
-    l = (l ^ (l << 14)) & 0x1FFFFFFF
-    return l
 
 
 def _mix(seed, idx):
@@ -182,6 +173,17 @@ def _seed_base(my):
     return _xs32(_xs32(t) ^ 2773483373) | 1
 
 
+def _hdr_keys(my):
+    t = (LAYOUT["NUM_SEED"] ^ _lrot(LAYOUT["STR_SEED"], 9)
+         ^ ((my * 2654435761) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    s = _xs32(t ^ 0x48504452) | 1
+    keys = []
+    for _ in range(4):
+        s = _xs32(s)
+        keys.append(s)
+    return keys
+
+
 def _stream_next(s, tag):
     return _xs32(_xs32(s ^ tag))
 
@@ -223,53 +225,46 @@ def encode_proto(consts, code, max_regs, children=(), params=0, vararg=1, _count
         _counter = [0]
     my = _counter[0]
     _counter[0] += 1
-    out = struct.pack("<I", len(children) + LAYOUT["OFF_CHILD"])
-    out += struct.pack("<I", len(consts) + LAYOUT["OFF_CONST"])
-    out += struct.pack("<I", len(code) + LAYOUT["OFF_INSTR"])
-    out += struct.pack("<I", max_regs)
-    out += bytes([params, vararg]) + struct.pack("<H", 0)
+    hk = _hdr_keys(my)
+    out = struct.pack("<I", (len(children) + LAYOUT["OFF_CHILD"]) ^ hk[0])
+    out += struct.pack("<I", (len(consts) + LAYOUT["OFF_CONST"]) ^ hk[1])
+    out += struct.pack("<I", (len(code) + LAYOUT["OFF_INSTR"]) ^ hk[2])
+    assert params < 128 and max_regs < (1 << 24)
+    meta = max_regs | (params << 24) | ((1 << 31) if vararg else 0)
+    out += struct.pack("<I", meta ^ hk[3])
     stream = _seed_base(my)
     for c in consts:
+        kb = (_xs32(stream) >> 24) & 0xFF
         if c is None:
             stream = _stream_next(stream, STAG_NIL)
-            out += b"\x00" + struct.pack("<I", _cipher_words([0x4E], stream, 8, 13, 0, 11)[0])
+            out += bytes([0 ^ kb]) + struct.pack("<I", _cipher_words([0x4E], stream, 8, 13, 0, 11)[0])
         elif isinstance(c, bool):
             stream = _stream_next(stream, STAG_BOOL)
-            out += bytes([1]) + struct.pack("<I", _cipher_words([1 if c else 0], stream, 6, 13, 0, 3)[0])
+            out += bytes([1 ^ kb]) + struct.pack("<I", _cipher_words([1 if c else 0], stream, 6, 13, 0, 3)[0])
         elif isinstance(c, int):
             stream = _stream_next(stream, STAG_INT)
             bits = c & 0xFFFFFFFFFFFFFFFF
             lo, hi = _cipher_words([bits & 0xFFFFFFFF, bits >> 32], stream, 10, 11, 7, 5)
-            out += b"\x02" + struct.pack("<II", lo, hi)
+            out += bytes([2 ^ kb]) + struct.pack("<II", lo, hi)
         elif isinstance(c, float):
             stream = _stream_next(stream, STAG_FLOAT)
             bits = struct.unpack("<Q", struct.pack("<d", c))[0]
             lo, hi = _cipher_words([bits & 0xFFFFFFFF, bits >> 32], stream, 12, 5, 13, 9)
-            out += b"\x03" + struct.pack("<II", lo, hi)
+            out += bytes([3 ^ kb]) + struct.pack("<II", lo, hi)
         else:
             stream = _stream_next(stream, STAG_STR)
             b = c.encode()
-            out += b"\x04" + struct.pack("<I", len(b)) + _str_encrypt(b, stream)
+            out += bytes([4 ^ kb]) + struct.pack("<I", len(b) ^ _xs32(stream)) + _str_encrypt(b, stream)
     perm = _jump_perm(len(code), _mix(LAYOUT["JUMP_SEED"], my))
     m28 = _lcg28(_mix(LAYOUT["MASK_SEED"], my) & 0x0FFFFFFF)
     kf = (m28 ^ ((m28 >> 29) & 7)) & 0x1FFFFFFF
-    L = 0
-    for i, (op, a, b, c) in enumerate(code):
+    xs = _xs32(kf ^ 0x9E3779B9)
+    for op, a, b, c in code:
         ap = perm[a] if op in ("JMP", "JFALSE", "JTRUE") else a
         stored = [WIRE[op], ap & 0xFFFFFFFF, b & 0xFFFFFFFF, c & 0xFFFFFFFF]
-        if i == 0:
-            L = stored[0]
-            stored[0] ^= kf
-            L = _xs29(L)
-            stored[1] ^= (L >> 0) & 127
-            stored[2] ^= (L >> 7) & 127
-            stored[3] ^= (L >> 21) & 127
-        else:
-            L = _xs29(L)
-            stored[0] ^= (L >> 14) & 127
-            stored[1] ^= (L >> 0) & 127
-            stored[2] ^= (L >> 7) & 127
-            stored[3] ^= (L >> 21) & 127
+        for j in range(4):
+            xs = _xs32(xs)
+            stored[j] ^= xs
         for w in stored:
             out += struct.pack("<I", w)
     for ch in children:
@@ -278,7 +273,8 @@ def encode_proto(consts, code, max_regs, children=(), params=0, vararg=1, _count
 
 
 def encode_container(proto_bytes):
-    return struct.pack("<I", MAGIC) + bytes([VERSION, 0]) + struct.pack("<H", 0) + proto_bytes
+    # v8: no file header (no magic/version/flags/reserved bytes at all).
+    return proto_bytes
 
 
 def esc_bytes(bs):

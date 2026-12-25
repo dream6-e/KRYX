@@ -66,7 +66,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::encoder::{MAGIC, STAG_BOOL, STAG_FLOAT, STAG_INT, STAG_NIL, STAG_STR, VERSION};
+use crate::encoder::{STAG_BOOL, STAG_FLOAT, STAG_INT, STAG_NIL, STAG_STR};
 use crate::layout::Layout;
 use crate::opcode::{name, Op, ALL};
 
@@ -80,11 +80,11 @@ const CFG_BOOL: (u32, u32, u32, u32) = (6, 13, 0, 3);
 const CFG_NIL: (u32, u32, u32, u32) = (8, 13, 0, 11);
 
 const KEYS: &[&str] = &[
-    "compiled", "mod32", "lcg", "mix", "lcg28", "xstep", "bswap",
+    "compiled", "mod32", "lcg", "mix", "lcg28", "bswap",
     "wrk", "pack", "decode", "hdr", "consts", "instrs", "invj", "childs",
     "run", "S", "o", "a", "entry",
-    "boom", "boom2", "boom3", "xsA", "bshi", "bslo", "wkr",
-    "prota", "hcnt", "hlim", "ctag", "cNil", "cBool", "cInt",
+    "boom", "boom2", "boom3", "bshi", "bslo", "wkr",
+    "prota", "hcnt", "ctag", "cNil", "cBool", "cInt",
     "cFloat", "cStr", "irow", "jperm", "jinv",
     "xst32", "snext", "decBuf",
     "sNum", "sStr", "sMask", "sJump", "sOffChild", "sOffConst", "sOffInstr",
@@ -532,8 +532,6 @@ impl<'a> Gen<'a> {
 
     fn layout_value(&self, key: &str) -> String {
         match key {
-            "magic" => MAGIC.to_string(),
-            "version" => VERSION.to_string(),
             "offChild" => self.share_call("sOffChild"),
             "offConst" => self.share_call("sOffConst"),
             "offInstr" => self.share_call("sOffInstr"),
@@ -1064,19 +1062,6 @@ return @S:bxor@(s, @S:lshift@(s, 5))"##,
 return @C:xst32@(S)"##,
         );
         self.frag(
-            "xsA",
-            ", l",
-            r##"l = @S:band@(@S:bxor@(l, @S:lshift@(l, 13)), 536870911)
-l = @S:bxor@(l, @S:rshift@(l, 13))
-return l"##,
-        );
-        self.frag(
-            "xstep",
-            ", l",
-            r##"l = @C:xsA@(l)
-return @S:band@(@S:bxor@(l, @S:lshift@(l, 14)), 536870911)"##,
-        );
-        self.frag(
             "bshi",
             ", x",
             r##"return @S:bor@(@S:lshift@(@S:band@(x, 255), 24), @S:lshift@(@S:band@(x, 65280), 8))"##,
@@ -1195,12 +1180,19 @@ return @C:prota@(opCol, aCol, bCol, cCol, consts, children, maxRegs, params, var
             r##"local myIdx = H[11]
 H[11] = myIdx + 1
 H[38] = myIdx
-H[18] = @S:bu32@(R, H[9]) - @V:offChild@
-H[9] = H[9] + 4
-H[19] = @S:bu32@(R, H[9]) - @V:offConst@
-H[9] = H[9] + 4
-H[20] = @S:bu32@(R, H[9]) - @V:offInstr@
-H[9] = H[9] + 4
+local hk = @S:bor@(@C:xst32@(@S:bxor@(@C:mix@(@S:bxor@(@V:numSeed@, @S:lrotate@(@V:strSeed@, 9)), myIdx), 1213219922)), 1)
+local hk1 = @C:xst32@(hk)
+H[18] = @S:bxor@(@S:bu32@(R, H[9]), hk1) - @V:offChild@
+local hk2 = @C:xst32@(hk1)
+H[19] = @S:bxor@(@S:bu32@(R, H[9] + 4), hk2) - @V:offConst@
+local hk3 = @C:xst32@(hk2)
+H[20] = @S:bxor@(@S:bu32@(R, H[9] + 8), hk3) - @V:offInstr@
+local hk4 = @C:xst32@(hk3)
+local meta = @S:bxor@(@S:bu32@(R, H[9] + 12), hk4)
+H[21] = @S:band@(meta, 16777215)
+H[22] = @S:rshift@(@S:band@(meta, 2130706432), 24)
+H[23] = meta >= 2147483648
+H[9] = H[9] + 16
 if H[18] < 0 or H[19] < 0 or H[20] < 0 or H[19] > H[12] or H[20] > H[12] then
   @ERR@
 end
@@ -1209,24 +1201,9 @@ H[40] = @C:xst32@(@S:bxor@(H[40], 2773483373))
 H[40] = @S:bor@(H[40], 1)"##,
         );
         self.frag(
-            "hlim",
-            ", H",
-            r##"local maxRegs = @S:bu32@(R, H[9])
-H[9] = H[9] + 4
-if maxRegs > 16777216 then
-  @ERR@
-end
-H[21] = maxRegs
-H[22] = @S:bu8@(R, H[9])
-H[9] = H[9] + 1
-H[23] = @S:bu8@(R, H[9]) ~= 0
-H[9] = H[9] + 3"##,
-        );
-        self.frag(
             "hdr",
             ", H",
-            r##"@C:hcnt@(H)
-@C:hlim@(H)"##,
+            r##"@C:hcnt@(H)"##,
         );
         self.frag(
             "cNil",
@@ -1277,7 +1254,7 @@ H[24][i] = @S:bf64@(buf, 0)"##,
             "cStr",
             ", H, i",
             r##"H[40] = @C:snext@(H[40], @S:bxor@(@C:sTagStr@(@TK:x@), @TK:x@))
-local len = @S:bu32@(R, H[9])
+local len = @S:bxor@(@S:bu32@(R, H[9]), @C:xst32@(H[40]))
 H[9] = H[9] + 4
 local storedLen = len
 if len % 4 ~= 0 then
@@ -1297,7 +1274,7 @@ end"##,
         self.frag(
             "ctag",
             ", H, i",
-            r##"local tag = @S:bu8@(R, H[9])
+            r##"local tag = @S:bxor@(@S:bu8@(R, H[9]), @S:band@(@S:rshift@(@C:xst32@(H[40]), 24), 255))
 H[9] = H[9] + 1
 if tag == 0 then
   @C:cNil@(H, i)
@@ -1323,31 +1300,25 @@ end"##,
         );
         self.frag(
             "irow",
-            ", H, xsL, kf, i",
+            ", H, xsS, i",
             r##"local w0 = @S:bu32@(R, H[9])
 local w1 = @S:bu32@(R, H[9] + 4)
 local w2 = @S:bu32@(R, H[9] + 8)
 local w3 = @S:bu32@(R, H[9] + 12)
 H[9] = H[9] + 16
-local p0, p1, p2, p3
-if i == 1 then
-  p0 = @S:bxor@(w0, kf)
-  xsL = @C:xstep@(p0)
-  p1 = @S:bxor@(w1, @S:band@(@S:rshift@(xsL, 0), 127))
-  p2 = @S:bxor@(w2, @S:band@(@S:rshift@(xsL, 7), 127))
-  p3 = @S:bxor@(w3, @S:band@(@S:rshift@(xsL, 21), 127))
-else
-  xsL = @C:xstep@(xsL)
-  p0 = @S:bxor@(w0, @S:band@(@S:rshift@(xsL, 14), 127))
-  p1 = @S:bxor@(w1, @S:band@(@S:rshift@(xsL, 0), 127))
-  p2 = @S:bxor@(w2, @S:band@(@S:rshift@(xsL, 7), 127))
-  p3 = @S:bxor@(w3, @S:band@(@S:rshift@(xsL, 21), 127))
-end
+xsS = @C:xst32@(xsS)
+local p0 = @S:bxor@(w0, xsS)
+xsS = @C:xst32@(xsS)
+local p1 = @S:bxor@(w1, xsS)
+xsS = @C:xst32@(xsS)
+local p2 = @S:bxor@(w2, xsS)
+xsS = @C:xst32@(xsS)
+local p3 = @S:bxor@(w3, xsS)
 H[25][i] = p0
 H[26][i] = p1 >= 2147483648 and p1 - @S:mod32@ or p1
 H[33][i] = p2 >= 2147483648 and p2 - @S:mod32@ or p2
 H[34][i] = p3 >= 2147483648 and p3 - @S:mod32@ or p3
-return xsL"##,
+return xsS"##,
         );
         self.frag(
             "instrs",
@@ -1362,9 +1333,9 @@ H[33] = @S:tcreate@(instrCount)
 H[34] = @S:tcreate@(instrCount)
 local m0 = @C:lcg28@(@S:band@(@C:mix@(@V:maskSeed@, H[38]), 268435455))
 local kf = @S:band@(@S:bxor@(m0, @S:band@(@S:rshift@(m0, 29), 7)), 536870911)
-local xsL = 0
+local xsS = @C:xst32@(@S:bxor@(kf, 2654435769))
 for i = 1, instrCount do
-  xsL = @C:irow@(H, xsL, kf, i)
+  xsS = @C:irow@(H, xsS, i)
 end"##,
         );
         self.frag(
@@ -1427,7 +1398,7 @@ return children"##,
         self.frag(
             "S",
             ", H",
-            r##"H[9] = 8
+            r##"H[9] = 0
 H[11] = 0"##,
         );
         self.frag(
