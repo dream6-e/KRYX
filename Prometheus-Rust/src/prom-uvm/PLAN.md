@@ -502,7 +502,7 @@ prom-uvm --seed <s4> --out final.luau.lua stage1.luau.lua     # 固定 Luau，�
 |---|---|---|
 | 终层前端解析 stage1 | 生成形态覆盖（§3.1 stage1 行）：漏某个构造即整条链断 | §14.2 语料矩阵逐格；失败按构造登记补前端 |
 | Wrap 环境（`newproxy`/`setfenv`） | Luau 的 Medium 产物同样含该调用形态（以仓库 Luau 0.735 能直跑该产物为既定事实）。终层当普通调用编译，语义直通；`setfenv` 的环境替换在终层帧模型下须等价（闭包 env 捕获点） | 全局/环境用例：直跑 stage1 与终层产物输出对照（含脚本自赋值全局） |
-| 既有 VM runtime 的自解封 | stage1 启动时自己还要 `unseal` 其字节码（字符串常量、`string.byte` 取数等），终层只是解释这些 Lua 代码——两层解码在时序上串行叠加，启动四段见 §13 | 启动计时拆段 + 输出对照 |
+| 既有 VM runtime 的自解封 | stage1 启动时自己还要 `unseal` 其字节码（字符串常量、`string.byte` 取数等），终层只是解释这些 Lua 代码——两层解码在时序上串行叠加，启动四段见 §13；**例外**：Vmify-only stage1 命中融合（§11.4）时内层解码器在编译期被静态模拟吸收、不再运行时自解封 | 启动计时拆段 + 输出对照；融合档见 §11.4 验收 |
 | 既有步骤不再覆盖终层 | `EncryptStrings`/`ConstantArray`/`Cff`/`Wrap`/`Pack`/`AntiTamper` 只作用于 stage1，终层外壳与 VM 本体**裸露在最外层**（除非 §7.5 打包）——这是终层位置的固有代价，登记进 §12 与使用文档，不得假装仍被既有步骤保护 | 剥终层实验（§12）如实记录成本 |
 | 行号机制 | stage1 自身错误由其运行时逻辑给出行号信息（数据内嵌），终层只透传；终层自身错误的行号规则见 §4.2 | 报错脚本双层对照（预期 = 直跑 stage1 的报错） |
 | `Pack` 叠加（外壳复用） | **终层外壳已定案基于 Pack 改双 payload 且删除防 hook 段**（§4.4/§7.5）：双 payload 变体不得影响单 payload 模式（`Packed` 档产物逐字节不变，其模板保留防 hook 段不动）；双 payload 变体的行为变更（无名字头、无可信定位、错误重抛）只作用于新变体 | 单 payload 回归（`examples/medium` 的 packed 两件哈希复现，属第一层侧工件）+ 双 payload Luau 用例（§14） |
@@ -515,6 +515,22 @@ prom-uvm --seed <s4> --out final.luau.lua stage1.luau.lua     # 固定 Luau，�
 - [ ] seed 绑定范围【待定】（只绑随机流还是含 stage1 路径；注明与第一层规则的差异）
 - [ ] 参数束整束绑定：同 seed 重跑时 VM 本体与容器参数必须整束一致；混配不同构建的 VM 本体与容器属误用（§14.3 互换矩阵的预期红格）
 - [ ] **代码触点清单（唯一允许动现有代码处）**：`prom-core/src/pack/mod.rs` 新增 `pack_two`（或等价）入口；`prom-core/src/pack/loader.rs` 新增双 payload `render` 变体；`prom-core/src/pack/template.lua` 增加双 payload 模板版本（或参数化生成）。单 payload 路径 `pack_source`/`render`/模板保持原样；`steps/pack.rs` 与 `Packed` 预设不改。双 payload 模板与单 payload 模板是否共文件由实现期定（§17 记 D-shell 细节）
+
+### 11.4 融合组合 C1（Vmify stage1 前端吸收，2026-12-24 已实现）
+
+组合对比结论（玩具与真实 Vmify stage1 双验证）：C0 朴素嵌套 = 两步翻译，静态 lifting 只需先解终层容器、再原样读内层解码器与 handler 分发树，两层成本相加；C1 融合把内层解释器在编译期吸收掉——静态分析必须先做 pc 流分析才能恢复控制流，成本质变为「先分析再 lifting」。反向融合（prom-uvm 芯 + 既有 VM 壳）不推荐：既有 VM 的发射形态（SoA 列、字母表 chunk、二分分发树）决定了对称吸收的代价与收益都不对等。执行期 trace 残余面与 v9 相同（动态插桩仍可看明文），融合不改变该边界。
+
+实现（`src/fusion.rs`，挂点 `lib.rs::build_from_source`：`bind::analyze` 后、`compiler::compile` 前）：
+
+- **全有全无**：识别/静态解码/物化任一不匹配即返回 `false`，chunk 原样走嵌套编译（C0）；`PROM_UVM_NO_FUSION=1` 可强制关闭，`PROM_UVM_FUSION_DEBUG=1` 打印 bail 原因。
+- **识别**：唯一 rebuild 调用（`Var` base + `[Table, Number, Number]` 参数）、唯一以 `FuncLit` 为 base 且参数含该调用的 VM 调用、chunk 尾部唯一 `return { call }` 的 Block；helper 区（return 之前语句）识别 64 字节 alphabet、4 元列键表、`measure`（首个 Index 本地 = meta 键、`Len` 索引赋值 = code 键、children 键）、`unseal`（`P[meta]=nil` 锚点）、opcol/cols 键、行号基数（`-(ln*LB+…)`），并校验 derive/mix32 的域常数（262144/65536/1024 与 1664525/1013904223/2^32）。
+- **静态解码**：shards 三/四元组记录建图（第 4 字段为 1 表示 ref；零记录的空表在 rebuild 中本就存在，引用到即补空表），按 `data.rs` 规格在 Rust 侧模拟 `measure/derive/unseal`（LCG ×7、6-bit digit、混合基数拆列、行号编码），解出每 proto 的 SoA 列；根以 1 为起点、总量与 noise 以 `derive` 派生。规格与 `prom-core/src/vm/data.rs` 逐项对齐（该文件有往返单测）。
+- **物化与内联**：每 proto 的 meta 键丢弃、code 键换为 keyed SoA 列（opcode 稠密、A–D 稀疏、register-list 参数物化为数字子表），新启 base 键（自 16777215 向下取全体表键/列键未用者）写入每 proto；从 `Rf` 循环提取 opcode 二分决策树（id → 叶子体、badop 模板），整树换为按 pc 的 ifchain：外层以 `P[base_key]==idx` 分 proto、内层以 `ipc==pc` 或链分指令、叶子体逐字克隆、未知 pc 走克隆 badop。
+- **提交编辑**（构建阶段只向 arena 追加节点、不改结构，故失败零副作用；全部校验通过后才做三处不可失败编辑）：删 helper 语句（字母表/解码器/shards 全删）、VM 调用首参换 `{root_instance}`、dispatch 换外层 ifchain。克隆节点保留原 SymId/scope（`compiler::resolve_var` 按 SymId 沿 scope 链解析），实例表为纯字面量不引入新符号。语义与 v9 加密链（双 nonce、bootstrap 互锁）不变——融合只改变被编译源码的形态。
+
+验收（2026-12-24）：差分 harness 12 程序（闭包/vararg/尾调用/协程/元方法/多返/error/表操作等）× seed 42/7，原生/stage1/融合/打包四路输出逐字一致；cargo test prom-uvm 17/17（含 `fusion_stage1` fixture 用例：融合发生且编译通过、普通源码不融合）；phase1 全过；语料种子 42/7/99 各 36/36；全量 Medium stage1 正确 bail 回退 C0，`examples/prom-uvm/` 三件套（容器 342895 B / runtime 44053 B / packed 456495 B，seed 42）逐字节不变。实测同输入对比（`input.lua` → Vmify seed 42 → prom-uvm seed 42）：融合容器 63367 B（25 proto / 3680 指令 / 282 常量）vs C0 150348 B（32 / 8996 / 435），字母表 chunk 常量消失、解码器指纹行归零，静态 lifting 须先做 pc 流分析。
+
+复现：`leakD-rs --preset Vmify --seed 42 --LuaU --out stage1.lua input.lua` 后 `PROM_UVM_FUSION_DEBUG=1 prom-uvm --from-luau --seed 42 --pack-out final.lua stage1.lua`（stderr 应含 `fusion ok`）。
 
 ## 12. 安全/强度评估计划（先定指标，再谈实现）
 

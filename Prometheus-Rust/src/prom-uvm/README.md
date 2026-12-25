@@ -53,6 +53,7 @@ prom-uvm 内部沿用 Luraph canonical VM 的三分结构（`vm.lua_研究报告
 | 本目录文件 | 职责 |
 |---|---|
 | `src/compiler.rs` | 新编译器：`prom-core` AST → 自有 Proto/寄存器指令 → 容器写出 |
+| `src/fusion.rs` | 融合组合 C1：识别 Vmify stage1 并在编译期静态解出内层字节码、把 handler 内联为 pc-ifchain（全有全无，不匹配回退嵌套编译；见 PLAN §11.4） |
 | `src/opcode.rs` | 自有指令集定义、操作码编号 |
 | `src/layout.rs` | 每构建随机布局与参数束（列键、opcode 置换、段计数偏移等） |
 | `src/encoder.rs` | 容器 v1 编码/纯 Rust 解码（格式定义见模块文档；掩码/字符串加密是阶段 3） |
@@ -70,6 +71,14 @@ leakD-rs --preset Medium --seed 42 --LuaU --out stage1.luau.lua input.lua
 # 第二段：prom-uvm 把整份 stage1 代码编译进自定义 VM（固定 Luau，无 --target）
 prom-uvm --seed 7 --out final.luau.lua stage1.luau.lua
 ```
+
+**融合组合（C1，Vmify stage1 专用）**：第一层只跑 `Vmify` 时，终层前端会先尝试
+融合（`src/fusion.rs`）：静态模拟内层解码器解出全部 proto，再把每条内层指令的
+handler 体就地内联为 pc-ifchain，删掉字母表/解码器/内层运行时，最后照常编译进
+v9 容器。任一形状不匹配即原样回退嵌套编译（全量 `Medium` 即属此列）；语义与
+v9 加密链不变。`PROM_UVM_NO_FUSION=1` 强制关闭，`PROM_UVM_FUSION_DEBUG=1` 看
+拒绝原因（成功时 stderr 含 `fusion ok`）。同输入实测（seed 42）：融合容器
+63367 B vs 嵌套 150348 B。细节与验收见 PLAN §11.4。
 
 ## 构建与手动装配台
 

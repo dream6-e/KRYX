@@ -14,6 +14,7 @@
 
 pub mod compiler;
 pub mod encoder;
+pub mod fusion;
 pub mod layout;
 pub mod opcode;
 pub mod runtime;
@@ -79,6 +80,10 @@ pub fn build_from_source(
     .map_err(|e| e.to_string())?;
     ast.root = root;
     prom_core::bind::analyze(&mut ast).map_err(|e| e.to_string())?;
+    // Vmify stage-1 fusion (see fusion.rs): absorb the first layer's
+    // interpreter when the chunk shape matches; otherwise a no-op and
+    // the chunk compiles as-is (nested composition).
+    let _ = fusion::try_fuse(&mut ast, root);
 
     let proto = compiler::compile(&ast, root)?;
     let boot = compiler::bootstrap_proto(seed);
