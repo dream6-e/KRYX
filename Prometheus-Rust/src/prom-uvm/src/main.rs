@@ -90,7 +90,7 @@ fn main() {
 
     if dump {
         let layout = prom_uvm::layout::Layout::from_seed(seed);
-        let proto = prom_uvm::encoder::decode(&built.container, &layout)
+        let (_, proto) = prom_uvm::encoder::decode(&built.container, &layout)
             .unwrap_or_else(|e| fail(&e, 1));
         let mut out = String::new();
         let mut idx = 0usize;

@@ -380,7 +380,7 @@ impl<'a> Gen<'a> {
         };
         let n = self.derive_rows.len();
         self.derive_code = format!(
-            "local ps = {{{}}}\nlocal cis = {{{}}}\nlocal c2s = {{{}}}\nlocal k2s = {{{}}}\nlocal kis = {{{}}}\nlocal dst = {gf}[3]\nfor di = 1, {n} do\ndst = {lr}({ba}({bx}(dst, cis[di]) * c2s[di], 4294967295), k2s[di])\n{gf}[59 + di] = dst\n{gf}[9 + di] = {xs}({bx}(ps[di], {lr}(dst, kis[di])))\nend",
+            "local ps = {{{}}}\nlocal cis = {{{}}}\nlocal c2s = {{{}}}\nlocal k2s = {{{}}}\nlocal kis = {{{}}}\nlocal dst = {bx}({gf}[3], {lr}({gf}[5], 9))\nfor di = 1, {n} do\ndst = {lr}({ba}({bx}(dst, cis[di]) * c2s[di], 4294967295), k2s[di])\n{gf}[59 + di] = dst\n{gf}[9 + di] = {xs}({bx}(ps[di], {lr}(dst, kis[di])))\nend",
             join(0),
             join(1),
             join(2),
@@ -1181,7 +1181,7 @@ return @C:prota@(opCol, aCol, bCol, cCol, consts, children, maxRegs, params, var
 H[11] = myIdx + 1
 H[38] = myIdx
 local g2 = @TN:x@
-local hk = @S:bor@(@C:xst32@(@S:bxor@(@C:mix@(@S:bxor@(@V:numSeed@, @S:lrotate@(@V:strSeed@, 9)), myIdx), @S:bxor@(1213219922, (g2 == 0 and 1 or 0)))), 1)
+local hk = @S:bor@(@C:xst32@(@S:bxor@(@S:bxor@(@C:mix@(@S:bxor@(@V:numSeed@, @S:lrotate@(@V:strSeed@, 9)), myIdx), @S:bxor@(1213219922, (g2 == 0 and 1 or 0))), c.@F:gate@[4])), 1)
 local hk1 = @C:xst32@(hk)
 H[18] = @S:bxor@(@S:bu32@(R, H[9]), hk1) - @V:offChild@
 local hk2 = @C:xst32@(hk1)
@@ -1198,7 +1198,7 @@ if H[18] < 0 or H[19] < 0 or H[20] < 0 or H[19] > H[12] or H[20] > H[12] then
   @ERR@
 end
 H[40] = @C:xst32@(@C:mix@(@S:bxor@(@V:numSeed@, @S:lrotate@(@V:strSeed@, 9)), H[38]))
-H[40] = @C:xst32@(@S:bxor@(H[40], 2773483373))
+H[40] = @C:xst32@(@S:bxor@(@S:bxor@(H[40], 2773483373), c.@F:gate@[4]))
 H[40] = @S:bor@(H[40], 1)"##,
         );
         self.frag(
@@ -1324,7 +1324,7 @@ local buf = @S:bfrom@(@S:bstr@(R, H[9], instrCount * 16))
 H[9] = H[9] + instrCount * 16
 local m0 = @C:lcg28@(@S:band@(@C:mix@(@V:maskSeed@, H[38]), 268435455))
 local kf = @S:band@(@S:bxor@(m0, @S:band@(@S:rshift@(m0, 29), 7)), 536870911)
-local xs0 = @C:xst32@(@S:bxor@(kf, 2654435769))
+local xs0 = @C:xst32@(@S:bxor@(@S:bxor@(kf, 2654435769), c.@F:gate@[4]))
 local inv = @C:jinv@(H, @C:jperm@(H))
 H[35] = @C:pack@(buf, xs0, 1, inv, instrCount)"##,
         );
@@ -1394,7 +1394,7 @@ local perm = @S:tcreate@(instrCount)
 for i = 1, instrCount do
   perm[i] = i - 1
 end
-local js = @C:mix@(@V:jumpSeed@, H[38])
+local js = @S:bxor@(@C:mix@(@V:jumpSeed@, H[38]), c.@F:gate@[4])
 for i = instrCount, 2, -1 do
   js = @C:lcg@(js)
   local j = @S:floor@(js * i / @S:mod32@)
@@ -1441,21 +1441,25 @@ H[11] = 0"##,
         self.frag(
             "a",
             ", H",
-            r##"local ok, root = @S:pcall@(function()
+            r##"local ok, boot = @S:pcall@(function()
   return @C:decode@(H, 0)
 end)
-if ok then
-  return root
+if not ok then
+  @C:S@(H)
+  boot = @C:decode@(H, 0)
 end
-@C:S@(H)
+c.@F:gate@[4] = @C:run@(boot, {}, @S:env0@)
 return @C:decode@(H, 0)"##,
         );
         self.frag(
             "entry",
             "",
-            r##"@T3:x@ = @S:floor@(@S:rand@() * 4294967296)
+            r##"local nw = @S:floor@(@S:rand@() * 9007199254740992)
+@T3:x@ = @S:bxor@(nw, 0)
+c.@F:gate@[5] = @S:bxor@(@S:floor@(@S:rand@() * 9007199254740992), @S:floor@(nw / 4294967296))
 @TK:x@ = @S:bxor@(@S:lrotate@(@T3:x@, @V:ticketRot@), @S:blen@(R) + @V:ticket@)
 @TN:x@ = 0
+c.@F:gate@[4] = 0
 @D:x@
 local H = {}
 @C:S@(H)

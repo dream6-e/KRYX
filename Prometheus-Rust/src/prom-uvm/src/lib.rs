@@ -31,6 +31,9 @@ use layout::Layout;
 pub struct BuiltProgram {
     pub container: Vec<u8>,
     pub runtime_src: String,
+    /// Bootstrap proto stored at the head of the container; the
+    /// runtime executes it to derive the main tree's seed mixing.
+    pub boot: Proto,
     pub proto: Proto,
 }
 
@@ -78,13 +81,15 @@ pub fn build_from_source(
     prom_core::bind::analyze(&mut ast).map_err(|e| e.to_string())?;
 
     let proto = compiler::compile(&ast, root)?;
+    let boot = compiler::bootstrap_proto(seed);
     let layout = Layout::from_seed(seed);
     layout.assert_invariants()?;
-    let container = encoder::encode(&proto, &layout);
+    let container = encoder::encode(&boot, &proto, &layout);
     let runtime_src = runtime::render(&layout);
     Ok(BuiltProgram {
         container,
         runtime_src,
+        boot,
         proto,
     })
 }
@@ -107,7 +112,8 @@ mod tests {
         assert!(!built.container.is_empty());
         assert!(built.proto.code.len() > 5);
         let layout = Layout::from_seed(42);
-        let back = encoder::decode(&built.container, &layout).unwrap();
+        let (boot_back, back) = encoder::decode(&built.container, &layout).unwrap();
+        assert_eq!(boot_back, built.boot);
         assert_eq!(back, built.proto);
         assert!(built.bench_source().contains("buffer.fromstring"));
     }
@@ -142,7 +148,7 @@ mod tests {
         for src in cases {
             let built = build_from_source(src, "case.lua", 7, true).unwrap();
             let layout = Layout::from_seed(7);
-            assert_eq!(encoder::decode(&built.container, &layout).unwrap(), built.proto);
+            assert_eq!(encoder::decode(&built.container, &layout).unwrap().1, built.proto);
         }
     }
 

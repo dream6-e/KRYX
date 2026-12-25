@@ -1345,3 +1345,80 @@ impl<'a> Compiler<'a> {
         }
     }
 }
+
+/// Build the bootstrap proto executed at load time to derive the `u`
+/// mixed into every main-tree derivation seed (see `encoder`): a
+/// straight-line sequence of LoadK/Add/Sub/Mul over 8 registers whose
+/// result the encoder reproduces exactly (all intermediates are
+/// integers with |v| < 2^53, exact in f64). Value-tracked during
+/// generation; deterministic per build seed.
+pub fn bootstrap_proto(seed: u64) -> Proto {
+    fn add_const(consts: &mut Vec<Const>, v: i64) -> u32 {
+        consts.push(Const::Int(v));
+        (consts.len() - 1) as u32
+    }
+    fn operand(
+        rng: &mut crate::layout::Rng,
+        consts: &mut Vec<Const>,
+        vals: &[i64; 8],
+    ) -> (i32, i64) {
+        if rng.below(2) == 0 {
+            let r = rng.below(8) as usize;
+            (reg_op(r as u32), vals[r])
+        } else {
+            let v = rng.below(121) as i64 - 60;
+            let k = add_const(consts, v);
+            (const_op(k), v)
+        }
+    }
+    let mut rng = crate::layout::Rng::new(seed ^ 0xB007_5754_900D_5EED);
+    let mut consts: Vec<Const> = Vec::new();
+    let mut code: Vec<Instr> = Vec::new();
+    let mut vals = [0i64; 8];
+    for (j, slot) in vals.iter_mut().enumerate() {
+        let v = rng.below(2001) as i64 - 1000;
+        let k = add_const(&mut consts, v);
+        code.push(Instr::new(Op::LoadK, reg_op(j as u32), const_op(k), 0));
+        *slot = v;
+    }
+    for _ in 0..28 {
+        let mut op = match rng.below(3) {
+            0 => Op::Add,
+            1 => Op::Sub,
+            _ => Op::Mul,
+        };
+        let (b, bv) = operand(&mut rng, &mut consts, &vals);
+        let (c, cv) = operand(&mut rng, &mut consts, &vals);
+        if op == Op::Mul && (bv.abs() > (1 << 20) || cv.abs() > (1 << 20)) {
+            op = Op::Add;
+        }
+        let r = match op {
+            Op::Add => bv + cv,
+            Op::Sub => bv - cv,
+            _ => bv * cv,
+        };
+        if r.abs() > (1i64 << 48) {
+            continue;
+        }
+        let dest = rng.below(8) as usize;
+        code.push(Instr::new(op, reg_op(dest as u32), b, c));
+        vals[dest] = r;
+    }
+    let src = rng.below(8) as usize;
+    let kz = add_const(&mut consts, 0);
+    code.push(Instr::new(
+        Op::Add,
+        reg_op(0),
+        reg_op(src as u32),
+        const_op(kz),
+    ));
+    code.push(Instr::new(Op::Return, reg_op(0), 1, 0));
+    Proto {
+        params: 0,
+        is_vararg: false,
+        max_regs: 8,
+        consts,
+        code,
+        children: Vec::new(),
+    }
+}

@@ -167,16 +167,16 @@ def _xs32(s):
     return s & 0xFFFFFFFF
 
 
-def _seed_base(my):
+def _seed_base(my, u=0):
     t = (LAYOUT["NUM_SEED"] ^ _lrot(LAYOUT["STR_SEED"], 9)
          ^ ((my * 2654435761) & 0xFFFFFFFF)) & 0xFFFFFFFF
-    return _xs32(_xs32(t) ^ 2773483373) | 1
+    return _xs32(_xs32(t) ^ 2773483373 ^ u) | 1
 
 
-def _hdr_keys(my):
+def _hdr_keys(my, u=0):
     t = (LAYOUT["NUM_SEED"] ^ _lrot(LAYOUT["STR_SEED"], 9)
          ^ ((my * 2654435761) & 0xFFFFFFFF)) & 0xFFFFFFFF
-    s = _xs32(t ^ 0x48504452) | 1
+    s = _xs32(t ^ 0x48504452 ^ u) | 1
     keys = []
     for _ in range(4):
         s = _xs32(s)
@@ -220,19 +220,27 @@ def render_runtime():
     return _RUNTIME
 
 
-def encode_proto(consts, code, max_regs, children=(), params=0, vararg=1, _counter=None):
+BOOT_U = 987654321
+
+
+def encode_proto(consts, code, max_regs, children=(), params=0, vararg=1, _counter=None, u=0):
     if _counter is None:
+        # v9: bootstrap proto record first (index 0, plain seeds); the
+        # main tree follows with every derivation XORed with BOOT_U,
+        # the value the runtime obtains by executing the bootstrap.
         _counter = [0]
+        boot = encode_proto([BOOT_U], [("LOADK", 0, rk_const(0), 0), ("RETURN", 0, 1, 0)], 1, _counter=_counter, u=0)
+        return boot + encode_proto(consts, code, max_regs, children, params, vararg, _counter=_counter, u=BOOT_U)
     my = _counter[0]
     _counter[0] += 1
-    hk = _hdr_keys(my)
+    hk = _hdr_keys(my, u)
     out = struct.pack("<I", (len(children) + LAYOUT["OFF_CHILD"]) ^ hk[0])
     out += struct.pack("<I", (len(consts) + LAYOUT["OFF_CONST"]) ^ hk[1])
     out += struct.pack("<I", (len(code) + LAYOUT["OFF_INSTR"]) ^ hk[2])
     assert params < 128 and max_regs < (1 << 24)
     meta = max_regs | (params << 24) | ((1 << 31) if vararg else 0)
     out += struct.pack("<I", meta ^ hk[3])
-    stream = _seed_base(my)
+    stream = _seed_base(my, u)
     for c in consts:
         kb = (_xs32(stream) >> 24) & 0xFF
         if c is None:
@@ -255,10 +263,10 @@ def encode_proto(consts, code, max_regs, children=(), params=0, vararg=1, _count
             stream = _stream_next(stream, STAG_STR)
             b = c.encode()
             out += bytes([4 ^ kb]) + struct.pack("<I", len(b) ^ _xs32(stream)) + _str_encrypt(b, stream)
-    perm = _jump_perm(len(code), _mix(LAYOUT["JUMP_SEED"], my))
+    perm = _jump_perm(len(code), _mix(LAYOUT["JUMP_SEED"], my) ^ u)
     m28 = _lcg28(_mix(LAYOUT["MASK_SEED"], my) & 0x0FFFFFFF)
     kf = (m28 ^ ((m28 >> 29) & 7)) & 0x1FFFFFFF
-    xs = _xs32(kf ^ 0x9E3779B9)
+    xs = _xs32(kf ^ 0x9E3779B9 ^ u)
     for op, a, b, c in code:
         ap = perm[a] if op in ("JMP", "JFALSE", "JTRUE") else a
         stored = [WIRE[op], ap & 0xFFFFFFFF, b & 0xFFFFFFFF, c & 0xFFFFFFFF]
@@ -268,12 +276,12 @@ def encode_proto(consts, code, max_regs, children=(), params=0, vararg=1, _count
         for w in stored:
             out += struct.pack("<I", w)
     for ch in children:
-        out += encode_proto(*ch, _counter=_counter)
+        out += encode_proto(*ch, _counter=_counter, u=u)
     return out
 
 
 def encode_container(proto_bytes):
-    # v8: no file header (no magic/version/flags/reserved bytes at all).
+    # v9: no file header; bootstrap record + main tree (see encode_proto).
     return proto_bytes
 
 
