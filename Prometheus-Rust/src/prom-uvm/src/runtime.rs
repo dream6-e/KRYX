@@ -81,11 +81,11 @@ const CFG_NIL: (u32, u32, u32, u32) = (8, 13, 0, 11);
 
 const KEYS: &[&str] = &[
     "compiled", "mod32", "lcg", "mix", "lcg28", "bswap",
-    "wrk", "pack", "decode", "hdr", "consts", "instrs", "invj", "childs",
+    "wrk", "pack", "decode", "hdr", "consts", "instrs", "childs",
     "run", "S", "o", "a", "entry",
     "boom", "boom2", "boom3", "bshi", "bslo", "wkr",
     "prota", "hcnt", "ctag", "cNil", "cBool", "cInt",
-    "cFloat", "cStr", "irow", "jperm", "jinv",
+    "cFloat", "cStr", "jperm", "jinv", "lrow", "lk",
     "xst32", "snext", "decBuf",
     "sNum", "sStr", "sMask", "sJump", "sOffChild", "sOffConst", "sOffInstr",
     "sTagNil", "sTagBool", "sTagInt", "sTagFloat", "sTagStr",
@@ -1148,7 +1148,7 @@ end"##,
     fn emit_decode_fragments(&mut self) {
         self.frag(
             "prota",
-            ", opCol, aCol, bCol, cCol, consts, children, maxRegs, params, vararg, instrCount",
+            ", opCol, aCol, bCol, cCol, consts, children, maxRegs, params, vararg, instrCount, lz",
             r##"local p = {}
 p[@V:colOp@] = opCol
 p[@V:colA@] = aCol
@@ -1156,7 +1156,7 @@ p[@V:colB@] = bCol
 p[@V:colC@] = cCol
 p[@V:colConsts@] = consts
 p[@V:colChildren@] = children
-p[@V:colMeta@] = { maxRegs, params, vararg, instrCount }
+p[@V:colMeta@] = { maxRegs, params, vararg, instrCount, lz }
 return p"##,
         );
         self.frag(
@@ -1168,11 +1168,11 @@ end
 @C:hdr@(H)
 @C:consts@(H)
 @C:instrs@(H)
-@C:invj@(H)
 local opCol, aCol, bCol, cCol, consts = H[25], H[26], H[33], H[34], H[24]
 local maxRegs, params, vararg, instrCount = H[21], H[22], H[23], H[20]
+local lz = H[35]
 local children = @C:childs@(H, depth)
-return @C:prota@(opCol, aCol, bCol, cCol, consts, children, maxRegs, params, vararg, instrCount)"##,
+return @C:prota@(opCol, aCol, bCol, cCol, consts, children, maxRegs, params, vararg, instrCount, lz)"##,
         );
         self.frag(
             "hcnt",
@@ -1206,90 +1206,95 @@ H[40] = @S:bor@(H[40], 1)"##,
             ", H",
             r##"@C:hcnt@(H)"##,
         );
+        // Lazy constant decryptors: invoked from the run loop's RK
+        // resolution (frag "lk") on first access. The descriptor `d`
+        // packs {payload buffer, post-advance stream, tag, orig len}
+        // recorded by the load-time tag walk (frag "ctag").
         self.frag(
             "cNil",
-            ", H, i",
-            r##"H[40] = @C:snext@(H[40], @S:bxor@(@C:sTagNil@(@TK:x@), @TK:x@))
-local buf = @S:bfrom@(@S:bstr@(R, H[9], 4))
-H[9] = H[9] + 4
-local q1, q2, q3, q4 = @C:sCfgNil@(@TK:x@)
-@C:decBuf@(buf, H[40], @S:bxor@(q1, @TK:x@), @S:bxor@(q2, @TK:x@), @S:bxor@(q3, @TK:x@), @S:bxor@(q4, @TK:x@))
-H[24][i] = nil"##,
+            ", cst, i, d",
+            r##"local q1, q2, q3, q4 = @C:sCfgNil@(@TK:x@)
+@C:decBuf@(d[1], d[2], @S:bxor@(q1, @TK:x@), @S:bxor@(q2, @TK:x@), @S:bxor@(q3, @TK:x@), @S:bxor@(q4, @TK:x@))
+cst[i] = nil"##,
         );
         self.frag(
             "cBool",
-            ", H, i",
-            r##"H[40] = @C:snext@(H[40], @S:bxor@(@C:sTagBool@(@TK:x@), @TK:x@))
-local buf = @S:bfrom@(@S:bstr@(R, H[9], 4))
-H[9] = H[9] + 4
-local q1, q2, q3, q4 = @C:sCfgBool@(@TK:x@)
-@C:decBuf@(buf, H[40], @S:bxor@(q1, @TK:x@), @S:bxor@(q2, @TK:x@), @S:bxor@(q3, @TK:x@), @S:bxor@(q4, @TK:x@))
-H[24][i] = @S:bu32@(buf, 0) ~= 0"##,
+            ", cst, i, d",
+            r##"local q1, q2, q3, q4 = @C:sCfgBool@(@TK:x@)
+@C:decBuf@(d[1], d[2], @S:bxor@(q1, @TK:x@), @S:bxor@(q2, @TK:x@), @S:bxor@(q3, @TK:x@), @S:bxor@(q4, @TK:x@))
+cst[i] = @S:bu32@(d[1], 0) ~= 0"##,
         );
         self.frag(
             "cInt",
-            ", H, i",
-            r##"H[40] = @C:snext@(H[40], @S:bxor@(@C:sTagInt@(@TK:x@), @TK:x@))
-local buf = @S:bfrom@(@S:bstr@(R, H[9], 8))
-H[9] = H[9] + 8
-local q1, q2, q3, q4 = @C:sCfgInt@(@TK:x@)
-@C:decBuf@(buf, H[40], @S:bxor@(q1, @TK:x@), @S:bxor@(q2, @TK:x@), @S:bxor@(q3, @TK:x@), @S:bxor@(q4, @TK:x@))
-local lo, hi = @S:bu32@(buf, 0), @S:bu32@(buf, 4)
+            ", cst, i, d",
+            r##"local q1, q2, q3, q4 = @C:sCfgInt@(@TK:x@)
+@C:decBuf@(d[1], d[2], @S:bxor@(q1, @TK:x@), @S:bxor@(q2, @TK:x@), @S:bxor@(q3, @TK:x@), @S:bxor@(q4, @TK:x@))
+local lo, hi = @S:bu32@(d[1], 0), @S:bu32@(d[1], 4)
 if hi >= 2147483648 then
-  H[24][i] = lo + (hi - 4294967296) * 4294967296
+  cst[i] = lo + (hi - 4294967296) * 4294967296
 else
-  H[24][i] = lo + hi * 4294967296
+  cst[i] = lo + hi * 4294967296
 end"##,
         );
         self.frag(
             "cFloat",
-            ", H, i",
-            r##"H[40] = @C:snext@(H[40], @S:bxor@(@C:sTagFloat@(@TK:x@), @TK:x@))
-local buf = @S:bfrom@(@S:bstr@(R, H[9], 8))
-H[9] = H[9] + 8
-local q1, q2, q3, q4 = @C:sCfgFloat@(@TK:x@)
-@C:decBuf@(buf, H[40], @S:bxor@(q1, @TK:x@), @S:bxor@(q2, @TK:x@), @S:bxor@(q3, @TK:x@), @S:bxor@(q4, @TK:x@))
-H[24][i] = @S:bf64@(buf, 0)"##,
+            ", cst, i, d",
+            r##"local q1, q2, q3, q4 = @C:sCfgFloat@(@TK:x@)
+@C:decBuf@(d[1], d[2], @S:bxor@(q1, @TK:x@), @S:bxor@(q2, @TK:x@), @S:bxor@(q3, @TK:x@), @S:bxor@(q4, @TK:x@))
+cst[i] = @S:bf64@(d[1], 0)"##,
         );
         self.frag(
             "cStr",
-            ", H, i",
-            r##"H[40] = @C:snext@(H[40], @S:bxor@(@C:sTagStr@(@TK:x@), @TK:x@))
-local len = @S:bxor@(@S:bu32@(R, H[9]), @C:xst32@(H[40]))
-H[9] = H[9] + 4
-local storedLen = len
-if len % 4 ~= 0 then
-  storedLen = len + (4 - len % 4)
-end
-local raw = @S:bstr@(R, H[9], storedLen)
-H[9] = H[9] + storedLen
-if len == 0 then
-  H[24][i] = ""
-else
-  local buf = @S:bfrom@(raw)
-  local q1, q2, q3, q4 = @C:sCfgStr@(@TK:x@)
-@C:decBuf@(buf, H[40], @S:bxor@(q1, @TK:x@), @S:bxor@(q2, @TK:x@), @S:bxor@(q3, @TK:x@), @S:bxor@(q4, @TK:x@))
-  H[24][i] = @S:bstr@(buf, 0, len)
-end"##,
+            ", cst, i, d",
+            r##"local q1, q2, q3, q4 = @C:sCfgStr@(@TK:x@)
+@C:decBuf@(d[1], d[2], @S:bxor@(q1, @TK:x@), @S:bxor@(q2, @TK:x@), @S:bxor@(q3, @TK:x@), @S:bxor@(q4, @TK:x@))
+cst[i] = @S:bstr@(d[1], 0, d[4])"##,
         );
+        // Load-time constant walk: decode only the masked tag (and
+        // the masked string length), advance the stream, and slice
+        // the still-encrypted payload into a per-constant descriptor
+        // {buf, stream_after, tag, orig_len} stored in H[24][i].
+        // Payload decryption is deferred to first use at run time.
         self.frag(
             "ctag",
             ", H, i",
-            r##"local tag = @S:bxor@(@S:bu8@(R, H[9]), @S:band@(@S:rshift@(@C:xst32@(H[40]), 24), 255))
-H[9] = H[9] + 1
+            r##"local kb = @S:band@(@S:rshift@(@C:xst32@(H[40]), 24), 255)
+local tag = @S:bxor@(@S:bu8@(R, H[9]), kb)
+local sa
 if tag == 0 then
-  @C:cNil@(H, i)
+  sa = @C:snext@(H[40], @S:bxor@(@C:sTagNil@(@TK:x@), @TK:x@))
 elseif tag == 1 then
-  @C:cBool@(H, i)
+  sa = @C:snext@(H[40], @S:bxor@(@C:sTagBool@(@TK:x@), @TK:x@))
 elseif tag == 2 then
-  @C:cInt@(H, i)
+  sa = @C:snext@(H[40], @S:bxor@(@C:sTagInt@(@TK:x@), @TK:x@))
 elseif tag == 3 then
-  @C:cFloat@(H, i)
+  sa = @C:snext@(H[40], @S:bxor@(@C:sTagFloat@(@TK:x@), @TK:x@))
 elseif tag == 4 then
-  @C:cStr@(H, i)
+  sa = @C:snext@(H[40], @S:bxor@(@C:sTagStr@(@TK:x@), @TK:x@))
 else
   @ERR@
-end"##,
+end
+local buf
+local len = 0
+local adv
+if tag == 4 then
+  len = @S:bxor@(@S:bu32@(R, H[9] + 1), @C:xst32@(sa))
+  local sl = len
+  if len % 4 ~= 0 then
+    sl = len + (4 - len % 4)
+  end
+  buf = @S:bfrom@(@S:bstr@(R, H[9] + 5, sl))
+  adv = 5 + sl
+elseif tag == 2 or tag == 3 then
+  buf = @S:bfrom@(@S:bstr@(R, H[9] + 1, 8))
+  adv = 9
+else
+  buf = @S:bfrom@(@S:bstr@(R, H[9] + 1, 4))
+  adv = 5
+end
+H[24][i] = @C:pack@(buf, sa, tag, len)
+H[40] = sa
+H[9] = H[9] + adv"##,
         );
         self.frag(
             "consts",
@@ -1299,28 +1304,11 @@ for i = 1, H[19] do
   @C:ctag@(H, i)
 end"##,
         );
-        self.frag(
-            "irow",
-            ", H, xsS, i",
-            r##"local w0 = @S:bu32@(R, H[9])
-local w1 = @S:bu32@(R, H[9] + 4)
-local w2 = @S:bu32@(R, H[9] + 8)
-local w3 = @S:bu32@(R, H[9] + 12)
-H[9] = H[9] + 16
-xsS = @C:xst32@(xsS)
-local p0 = @S:bxor@(w0, xsS)
-xsS = @C:xst32@(xsS)
-local p1 = @S:bxor@(w1, xsS)
-xsS = @C:xst32@(xsS)
-local p2 = @S:bxor@(w2, xsS)
-xsS = @C:xst32@(xsS)
-local p3 = @S:bxor@(w3, xsS)
-H[25][i] = p0
-H[26][i] = p1 >= 2147483648 and p1 - @S:mod32@ or p1
-H[33][i] = p2 >= 2147483648 and p2 - @S:mod32@ or p2
-H[34][i] = p3 >= 2147483648 and p3 - @S:mod32@ or p3
-return xsS"##,
-        );
+
+        // Load-time instruction staging: allocate empty columns,
+        // slice the masked segment, and park {buf, xs0, next, inv,
+        // count} as the proto's lazy state (H[35] -> meta[5]).
+        // Rows are unmasked by frag "lrow" from the dispatch loop.
         self.frag(
             "instrs",
             ", H",
@@ -1332,11 +1320,70 @@ H[25] = @S:tcreate@(instrCount)
 H[26] = @S:tcreate@(instrCount)
 H[33] = @S:tcreate@(instrCount)
 H[34] = @S:tcreate@(instrCount)
+local buf = @S:bfrom@(@S:bstr@(R, H[9], instrCount * 16))
+H[9] = H[9] + instrCount * 16
 local m0 = @C:lcg28@(@S:band@(@C:mix@(@V:maskSeed@, H[38]), 268435455))
 local kf = @S:band@(@S:bxor@(m0, @S:band@(@S:rshift@(m0, 29), 7)), 536870911)
-local xsS = @C:xst32@(@S:bxor@(kf, 2654435769))
-for i = 1, instrCount do
-  xsS = @C:irow@(H, xsS, i)
+local xs0 = @C:xst32@(@S:bxor@(kf, 2654435769))
+local inv = @C:jinv@(H, @C:jperm@(H))
+H[35] = @C:pack@(buf, xs0, 1, inv, instrCount)"##,
+        );
+        // Fetch-time row unmasking, called from the dispatch loop
+        // before every instruction fetch: sequentially fills masked
+        // rows up to `pc` (jump targets inverted on fill), caching
+        // plaintext rows back into the columns.
+        self.frag(
+            "lrow",
+            ", lz, opCol, aCol, bCol, cCol, pc",
+            r##"if pc < lz[3] then
+  return
+end
+local buf = lz[1]
+local inv = lz[4]
+while lz[3] <= pc do
+  local i = lz[3]
+  local off = (i - 1) * 16
+  local xs = @C:xst32@(lz[2])
+  local p0 = @S:bxor@(@S:bu32@(buf, off), xs)
+  xs = @C:xst32@(xs)
+  local p1 = @S:bxor@(@S:bu32@(buf, off + 4), xs)
+  xs = @C:xst32@(xs)
+  local p2 = @S:bxor@(@S:bu32@(buf, off + 8), xs)
+  xs = @C:xst32@(xs)
+  local p3 = @S:bxor@(@S:bu32@(buf, off + 12), xs)
+  lz[2] = xs
+  lz[3] = i + 1
+  opCol[i] = p0
+  if p0 == @W:JMP@ or p0 == @W:JFALSE@ or p0 == @W:JTRUE@ then
+    if p1 < lz[5] then
+      p1 = inv[p1 + 1]
+    end
+  end
+  aCol[i] = p1 >= 2147483648 and p1 - @S:mod32@ or p1
+  bCol[i] = p2 >= 2147483648 and p2 - @S:mod32@ or p2
+  cCol[i] = p3 >= 2147483648 and p3 - @S:mod32@ or p3
+end"##,
+        );
+        // Lazy constant ensure, called from RK resolution in the
+        // dispatch loop: a table entry is still an encrypted
+        // descriptor; decrypt it in place on first access.
+        self.frag(
+            "lk",
+            ", cst, i",
+            r##"local d = cst[i]
+if @S:typ@(d) ~= "table" then
+  return
+end
+if d[3] == 0 then
+  @C:cNil@(cst, i, d)
+elseif d[3] == 1 then
+  @C:cBool@(cst, i, d)
+elseif d[3] == 2 then
+  @C:cInt@(cst, i, d)
+elseif d[3] == 3 then
+  @C:cFloat@(cst, i, d)
+else
+  @C:cStr@(cst, i, d)
 end"##,
         );
         self.frag(
@@ -1363,25 +1410,9 @@ local inv = @S:tcreate@(instrCount)
 for real = 1, instrCount do
   inv[perm[real] + 1] = real - 1
 end
-local opCol = H[25]
-local aCol = H[26]
-for i = 1, instrCount do
-  local op = opCol[i]
-  if op == @W:JMP@ or op == @W:JFALSE@ or op == @W:JTRUE@ then
-    local t = aCol[i]
-    if t >= 0 and t < instrCount then
-      aCol[i] = inv[t + 1]
-    end
-  end
-end"##,
+return inv"##,
         );
-        self.frag(
-            "invj",
-            ", H",
-            r##"if H[20] > 0 then
-  @C:jinv@(H, @C:jperm@(H))
-end"##,
-        );
+
         self.frag(
             "childs",
             ", H, depth",
@@ -1440,10 +1471,13 @@ return rootClosure"##,
     }
 
     fn emit_run(&mut self) {
-        const RK_B: &str =
-            "local bv = B[pc]\nif bv < 0 then bv = consts[-bv] else bv = regs[bv + 1] end\n";
-        const RK_D: &str =
-            "local cv = C[pc]\nif cv < 0 then cv = consts[-cv] else cv = regs[cv + 1] end\n";
+        let lkf = self.field("lk").to_string();
+        let rk_b = format!(
+            "local bv = B[pc]\nif bv < 0 then c:{lkf}(consts, -bv) bv = consts[-bv] else bv = regs[bv + 1] end\n"
+        );
+        let rk_d = format!(
+            "local cv = C[pc]\nif cv < 0 then c:{lkf}(consts, -cv) cv = consts[-cv] else cv = regs[cv + 1] end\n"
+        );
         // Leaf bodies per semantic op: operands are read directly
         // from the SoA columns at `pc` (A/B/C), RK operands resolved
         // into bv/cv by the RK_B/RK_D snippets, mirroring vm.lua's
@@ -1454,7 +1488,7 @@ return rootClosure"##,
             match kind {
                 LeafKind::Decoy(idx) => gen.decoy_leaf(*idx),
                 LeafKind::Real(op) => match op {
-                    Op::LoadK | Op::Move => format!("{RK_B}regs[A[pc] + 1] = bv"),
+                    Op::LoadK | Op::Move => format!("{rk_b}regs[A[pc] + 1] = bv"),
                     Op::GetCell => gen.subst(
                         r##"local cell = cells[B[pc] + 1]
 if cell then
@@ -1536,10 +1570,10 @@ end
 return true, A[pc] + 1, 2"##,
                     ),
                     Op::Jmp => gen.subst(r##"pc = A[pc]"##),
-                    Op::JFalse => format!("{RK_B}if not bv then\n  pc = A[pc]\nend"),
-                    Op::JTrue => format!("{RK_B}if bv then\n  pc = A[pc]\nend"),
-                    Op::GetTable => format!("{RK_B}{RK_D}regs[A[pc] + 1] = bv[cv]"),
-                    Op::SetTable => format!("{RK_B}{RK_D}regs[A[pc] + 1][bv] = cv"),
+                    Op::JFalse => format!("{rk_b}if not bv then\n  pc = A[pc]\nend"),
+                    Op::JTrue => format!("{rk_b}if bv then\n  pc = A[pc]\nend"),
+                    Op::GetTable => format!("{rk_b}{rk_d}regs[A[pc] + 1] = bv[cv]"),
+                    Op::SetTable => format!("{rk_b}{rk_d}regs[A[pc] + 1][bv] = cv"),
                     Op::Add
                     | Op::Sub
                     | Op::Mul
@@ -1570,7 +1604,7 @@ return true, A[pc] + 1, 2"##,
                             Op::Gt => ">",
                             _ => ">=",
                         };
-                        format!("{RK_B}{RK_D}regs[A[pc] + 1] = bv {sym} cv")
+                        format!("{rk_b}{rk_d}regs[A[pc] + 1] = bv {sym} cv")
                     }
                     Op::LoadNil => gen.subst(
                         r##"for i = 1, B[pc] do
@@ -1578,9 +1612,9 @@ return true, A[pc] + 1, 2"##,
 end"##,
                     ),
                     Op::LoadBool => gen.subst(r##"regs[A[pc] + 1] = B[pc] ~= 0"##),
-                    Op::Neg => format!("{RK_B}regs[A[pc] + 1] = -bv"),
-                    Op::Not => format!("{RK_B}regs[A[pc] + 1] = not bv"),
-                    Op::Len => format!("{RK_B}regs[A[pc] + 1] = #bv"),
+                    Op::Neg => format!("{rk_b}regs[A[pc] + 1] = -bv"),
+                    Op::Not => format!("{rk_b}regs[A[pc] + 1] = not bv"),
+                    Op::Len => format!("{rk_b}regs[A[pc] + 1] = #bv"),
                     Op::Vararg => gen.subst(
                         r##"local cnt = B[pc]
 if cnt < 0 then
@@ -1607,7 +1641,8 @@ end"##,
                     ),
                     Op::Cell => gen.subst(r##"cells[A[pc] + 1] = {}"##),
                     Op::Closure => gen.subst(
-                        r##"local dst = A[pc]
+                        r##"@C:lrow@(lz, OP, A, B, C, pc + C[pc])
+local dst = A[pc]
 local child = children[B[pc] + 1]
 local ups = @S:tcreate@(C[pc])
 for i = 1, C[pc] do
@@ -1635,8 +1670,8 @@ end
 @S:compiled@[clos] = { @K:proto@ = child, @K:upvals@ = ups }
 regs[dst + 1] = clos"##,
                     ),
-                    Op::GetGlobal => format!("{RK_B}regs[A[pc] + 1] = fenv[bv]"),
-                    Op::SetGlobal => format!("{RK_B}fenv[bv] = regs[A[pc] + 1]"),
+                    Op::GetGlobal => format!("{rk_b}regs[A[pc] + 1] = fenv[bv]"),
+                    Op::SetGlobal => format!("{rk_b}fenv[bv] = regs[A[pc] + 1]"),
                     Op::UpvalLocal | Op::UpvalUp => gen.subst("@ERR@"),
                 },
             }
@@ -1699,6 +1734,7 @@ local maxRegs = meta[1]
 local params = meta[2]
 local varargFlag = meta[3]
 local instrCount = meta[4]
+local lz = meta[5]
 local regs = @S:tcreate@(maxRegs)
 local cells = {}
 local va = { @K:n@ = 0 }
@@ -1730,6 +1766,7 @@ repeat
 if pc > instrCount then
   @ERR@
 end
+@C:lrow@(lz, OP, A, B, C, pc)
 local op = OP[pc]
 y = @V:yInit@
 "##,
