@@ -11,6 +11,7 @@ use crate::parse::Parser;
 use crate::pipeline::StepSpec;
 use crate::rng::Rng;
 use crate::steps::{Setting, Settings, Step, StepCtx};
+use crate::steps::poolcrypto::PoolCrypto;
 use crate::visit::{walk, Act, VData, Visitor};
 use crate::Error;
 
@@ -175,7 +176,40 @@ fn encode_str(
     p0: u8,
     p1: u8,
     rng: &mut Rng,
+    crypto: Option<&PoolCrypto>,
 ) -> Vec<u8> {
+    // encrypted entries carry a 3-char salt prefix (in the entry alphabet)
+    // after the optional mixed-mode marker; the salt selects this entry's
+    // independent key stream, position-independent across shuffle/rotate.
+    if let Some(pc) = crypto {
+        let use85 = match encoding {
+            "base85" => true,
+            "base64" => false,
+            _ => rng.f() >= 0.5,
+        };
+        let salt = if use85 {
+            rng.range(0, 614124) as u64
+        } else {
+            rng.range(0, 262143) as u64
+        };
+        let cipher = pc.encrypt(salt, data);
+        let mut out = Vec::new();
+        if encoding == "mixed" {
+            out.push(if use85 { p1 } else { p0 });
+        }
+        if use85 {
+            out.push(b85[(salt / 7225) as usize]);
+            out.push(b85[((salt / 85) % 85) as usize]);
+            out.push(b85[(salt % 85) as usize]);
+            out.extend(b85_encode(&cipher, b85));
+        } else {
+            out.push(b64[(salt / 4096) as usize]);
+            out.push(b64[((salt / 64) % 64) as usize]);
+            out.push(b64[(salt % 64) as usize]);
+            out.extend(b64_encode(&cipher, b64));
+        }
+        return out;
+    }
     match encoding {
         "base64" => b64_encode(data, b64),
         "base85" => b85_encode(data, b85),
@@ -509,12 +543,13 @@ fn create_array(
     p1: u8,
     span: Span,
     rng: &mut Rng,
+    crypto: Option<&PoolCrypto>,
 ) -> NodeId {
     let mut entries = Vec::new();
     for c in &store.constants {
         let value = match c {
             ConstVal::Str(s) => {
-                let e = encode_str(s, encoding, b64, b85, p0, p1, rng);
+                let e = encode_str(s, encoding, b64, b85, p0, p1, rng, crypto);
                 ast.string(e)
             }
             ConstVal::Num(v) => ast.num(*v),
@@ -716,6 +751,187 @@ for i = 1, #arr do
 end
 "#;
 
+
+// Encrypted variants: entries carry a 3-char salt prefix (after the mixed
+// marker when present); __D decrypts the decoded cipher bytes in place.
+const B64_BODY_E: &str = r#"
+for i = 1, #arr do
+	local data = arr[i];
+	if type(data) == "string" then
+		local salt = lookup[sub(data, 1, 1)] * 4096 + lookup[sub(data, 2, 2)] * 64 + lookup[sub(data, 3, 3)];
+		local length = len(data)
+		local parts = {}
+		local index = 4
+		local value = 0
+		local count = 0
+		while index <= length do
+			local char = sub(data, index, index)
+			local code = lookup[char]
+			if code then
+				value = value + code * (64 ^ (3 - count))
+				count = count + 1
+				if count == 4 then
+					count = 0
+					local c1 = floor(value / 65536)
+					local c2 = floor(value % 65536 / 256)
+					local c3 = value % 256
+					insert(parts, strchar(c1, c2, c3))
+					value = 0
+				end
+			elseif char == "=" then
+				insert(parts, strchar(floor(value / 65536)));
+				if index >= length or sub(data, index + 1, index + 1) ~= "=" then
+					insert(parts, strchar(floor(value % 65536 / 256)));
+				end
+				break
+			end
+			index = index + 1
+		end
+		arr[i] = __D(concat(parts), salt)
+	end
+end
+"#;
+
+const B85_BODY_E: &str = r#"
+for i = 1, #arr do
+	local data = arr[i];
+	if type(data) == "string" then
+		local salt = lookup[sub(data, 1, 1)] * 7225 + lookup[sub(data, 2, 2)] * 85 + lookup[sub(data, 3, 3)];
+		local length = len(data)
+		local parts = {}
+		local index = 4
+		while index <= length do
+			local remain = length - index + 1
+			local count = remain >= 5 and 5 or remain
+			local value = 0
+			local valid = count > 1
+
+			for j = 0, 4 do
+				local code
+				if j < count then
+					local ch = sub(data, index + j, index + j)
+					code = lookup[ch]
+					if not code then
+						valid = false
+						break
+					end
+				else
+					code = 84
+				end
+				value = value * 85 + code
+			end
+
+			if valid then
+				local b1 = floor(value / 16777216) % 256
+				local b2 = floor(value / 65536) % 256
+				local b3 = floor(value / 256) % 256
+				local b4 = value % 256
+				if count == 5 then
+					insert(parts, strchar(b1, b2, b3, b4))
+				elseif count == 4 then
+					insert(parts, strchar(b1, b2, b3))
+				elseif count == 3 then
+					insert(parts, strchar(b1, b2))
+				elseif count == 2 then
+					insert(parts, strchar(b1))
+				end
+			end
+
+			index = index + count
+		end
+		arr[i] = __D(concat(parts), salt)
+	end
+end
+"#;
+
+const MIXED_BODY_E: &str = r#"
+for i = 1, #arr do
+	local data = arr[i];
+	if type(data) == "string" then
+		local first = sub(data, 1, 1)
+		if first == "@P0@" then
+			data = sub(data, 2)
+			local salt = lookup64[sub(data, 1, 1)] * 4096 + lookup64[sub(data, 2, 2)] * 64 + lookup64[sub(data, 3, 3)];
+			local length = len(data)
+			local parts = {}
+			local index = 4
+			local value = 0
+			local count = 0
+			while index <= length do
+				local char = sub(data, index, index)
+				local code = lookup64[char]
+				if code then
+					value = value + code * (64 ^ (3 - count))
+					count = count + 1
+					if count == 4 then
+						count = 0
+						local c1 = floor(value / 65536)
+						local c2 = floor(value % 65536 / 256)
+						local c3 = value % 256
+						insert(parts, strchar(c1, c2, c3))
+						value = 0
+					end
+				elseif char == "=" then
+					insert(parts, strchar(floor(value / 65536)));
+					if index >= length or sub(data, index + 1, index + 1) ~= "=" then
+						insert(parts, strchar(floor(value % 65536 / 256)));
+					end
+					break
+				end
+				index = index + 1
+			end
+			arr[i] = __D(concat(parts), salt)
+		elseif first == "@P1@" then
+			data = sub(data, 2)
+			local salt = lookup85[sub(data, 1, 1)] * 7225 + lookup85[sub(data, 2, 2)] * 85 + lookup85[sub(data, 3, 3)];
+			local length = len(data)
+			local parts = {}
+			local index = 4
+			while index <= length do
+				local remain = length - index + 1
+				local count = remain >= 5 and 5 or remain
+				local value = 0
+				local valid = count > 1
+
+				for j = 0, 4 do
+					local code
+					if j < count then
+						local ch = sub(data, index + j, index + j)
+						code = lookup85[ch]
+						if not code then
+							valid = false
+							break
+						end
+					else
+						code = 84
+					end
+					value = value * 85 + code
+				end
+
+				if valid then
+					local b1 = floor(value / 16777216) % 256
+					local b2 = floor(value / 65536) % 256
+					local b3 = floor(value / 256) % 256
+					local b4 = value % 256
+					if count == 5 then
+						insert(parts, strchar(b1, b2, b3, b4))
+					elseif count == 4 then
+						insert(parts, strchar(b1, b2, b3))
+					elseif count == 3 then
+						insert(parts, strchar(b1, b2))
+					elseif count == 2 then
+						insert(parts, strchar(b1))
+					end
+				end
+
+				index = index + count
+			end
+			arr[i] = __D(concat(parts), salt)
+		end
+	end
+end
+"#;
+
 pub struct ConstantArray {
     threshold: f64,
     strings_only: bool,
@@ -726,6 +942,7 @@ pub struct ConstantArray {
     local_wrapper_arg_count: i64,
     max_wrapper_offset: i64,
     encoding: String,
+    encrypt: bool,
 }
 
 impl ConstantArray {
@@ -748,6 +965,7 @@ impl ConstantArray {
                 .max(200.0),
             Setting::num("MaxWrapperOffset", 65535.0).min(0.0),
             Setting::enumeration("Encoding", "mixed", &["none", "base64", "base85", "mixed"]),
+            Setting::boolean("Encrypt", true),
         ];
         let s = Settings::parse(spec, "Constant Array", &d)?;
         Ok(ConstantArray {
@@ -760,6 +978,7 @@ impl ConstantArray {
             local_wrapper_arg_count: s.num("LocalWrapperArgCount") as i64,
             max_wrapper_offset: s.num("MaxWrapperOffset") as i64,
             encoding: s.string("Encoding").to_string(),
+            encrypt: s.boolean("Encrypt"),
         })
     }
 }
@@ -827,6 +1046,14 @@ impl Step for ConstantArray {
             walk(ast, &mut fix);
         }
 
+        let crypto: Option<(PoolCrypto, String)> =
+            if self.encrypt && self.encoding != "none" {
+                let (pc, master_code) = PoolCrypto::new(rng);
+                Some((pc, master_code))
+            } else {
+                None
+            };
+
         if self.encoding != "none" {
             let mut lines: Vec<&str> = match self.encoding.as_str() {
                 "base64" => vec![
@@ -867,21 +1094,42 @@ impl Step for ConstantArray {
             rng.shuffle(&mut lines);
             let mut code = b"do\n".to_vec();
             code.extend_from_slice(lines.join("\n").as_bytes());
+            if let Some((pc, master_code)) = &crypto {
+                // master assembly + decryptor as one trailing blob: defined
+                // after the shuffled alias lines so `floor` is in scope.
+                code.extend_from_slice(b"\n");
+                code.extend_from_slice(master_code.as_bytes());
+                code.extend_from_slice(b";");
+                code.extend_from_slice(pc.decrypt_fn_lua().as_bytes());
+                code.extend_from_slice(b"\n");
+            }
             let tables = match self.encoding.as_str() {
                 "base64" => {
                     let t = create_lookup(ast, &b64, span, rng);
-                    code.extend_from_slice(B64_BODY.as_bytes());
+                    code.extend_from_slice(if crypto.is_some() {
+                        B64_BODY_E.as_bytes()
+                    } else {
+                        B64_BODY.as_bytes()
+                    });
                     vec![("LOOKUP_TABLE".to_string(), t)]
                 }
                 "base85" => {
                     let t = create_lookup(ast, &b85, span, rng);
-                    code.extend_from_slice(B85_BODY.as_bytes());
+                    code.extend_from_slice(if crypto.is_some() {
+                        B85_BODY_E.as_bytes()
+                    } else {
+                        B85_BODY.as_bytes()
+                    });
                     vec![("LOOKUP_TABLE".to_string(), t)]
                 }
                 _ => {
                     let t64 = create_lookup(ast, &b64, span, rng);
                     let t85 = create_lookup(ast, &b85, span, rng);
-                    let mut mixed = MIXED_BODY.as_bytes().to_vec();
+                    let mut mixed = if crypto.is_some() {
+                        MIXED_BODY_E.as_bytes().to_vec()
+                    } else {
+                        MIXED_BODY.as_bytes().to_vec()
+                    };
                     mixed = replace_token(mixed, b"@P0@", &[prefix_0]);
                     mixed = replace_token(mixed, b"@P1@", &[prefix_1]);
                     code.extend_from_slice(&mixed);
@@ -970,6 +1218,7 @@ impl Step for ConstantArray {
             prefix_1,
             span,
             rng,
+            crypto.as_ref().map(|(pc, _)| pc),
         );
         let decl = ast.add(Kind::LocalDecl {
             syms: vec![arr_sym],

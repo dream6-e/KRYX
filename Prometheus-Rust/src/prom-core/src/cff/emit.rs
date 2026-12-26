@@ -1,6 +1,6 @@
 // the container function body: dispatch while loop plus block emission
 
-use crate::ast::{Kind, NodeId};
+use crate::ast::{Kind, NodeId, Num, SymId};
 use crate::Error;
 
 use super::compiler::Compiler;
@@ -11,6 +11,22 @@ impl<'a> Compiler<'a> {
         let mut blocks = std::mem::take(&mut self.blocks);
 
         self.rng.shuffle(&mut blocks);
+
+        // Assign each block a random dispatch rank. The condition tree
+        // compares ranks (via the R table built at function entry), and
+        // block transfers read T[rank], so no block id appears as a
+        // literal in the generated code. The tables themselves are built
+        // at the head of the enclosing function (see compiler.rs).
+        {
+            let n = blocks.len();
+            let (rank, _) = crate::steps::rank_permutation(self.rng, n);
+            self.enc_rank_of.clear();
+            for (i, b) in blocks.iter().enumerate() {
+                let _ = self.enc_rank_of.insert(b.id, rank[i]);
+            }
+        }
+        let r_local = self.ast.fresh_sym();
+        self.enc_rank_local = Some(r_local);
 
         for block in blocks.iter_mut() {
             let n = block.stmts.len();
@@ -79,11 +95,44 @@ impl<'a> Compiler<'a> {
                 }
             }
             let b = self.block(stmts);
-            entries.push((block.id, b));
+            entries.push((self.enc_rank_of[&block.id] as i64, b));
         }
         entries.sort_by_key(|(id, _)| *id);
 
-        let while_body = self.build_elseif_chain(&entries, 0, entries.len());
+        // replace literal block transfers inside the blocks with table
+        // reads before the tree references them
+        {
+            let pos_sym = self.v.pos;
+            let enc_t = self.enc_t.expect("enc table allocated");
+            let mut create_syms = std::collections::HashSet::new();
+            let _ = create_syms.insert(self.v.create_vararg_closure);
+            for cv in self.create_closure_vars.values() {
+                let _ = create_syms.insert(cv.sym);
+            }
+            let rank_of = self.enc_rank_of.clone();
+            for (_, node) in entries.iter() {
+                enc_replace_transfers(self.ast, *node, pos_sym, enc_t, &create_syms, &rank_of);
+            }
+        }
+
+        let while_body = self.build_elseif_chain(&entries, 0, entries.len() - 1);
+        let while_body = {
+            let r_base = self.var(self.enc_r.expect("enc table allocated"));
+            let r_key = self.pos();
+            let r_idx = self.ast.add(Kind::Index {
+                base: r_base,
+                index: r_key,
+                dot: false,
+            });
+            let r_decl = self.local_decl(vec![r_local], vec![r_idx]);
+            match self.ast.kind(while_body).clone() {
+                Kind::Block { mut stmts } => {
+                    stmts.insert(0, r_decl);
+                    self.block(stmts)
+                }
+                _ => self.block(vec![r_decl, while_body]),
+            }
+        };
 
         let mut stats = Vec::new();
 
@@ -133,76 +182,47 @@ impl<'a> Compiler<'a> {
     }
 
     // half open range [l, r)
-    fn build_block_threshold_condition(&mut self, left: i64, right: i64) -> NodeId {
-        let bound = (left + right) as f64 / 2.0;
-        let pos = self.pos();
-        let b = self.numf(bound);
-        if self.rng.range(1, 2) == 1 {
-            self.lt(pos, b)
-        } else {
-            self.gt(b, pos)
-        }
-    }
-
+    // Rank dispatch tree over the inclusive, rank-sorted range tb[l..=r].
+    // Conditions compare the per-iteration rank local (R[pos]) against
+    // split ranks, so neither block ids nor source order appear.
     fn build_elseif_chain(&mut self, tb: &[(i64, NodeId)], l: usize, r: usize) -> NodeId {
-        if r <= l {
+        if l > r {
             return self.block(Vec::new());
         }
-        let len = r - l;
-        if len == 1 {
+        if l == r {
             return tb[l].1;
         }
-
-        if len <= 4 {
-            let first_cond = self.build_block_threshold_condition(tb[l].0, tb[l + 1].0);
-            let first_block = tb[l].1;
-            let mut elseifs = Vec::new();
-            for i in (l + 1)..(r - 1) {
-                let condition = self.build_block_threshold_condition(tb[i].0, tb[i + 1].0);
-                elseifs.push(crate::ast::ElseIfStmt {
-                    cond: condition,
-                    body: tb[i].1,
-                });
-            }
-            let else_block = tb[r - 1].1;
-            let ifn = self.if_stmt(first_cond, first_block, elseifs, Some(else_block));
-            return self.block(vec![ifn]);
-        }
-
-        let mid = l + len.div_ceil(2);
-        let left_max = tb[mid - 1].0;
-        let right_min = tb[mid].0;
-        let bound = (left_max + right_min) as f64 / 2.0;
-        let lblock = self.build_elseif_chain(tb, l, mid);
-        let rblock = self.build_elseif_chain(tb, mid, r);
-
+        let mid = l + (r - l) / 2;
+        let left = self.build_elseif_chain(tb, l, mid);
+        let right = self.build_elseif_chain(tb, mid + 1, r);
+        let r_sym = self.enc_rank_local.expect("rank local allocated");
+        let rv = self.var(r_sym);
+        let bound = self.numf(tb[mid].0 as f64);
         let style = self.rng.range(1, 3);
-        let cond;
-        let (tblock, fblock);
-        match style {
+        let (cond, tblock, fblock) = match style {
             1 => {
-                let pos = self.pos();
-                let b = self.numf(bound);
-                cond = self.lt(pos, b);
-                tblock = lblock;
-                fblock = rblock;
+                let c = self.ast.add(Kind::Le {
+                    lhs: rv,
+                    rhs: bound,
+                });
+                (c, left, Some(right))
             }
             2 => {
-                let b = self.numf(bound);
-                let pos = self.pos();
-                cond = self.gt(b, pos);
-                tblock = lblock;
-                fblock = rblock;
+                let c = self.ast.add(Kind::Lt {
+                    lhs: bound,
+                    rhs: rv,
+                });
+                (c, right, Some(left))
             }
             _ => {
-                let pos = self.pos();
-                let b = self.numf(bound);
-                cond = self.gt(pos, b);
-                tblock = rblock;
-                fblock = lblock;
+                let c = self.ast.add(Kind::Gt {
+                    lhs: rv,
+                    rhs: bound,
+                });
+                (c, right, Some(left))
             }
-        }
-        let ifn = self.if_stmt(cond, tblock, Vec::new(), Some(fblock));
+        };
+        let ifn = self.if_stmt(cond, tblock, Vec::new(), fblock);
         self.block(vec![ifn])
     }
 
@@ -321,4 +341,64 @@ fn has_unsafe_rhs(ast: &crate::ast::Ast, rhs: &[NodeId]) -> bool {
         }
     }
     false
+}
+
+/// Rewrite transfers inside one generated block: `pos = <block id>`
+/// assignments and closure-maker calls whose first argument is a block
+/// id literal become table reads `T[rank]`, so no block id survives as
+/// a literal. Values not in the rank table keep their original form.
+fn enc_replace_transfers(
+    ast: &mut crate::ast::Ast,
+    id: NodeId,
+    pos_sym: SymId,
+    enc_t: SymId,
+    create_syms: &std::collections::HashSet<SymId>,
+    rank_of: &std::collections::HashMap<i64, usize>,
+) {
+    let num_val = |n: NodeId| -> Option<i64> {
+        match ast.node(n).kind {
+            Kind::Number { value: Num::F(f) } => Some(f as i64),
+            _ => None,
+        }
+    };
+    let table_read = |ast: &mut crate::ast::Ast, block_id: i64| -> Option<NodeId> {
+        rank_of.get(&block_id).map(|&rk| {
+            let base = ast.var(enc_t);
+            let key = ast.num(rk as f64);
+            ast.index_bracket(base, key)
+        })
+    };
+    match ast.node(id).kind.clone() {
+        Kind::Assign { lhs, rhs } if lhs.len() == 1 && rhs.len() == 1 => {
+            let is_pos = matches!(ast.node(lhs[0]).kind, Kind::AssignVar { sym } if sym == pos_sym);
+            if is_pos {
+                if let Some(v) = num_val(rhs[0]) {
+                    if let Some(idx) = table_read(ast, v) {
+                        ast.node_mut(id).kind = Kind::Assign {
+                            lhs,
+                            rhs: vec![idx],
+                        };
+                    }
+                }
+            }
+        }
+        Kind::Call { base, args } if !args.is_empty() => {
+            let is_create = matches!(ast.node(base).kind, Kind::Var { sym } if create_syms.contains(&sym));
+            if is_create {
+                if let Some(v) = num_val(args[0]) {
+                    if let Some(idx) = table_read(ast, v) {
+                        let mut args = args;
+                        args[0] = idx;
+                        ast.node_mut(id).kind = Kind::Call { base, args };
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut kids = Vec::new();
+    ast.children(id, &mut kids);
+    for k in kids {
+        enc_replace_transfers(ast, k, pos_sym, enc_t, create_syms, rank_of);
+    }
 }

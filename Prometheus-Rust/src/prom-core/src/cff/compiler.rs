@@ -111,6 +111,13 @@ pub struct Compiler<'a> {
 
     pub current_origin: Option<Span>,
     pub v: Vars,
+
+    // encoded dispatch tables (rank <-> block id), tables built at the
+    // top level of the dressed function; see emit.rs / enc_table_init
+    pub enc_t: Option<SymId>,
+    pub enc_r: Option<SymId>,
+    pub enc_rank_of: HashMap<i64, usize>,
+    pub enc_rank_local: Option<SymId>,
 }
 
 pub fn run(
@@ -153,6 +160,10 @@ impl<'a> Compiler<'a> {
             upvals_proxy_len_return: 0,
             current_origin: None,
             v: Vars::default(),
+            enc_t: None,
+            enc_r: None,
+            enc_rank_of: HashMap::new(),
+            enc_rank_local: None,
         }
     }
 
@@ -423,6 +434,9 @@ impl<'a> Compiler<'a> {
         self.upvals_proxy_len_return = self.rng.range(-(1i64 << 22), 1i64 << 22);
 
         self.v = self.make_vars();
+        self.enc_t = Some(self.ast.fresh_sym());
+        self.enc_r = Some(self.ast.fresh_sym());
+        self.enc_rank_of = HashMap::new();
         let cc_pos = self.ast.fresh_sym();
         let cc_upvals = self.ast.fresh_sym();
         let cc_env = self.ast.fresh_sym();
@@ -596,7 +610,18 @@ impl<'a> Compiler<'a> {
             self.table(e)
         };
         let maker_fn = self.var(self.v.create_vararg_closure);
-        let start_num = self.num(start);
+        let enc_t_sym = self.enc_t.expect("enc table allocated");
+        let enc_r_sym = self.enc_r.expect("enc table allocated");
+        let start_rank = self.enc_rank_of[&start];
+        let start_num = {
+            let base = self.var(enc_t_sym);
+            let key = self.num(start_rank as i64);
+            self.ast.add(Kind::Index {
+                base,
+                index: key,
+                dot: false,
+            })
+        };
         let envv = self.var(self.v.env);
         let maker = self.callx(maker_fn, vec![start_num, upvals_tbl, envv]);
         let argv = self.var(self.v.arg);
@@ -611,7 +636,17 @@ impl<'a> Compiler<'a> {
         params.extend(tbl);
 
         let fn_ret = self.ret(vec![ret_call]);
-        let fn_body = self.block(vec![assigns, fn_ret]);
+        let enc_n = self.enc_rank_of.len();
+        let mut fn_stmts = crate::steps::enc_table_init(
+            self.ast,
+            self.rng,
+            enc_n,
+            enc_t_sym,
+            enc_r_sym,
+        );
+        fn_stmts.push(assigns);
+        fn_stmts.push(fn_ret);
+        let fn_body = self.block(fn_stmts);
         let fn_node = self.func(params, fn_body);
 
         let outer_args: Vec<NodeId> = ids.iter().map(|i| ast_items[i - 1]).collect();

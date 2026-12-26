@@ -1,12 +1,11 @@
 // Encrypt Strings step
 
-use std::collections::HashSet;
-
 use crate::ast::*;
 use crate::lex::LuaVersion;
 use crate::parse::Parser;
 use crate::pipeline::StepSpec;
 use crate::rng::Rng;
+use crate::steps::poolcrypto::PoolCrypto;
 use crate::steps::{Setting, Settings, Step, StepCtx};
 use crate::visit::{walk, Act, VData, Visitor};
 use crate::Error;
@@ -33,7 +32,8 @@ fn primitive_root_257(idx: i64) -> i64 {
 
 struct Service<'a> {
     rng: &'a mut Rng,
-    used_seeds: HashSet<i64>,
+    crypto: PoolCrypto,
+    master_code: String,
     secret_key_8: i64,
     param_mul_8: i64,
     param_mul_45: i64,
@@ -49,9 +49,11 @@ impl<'a> Service<'a> {
         let secret_key_7 = rng.range(0, 127);
         let secret_key_44 = rng.range(0, 17592186044415);
         let secret_key_8 = rng.range(0, 255);
+        let (crypto, master_code) = PoolCrypto::new(rng);
         Service {
             rng,
-            used_seeds: HashSet::new(),
+            crypto,
+            master_code,
             secret_key_8,
             param_mul_8: primitive_root_257(secret_key_7),
             param_mul_45: secret_key_6 * 4 + 1,
@@ -59,15 +61,6 @@ impl<'a> Service<'a> {
             state_45: 0,
             state_8: 2,
             prev: Vec::new(),
-        }
-    }
-
-    fn gen_seed(&mut self) -> i64 {
-        loop {
-            let seed = self.rng.range(0, 35184372088832);
-            if self.used_seeds.insert(seed) {
-                return seed;
-            }
         }
     }
 
@@ -109,8 +102,8 @@ impl<'a> Service<'a> {
         self.prev.pop().unwrap()
     }
 
-    fn encrypt(&mut self, data: &[u8]) -> (Vec<u8>, i64) {
-        let seed = self.gen_seed();
+    fn encrypt(&mut self, data: &[u8], idx: u64) -> Vec<u8> {
+        let seed = self.crypto.derive_seed(idx) as i64;
         self.set_seed(seed);
         let mut out = Vec::with_capacity(data.len());
         let mut prev_val = self.secret_key_8;
@@ -120,11 +113,12 @@ impl<'a> Service<'a> {
             out.push(v as u8);
             prev_val = b as i64;
         }
-        (out, seed)
+        out
     }
 
     #[cfg(test)]
-    fn decrypt(&mut self, data: &[u8], seed: i64) -> Vec<u8> {
+    fn decrypt(&mut self, data: &[u8], idx: u64) -> Vec<u8> {
+        let seed = self.crypto.derive_seed(idx) as i64;
         self.set_seed(seed);
         let mut out = Vec::with_capacity(data.len());
         let mut prev_val = self.secret_key_8;
@@ -136,18 +130,23 @@ impl<'a> Service<'a> {
     }
 
     fn gen_code(&mut self) -> String {
-        let mut lines = vec![
+        let mut lines: Vec<String> = vec![
             "local floor = math.floor",
             "local char = string.char",
             "local state_45 = 0",
             "local state_8 = 2",
             "local charmap = setmetatable({}, { __index = function(t, k) local v = string.char(k - 1); t[k] = v; return v end })",
-        ];
+        ]
+        .into_iter()
+        .map(|s| s.to_string())
+        .collect();
+        // master assembly blob (single element so shuffling cannot split it)
+        lines.push(self.master_code.clone());
         self.rng.shuffle(&mut lines);
         let mut code = String::from("do\n");
         code.push_str(&lines.join("\n"));
         code.push('\n');
-        code.push_str(DECRYPT_TEMPLATE);
+        code.push_str(&DECRYPT_TEMPLATE.replace("__DERIVEFN__", &self.crypto.derive_fn_lua("__derive")));
         code.replace("MUL45", &crate::num::tostring_num(self.param_mul_45 as f64))
             .replace("ADD45", &crate::num::tostring_num(self.param_add_45 as f64))
             .replace("MUL8", &crate::num::tostring_num(self.param_mul_8 as f64))
@@ -185,11 +184,13 @@ STRINGS = setmetatable({}, {
 	__index = realStrings;
 	__metatable = nil;
 });
-function DECRYPT(str, seed)
+__DERIVEFN__
+function DECRYPT(str, idx)
 	local realStringsLocal = realStrings;
-	if(realStringsLocal[seed]) then return seed; else
+	if(realStringsLocal[idx]) then return idx; else
 		prev_values = {};
 		local chars = charmap;
+		local seed = __derive(idx);
 		state_45 = seed % 35184372088832
 		state_8 = seed % 255 + 2
 		local len = #str;
@@ -200,9 +201,9 @@ function DECRYPT(str, seed)
 			prevVal = (byte(str, i) + get_next_pseudo_random_byte() + prevVal) % 256
 			out[i] = chars[prevVal + 1];
 		end
-		realStringsLocal[seed] = table.concat(out);
+		realStringsLocal[idx] = table.concat(out);
 	end
-	return seed;
+	return idx;
 end
 end
 "#;
@@ -246,6 +247,7 @@ struct Encrypt<'a, 'r> {
     service: &'a mut Service<'r>,
     decrypt: SymId,
     strings: SymId,
+    idx: u64,
 }
 
 impl Visitor for Encrypt<'_, '_> {
@@ -257,9 +259,10 @@ impl Visitor for Encrypt<'_, '_> {
             Kind::Str { value } => value.clone(),
             _ => return None,
         };
-        let (encrypted, seed) = self.service.encrypt(&value);
+        let encrypted = self.service.encrypt(&value, self.idx);
         let s = ast.string(encrypted);
-        let n = ast.num(seed as f64);
+        let n = ast.num(self.idx as f64);
+        self.idx += 1;
         let callee = ast.var(self.decrypt);
         let call = ast.call(callee, vec![s, n]);
         let base = ast.var(self.strings);
@@ -328,6 +331,7 @@ impl Step for EncryptStrings {
                 service: &mut service,
                 decrypt: decrypt_sym,
                 strings: strings_sym,
+                idx: 1,
             };
             walk(ast, &mut enc);
         }
@@ -370,13 +374,13 @@ mod tests {
         ];
         let mut svc = Service::new(&mut rng);
         let mut pairs = Vec::new();
-        for c in &cases {
-            let (enc, seed) = svc.encrypt(c);
-            pairs.push((c.clone(), enc, seed));
+        for (i, c) in cases.iter().enumerate() {
+            let enc = svc.encrypt(c, i as u64 + 1);
+            pairs.push((c.clone(), enc, i as u64 + 1));
         }
-        for (plain, enc, seed) in pairs {
-            let out = svc.decrypt(&enc, seed);
-            assert_eq!(out, plain, "seed {}", seed);
+        for (plain, enc, idx) in pairs {
+            let out = svc.decrypt(&enc, idx);
+            assert_eq!(out, plain, "idx {}", idx);
         }
     }
 
@@ -384,11 +388,13 @@ mod tests {
     fn different_seeds_per_string() {
         let mut rng = Rng::new(5);
         let mut svc = Service::new(&mut rng);
-        let (a, s1) = svc.encrypt(b"same");
-        let (b, s2) = svc.encrypt(b"same");
-        assert_ne!(s1, s2);
+        let a = svc.encrypt(b"same", 1);
+        let b = svc.encrypt(b"same", 2);
         assert_ne!(a, b);
-        assert_eq!(svc.decrypt(&a, s1), b"same");
-        assert_eq!(svc.decrypt(&b, s2), b"same");
+        assert_eq!(svc.decrypt(&a, 1), b"same");
+        assert_eq!(svc.decrypt(&b, 2), b"same");
+        // a crib on one entry (known plaintext + cipher + idx) yields only
+        // that entry's stream seed, never the master: wrong idx decodes wrong
+        assert_ne!(svc.decrypt(&a, 2), b"same");
     }
 }
