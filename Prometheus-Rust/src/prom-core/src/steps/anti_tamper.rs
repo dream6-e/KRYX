@@ -267,71 +267,6 @@ fn base_code(rng: &mut Rng) -> String {
         .replace("@S4@", &s4)
 }
 
-
-/// Lua expression producing `lit` without leaving it (or any long
-/// substring of it) as a plaintext literal in the output: either a
-/// `string.char(...)` code list or mixed short fragments joined by `..`
-/// (literal fragments at most 3 bytes, so no 4-byte anchor survives).
-fn lit_expr(rng: &mut Rng, lit: &[u8]) -> String {
-    fn codes(bytes: &[u8]) -> String {
-        bytes
-            .iter()
-            .map(|b| b.to_string())
-            .collect::<Vec<_>>()
-            .join(",")
-    }
-    fn quoted(bytes: &[u8]) -> String {
-        let mut out = String::from("\"");
-        for &b in bytes {
-            match b {
-                b'"' => out.push_str("\\\""),
-                b'\\' => out.push_str("\\\\"),
-                32..=126 => out.push(b as char),
-                _ => out.push_str(&format!("\\{:03}", b)),
-            }
-        }
-        out.push('"');
-        out
-    }
-    if rng.below(2) == 0 || lit.len() <= 3 {
-        return format!("string.char({})", codes(lit));
-    }
-    let mut parts: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < lit.len() {
-        let char_frag = rng.below(2) == 1;
-        let max = if char_frag { 6 } else { 3 };
-        let len = (2 + rng.below(max - 1)).min(lit.len() - i);
-        let frag = &lit[i..i + len];
-        if char_frag {
-            parts.push(format!("string.char({})", codes(frag)));
-        } else {
-            parts.push(quoted(frag));
-        }
-        i += len;
-    }
-    parts.join("..")
-}
-
-/// Replace fixed template literals (error message, line pattern) with
-/// generated expressions so no semantic anchor string survives into the
-/// generated code, whatever step order the preset uses.
-fn deanchor_literals(code: &str, rng: &mut Rng) -> String {
-    let mut targets: Vec<(&str, &[u8])> = vec![
-        ("\"Tamper Detected!\"", b"Tamper Detected!"),
-        ("\":(%d*):\"", b":(%d*):"),
-        ("':(%d*):'", b":(%d*):"),
-    ];
-    let mut out = code.to_string();
-    for (needle, lit) in targets.drain(..) {
-        while let Some(pos) = out.find(needle) {
-            let expr = lit_expr(rng, lit);
-            out.replace_range(pos..pos + needle.len(), &expr);
-        }
-    }
-    out
-}
-
 impl Step for AntiTamper {
     fn name(&self) -> &'static str {
         "AntiTamper"
@@ -366,7 +301,6 @@ end
             code.push_str(&base_code(ctx.rng));
         }
 
-        let code = deanchor_literals(&code, ctx.rng);
         let src = ast.source_internal("AntiTamper", code.clone().into_bytes());
         let saved = ast.root;
         let top = Parser::parse_fragment(ast, code.as_bytes(), src, LuaVersion::Lua51)?;
