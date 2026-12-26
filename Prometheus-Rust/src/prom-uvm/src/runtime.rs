@@ -221,6 +221,10 @@ struct Gen<'a> {
     /// registration order exactly as the Lua derive loop in
     /// build_derive_code advances `dst`.
     derive_dst: u32,
+    /// Tier 0 cache: share key -> dedicated gate slot (200 + derive
+    /// index) where the fragment stores the unmasked layout value
+    /// on first use; share_call sites then read the slot directly.
+    share_slot: BTreeMap<String, u32>,
 }
 
 impl<'a> Gen<'a> {
@@ -277,6 +281,7 @@ impl<'a> Gen<'a> {
             nonce3,
             nonce5,
             derive_dst,
+            share_slot: BTreeMap::new(),
         };
         // bit32 two-level table indices, drawn per build.
         let mut st = layout.str_seed ^ layout.num_seed.rotate_left(5) ^ 0x51AB_3F9D;
@@ -437,12 +442,17 @@ impl<'a> Gen<'a> {
         // shared gate fragment; the call site re-reads the gate
         // slot after the call and unmasks (see share_call). The
         // fragment body itself contains no share literal for p --
-        // only gate slot references and q.
+        // only gate slot references and q. The unmasked value is
+        // cached in a dedicated gate slot on first use (Tier 0
+        // cache): later share_call sites read the slot directly
+        // and skip both this fragment and the ticket roll.
+        let slot = 200 + idx;
+        self.share_slot.insert(key.to_string(), slot);
         let body = format!(
-            "local nt = @C:gatechk@(tk, {ga}, {gb}, {gk})\nlocal t = @C:unx32@({gf}[{s}])\nt = @S:bxor@(t, @S:lrotate@({gf}[{st}], {kj}))\nreturn @S:bxor@(@S:bxor@(t, {q}), nt)",
+            "local nt = @C:gatechk@(tk, {ga}, {gb}, {gk})\nlocal t = @C:unx32@({gf}[{s}])\nt = @S:bxor@(t, @S:lrotate@({gf}[{st}], {kj}))\nlocal v = @S:bxor@(t, {q})\n{gf}[{slot}] = v\nreturn @S:bxor@(v, nt)",
             s = 10 + idx,
             st = 60 + idx,
-            gf = gf, ga = ga, gb = gb, gk = gk, kj = kj, q = q
+            gf = gf, ga = ga, gb = gb, gk = gk, kj = kj, q = q, slot = slot
         );
         self.frag(key, ", tk", &body);
     }
@@ -457,13 +467,21 @@ impl<'a> Gen<'a> {
         let mut comps = Vec::new();
         for (i, comp) in [rounds, ra, rb, rc].into_iter().enumerate() {
             let (idx, q, _ki, kj) = self.derive_value(comp);
+            if i == 0 {
+                // Tier 0 cache base slot; components occupy slot..slot+3.
+                self.share_slot.insert(key.to_string(), 200 + idx);
+            }
+            let slot = 200 + idx;
             let temp = format!("t{i}");
             lines.push(format!("local {temp} = @C:unx32@({gf}[{}])", 10 + idx));
             lines.push(format!(
                 "{temp} = @S:bxor@({temp}, @S:lrotate@({gf}[{}], {kj}))",
                 60 + idx
             ));
-            comps.push(format!("@S:bxor@(@S:bxor@({temp}, {q}), nt)"));
+            lines.push(format!("{temp} = @S:bxor@({temp}, {q})"));
+            lines.push(format!("{gf}[{slot}] = {temp}"));
+            lines.push(format!("{temp} = @S:bxor@({temp}, nt)"));
+            comps.push(temp);
         }
         lines.push(format!("return {}", comps.join(", ")));
         let body = lines.join("\n");
@@ -554,12 +572,25 @@ impl<'a> Gen<'a> {
 
     /// Share-fragment call producing a layout value at runtime: the
     /// true value never appears as a literal anywhere in the shell.
+    /// The first call for a key runs the fragment (which caches the
+    /// unmasked value in its gate slot); later calls read the slot
+    /// directly (Tier 0 cache) and skip fragment and ticket roll.
     fn share_call(&self, key: &str) -> String {
         // Lua evaluates call arguments left-to-right: the getter
         // runs first and rolls the anchor to the next ticket, the
         // second argument then reads that fresh ticket and unmasks.
+        // Cache values are u32s; 0 is truthy in Lua, so `or` is a
+        // safe cache test for every registered layout value.
         let tr = format!("c.{}[1]", self.field("gate"));
-        format!("{}(c:{}({}), {})", self.lib("bxor"), self.field(key), tr, tr)
+        let gf = format!("c.{}", self.field("gate"));
+        let slot = self.share_slot[key];
+        format!(
+            "({gf}[{slot}] or {}(c:{}({}), {}))",
+            self.lib("bxor"),
+            self.field(key),
+            tr,
+            tr
+        )
     }
 
     fn layout_value(&self, key: &str) -> String {
@@ -1142,39 +1173,57 @@ s = @C:xst32@(s)
 adk[r] = s
 return s"##,
         );
+        // Round-key schedule with the per-round step and the
+        // xorshift steps inlined (no per-round fragment calls on
+        // the constant-decrypt path).
         self.frag(
             "wrk",
             ", seed, rounds",
             r##"local rk1, rk2, adk = @S:tcreate@(rounds), @S:tcreate@(rounds), @S:tcreate@(rounds)
 local s = seed
 for r = 1, rounds do
-  s = @C:wkr@(rk1, rk2, adk, r, s)
+  s = @S:bxor@(s, @S:lshift@(s, 13))
+  s = @S:bxor@(s, @S:rshift@(s, 17))
+  s = @S:bxor@(s, @S:lshift@(s, 5))
+  rk1[r] = @S:bxor@(s, @S:lrotate@(s, 11))
+  s = @S:bxor@(s, @S:lshift@(s, 13))
+  s = @S:bxor@(s, @S:rshift@(s, 17))
+  s = @S:bxor@(s, @S:lshift@(s, 5))
+  rk2[r] = @S:bxor@(s, @S:rrotate@(s, 7))
+  s = @S:bxor@(s, @S:lshift@(s, 13))
+  s = @S:bxor@(s, @S:rshift@(s, 17))
+  s = @S:bxor@(s, @S:lshift@(s, 5))
+  adk[r] = s
 end
 return rk1, rk2, adk"##,
         );
+        // Decrypts words in place in the container buffer `R` at
+        // byte offset `off` (Tier 0: descriptors reference `R`
+        // directly -- no per-constant buffer copies at load or at
+        // first use); the odd-round byte swap is inlined.
         self.frag(
             "decBuf",
-            ", buf, seed, rounds, ra, rb, rc",
+            ", off, nbytes, seed, rounds, ra, rb, rc",
             r##"local rk1, rk2, adk = @C:wrk@(seed, rounds)
-local n = @S:blen@(buf) / 4
+local n = nbytes / 4
 for r = rounds, 1, -1 do
   local r0 = r - 1
   for i = n, 1, -1 do
     local chain = rk1[r]
     if i > 1 then
-      chain = @S:bu32@(buf, (i - 2) * 4)
+      chain = @S:bu32@(R, off + (i - 2) * 4)
     end
-    local x = @S:bu32@(buf, (i - 1) * 4)
+    local x = @S:bu32@(R, off + (i - 1) * 4)
     x = @S:bxor@(x, @S:lrotate@(rk1[r], (((i - 1) * 13 + r0 * 7) % 31) + 1))
     x = @S:bxor@(x, rk2[r])
     x = @S:band@(x - adk[r], 4294967295)
     if r % 2 == 0 then
-      x = @C:bswap@(x)
+      x = @S:bor@(@S:bor@(@S:lshift@(@S:band@(x, 255), 24), @S:lshift@(@S:band@(x, 65280), 8)), @S:bor@(@S:rshift@(@S:band@(x, 16711680), 8), @S:rshift@(x, 24)))
     end
     local rot = ((r0 * ra + (i - 1) * rb + rc) % 31) + 1
     x = @S:rrotate@(x, rot)
     x = @S:bxor@(x, chain)
-    @S:bw32@(buf, (i - 1) * 4, x)
+    @S:bw32@(R, off + (i - 1) * 4, x)
   end
 end"##,
         );
@@ -1203,7 +1252,7 @@ end"##,
     fn emit_decode_fragments(&mut self) {
         self.frag(
             "prota",
-            ", opCol, aCol, bCol, cCol, consts, children, maxRegs, params, vararg, instrCount, lz",
+            ", opCol, aCol, bCol, cCol, consts, children, maxRegs, params, vararg, instrCount, lz, descs",
             r##"local p = {}
 p[@V:colOp@] = opCol
 p[@V:colA@] = aCol
@@ -1211,7 +1260,7 @@ p[@V:colB@] = bCol
 p[@V:colC@] = cCol
 p[@V:colConsts@] = consts
 p[@V:colChildren@] = children
-p[@V:colMeta@] = { maxRegs, params, vararg, instrCount, lz }
+p[@V:colMeta@] = { maxRegs, params, vararg, instrCount, lz, descs }
 return p"##,
         );
         self.frag(
@@ -1226,8 +1275,9 @@ end
 local opCol, aCol, bCol, cCol, consts = H[25], H[26], H[33], H[34], H[24]
 local maxRegs, params, vararg, instrCount = H[21], H[22], H[23], H[20]
 local lz = H[35]
+local descs = H[37]
 local children = @C:childs@(H, depth)
-return @C:prota@(opCol, aCol, bCol, cCol, consts, children, maxRegs, params, vararg, instrCount, lz)"##,
+return @C:prota@(opCol, aCol, bCol, cCol, consts, children, maxRegs, params, vararg, instrCount, lz, descs)"##,
         );
         self.frag(
             "hcnt",
@@ -1262,52 +1312,147 @@ H[40] = @S:bor@(H[40], 1)"##,
         );
         // Lazy constant decryptors: invoked from the run loop's RK
         // resolution (frag "lk") on first access. The descriptor `d`
-        // packs {payload buffer, post-advance stream, tag, orig len}
-        // recorded by the load-time tag walk (frag "ctag").
+        // packs {payload offset in R, post-advance stream, tag,
+        // orig len} recorded by the load-time tag walk (frag
+        // "ctag"); payloads decrypt in place in the container
+        // buffer (Tier 0: no per-constant buffer copies). The
+        // per-type cfg quad is cached in a gate slot on first use
+        // (Tier 0 cache, slots from share_slot).
         self.frag(
             "cNil",
             ", cst, i, d",
-            r##"local q1, q2, q3, q4 = @C:sCfgNil@(@TK:x@)
-@C:decBuf@(d[1], d[2], @S:bxor@(q1, @TK:x@), @S:bxor@(q2, @TK:x@), @S:bxor@(q3, @TK:x@), @S:bxor@(q4, @TK:x@))
+            &format!(
+                r##"local q1, q2, q3, q4 = c.@F:gate@[{s0}], c.@F:gate@[{s1}], c.@F:gate@[{s2}], c.@F:gate@[{s3}]
+if not q1 then
+  local a1, a2, a3, a4 = @C:sCfgNil@(@TK:x@)
+  q1 = @S:bxor@(a1, @TK:x@)
+  q2 = @S:bxor@(a2, @TK:x@)
+  q3 = @S:bxor@(a3, @TK:x@)
+  q4 = @S:bxor@(a4, @TK:x@)
+  c.@F:gate@[{s0}] = q1
+  c.@F:gate@[{s1}] = q2
+  c.@F:gate@[{s2}] = q3
+  c.@F:gate@[{s3}] = q4
+end
+@C:decBuf@(d[1], 4, d[2], q1, q2, q3, q4)
 cst[i] = nil"##,
+                s0 = self.share_slot["sCfgNil"],
+                s1 = self.share_slot["sCfgNil"] + 1,
+                s2 = self.share_slot["sCfgNil"] + 2,
+                s3 = self.share_slot["sCfgNil"] + 3
+            ),
         );
         self.frag(
             "cBool",
             ", cst, i, d",
-            r##"local q1, q2, q3, q4 = @C:sCfgBool@(@TK:x@)
-@C:decBuf@(d[1], d[2], @S:bxor@(q1, @TK:x@), @S:bxor@(q2, @TK:x@), @S:bxor@(q3, @TK:x@), @S:bxor@(q4, @TK:x@))
-cst[i] = @S:bu32@(d[1], 0) ~= 0"##,
+            &format!(
+                r##"local q1, q2, q3, q4 = c.@F:gate@[{s0}], c.@F:gate@[{s1}], c.@F:gate@[{s2}], c.@F:gate@[{s3}]
+if not q1 then
+  local a1, a2, a3, a4 = @C:sCfgBool@(@TK:x@)
+  q1 = @S:bxor@(a1, @TK:x@)
+  q2 = @S:bxor@(a2, @TK:x@)
+  q3 = @S:bxor@(a3, @TK:x@)
+  q4 = @S:bxor@(a4, @TK:x@)
+  c.@F:gate@[{s0}] = q1
+  c.@F:gate@[{s1}] = q2
+  c.@F:gate@[{s2}] = q3
+  c.@F:gate@[{s3}] = q4
+end
+@C:decBuf@(d[1], 4, d[2], q1, q2, q3, q4)
+cst[i] = @S:bu32@(R, d[1]) ~= 0"##,
+                s0 = self.share_slot["sCfgBool"],
+                s1 = self.share_slot["sCfgBool"] + 1,
+                s2 = self.share_slot["sCfgBool"] + 2,
+                s3 = self.share_slot["sCfgBool"] + 3
+            ),
         );
         self.frag(
             "cInt",
             ", cst, i, d",
-            r##"local q1, q2, q3, q4 = @C:sCfgInt@(@TK:x@)
-@C:decBuf@(d[1], d[2], @S:bxor@(q1, @TK:x@), @S:bxor@(q2, @TK:x@), @S:bxor@(q3, @TK:x@), @S:bxor@(q4, @TK:x@))
-local lo, hi = @S:bu32@(d[1], 0), @S:bu32@(d[1], 4)
+            &format!(
+                r##"local q1, q2, q3, q4 = c.@F:gate@[{s0}], c.@F:gate@[{s1}], c.@F:gate@[{s2}], c.@F:gate@[{s3}]
+if not q1 then
+  local a1, a2, a3, a4 = @C:sCfgInt@(@TK:x@)
+  q1 = @S:bxor@(a1, @TK:x@)
+  q2 = @S:bxor@(a2, @TK:x@)
+  q3 = @S:bxor@(a3, @TK:x@)
+  q4 = @S:bxor@(a4, @TK:x@)
+  c.@F:gate@[{s0}] = q1
+  c.@F:gate@[{s1}] = q2
+  c.@F:gate@[{s2}] = q3
+  c.@F:gate@[{s3}] = q4
+end
+@C:decBuf@(d[1], 8, d[2], q1, q2, q3, q4)
+local lo, hi = @S:bu32@(R, d[1]), @S:bu32@(R, d[1] + 4)
 if hi >= 2147483648 then
   cst[i] = lo + (hi - 4294967296) * 4294967296
 else
   cst[i] = lo + hi * 4294967296
 end"##,
+                s0 = self.share_slot["sCfgInt"],
+                s1 = self.share_slot["sCfgInt"] + 1,
+                s2 = self.share_slot["sCfgInt"] + 2,
+                s3 = self.share_slot["sCfgInt"] + 3
+            ),
         );
         self.frag(
             "cFloat",
             ", cst, i, d",
-            r##"local q1, q2, q3, q4 = @C:sCfgFloat@(@TK:x@)
-@C:decBuf@(d[1], d[2], @S:bxor@(q1, @TK:x@), @S:bxor@(q2, @TK:x@), @S:bxor@(q3, @TK:x@), @S:bxor@(q4, @TK:x@))
-cst[i] = @S:bf64@(d[1], 0)"##,
+            &format!(
+                r##"local q1, q2, q3, q4 = c.@F:gate@[{s0}], c.@F:gate@[{s1}], c.@F:gate@[{s2}], c.@F:gate@[{s3}]
+if not q1 then
+  local a1, a2, a3, a4 = @C:sCfgFloat@(@TK:x@)
+  q1 = @S:bxor@(a1, @TK:x@)
+  q2 = @S:bxor@(a2, @TK:x@)
+  q3 = @S:bxor@(a3, @TK:x@)
+  q4 = @S:bxor@(a4, @TK:x@)
+  c.@F:gate@[{s0}] = q1
+  c.@F:gate@[{s1}] = q2
+  c.@F:gate@[{s2}] = q3
+  c.@F:gate@[{s3}] = q4
+end
+@C:decBuf@(d[1], 8, d[2], q1, q2, q3, q4)
+cst[i] = @S:bf64@(R, d[1])"##,
+                s0 = self.share_slot["sCfgFloat"],
+                s1 = self.share_slot["sCfgFloat"] + 1,
+                s2 = self.share_slot["sCfgFloat"] + 2,
+                s3 = self.share_slot["sCfgFloat"] + 3
+            ),
         );
         self.frag(
             "cStr",
             ", cst, i, d",
-            r##"local q1, q2, q3, q4 = @C:sCfgStr@(@TK:x@)
-@C:decBuf@(d[1], d[2], @S:bxor@(q1, @TK:x@), @S:bxor@(q2, @TK:x@), @S:bxor@(q3, @TK:x@), @S:bxor@(q4, @TK:x@))
-cst[i] = @S:bstr@(d[1], 0, d[4])"##,
+            &format!(
+                r##"local q1, q2, q3, q4 = c.@F:gate@[{s0}], c.@F:gate@[{s1}], c.@F:gate@[{s2}], c.@F:gate@[{s3}]
+if not q1 then
+  local a1, a2, a3, a4 = @C:sCfgStr@(@TK:x@)
+  q1 = @S:bxor@(a1, @TK:x@)
+  q2 = @S:bxor@(a2, @TK:x@)
+  q3 = @S:bxor@(a3, @TK:x@)
+  q4 = @S:bxor@(a4, @TK:x@)
+  c.@F:gate@[{s0}] = q1
+  c.@F:gate@[{s1}] = q2
+  c.@F:gate@[{s2}] = q3
+  c.@F:gate@[{s3}] = q4
+end
+local sl = d[4]
+if sl % 4 ~= 0 then
+  sl = sl + (4 - sl % 4)
+end
+@C:decBuf@(d[1], sl, d[2], q1, q2, q3, q4)
+cst[i] = @S:bstr@(R, d[1], d[4])"##,
+                s0 = self.share_slot["sCfgStr"],
+                s1 = self.share_slot["sCfgStr"] + 1,
+                s2 = self.share_slot["sCfgStr"] + 2,
+                s3 = self.share_slot["sCfgStr"] + 3
+            ),
         );
         // Load-time constant walk: decode only the masked tag (and
-        // the masked string length), advance the stream, and slice
-        // the still-encrypted payload into a per-constant descriptor
-        // {buf, stream_after, tag, orig_len} stored in H[24][i].
+        // the masked string length), advance the stream, and record
+        // a per-constant descriptor {off, stream_after, tag,
+        // orig_len} referencing the still-encrypted payload in the
+        // container buffer, stored in H[37][i] (Tier 0: values land
+        // in H[24] only at first use, frag "lk").
         // Payload decryption is deferred to first use at run time.
         self.frag(
             "ctag",
@@ -1328,7 +1473,7 @@ elseif tag == 4 then
 else
   @ERR@
 end
-local buf
+local off
 local len = 0
 local adv
 if tag == 4 then
@@ -1337,16 +1482,16 @@ if tag == 4 then
   if len % 4 ~= 0 then
     sl = len + (4 - len % 4)
   end
-  buf = @S:bfrom@(@S:bstr@(R, H[9] + 5, sl))
+  off = H[9] + 5
   adv = 5 + sl
 elseif tag == 2 or tag == 3 then
-  buf = @S:bfrom@(@S:bstr@(R, H[9] + 1, 8))
+  off = H[9] + 1
   adv = 9
 else
-  buf = @S:bfrom@(@S:bstr@(R, H[9] + 1, 4))
+  off = H[9] + 1
   adv = 5
 end
-H[24][i] = @C:pack@(buf, sa, tag, len)
+H[37][i] = @C:pack@(off, sa, tag, len)
 H[40] = sa
 H[9] = H[9] + adv"##,
         );
@@ -1354,6 +1499,7 @@ H[9] = H[9] + adv"##,
             "consts",
             ", H",
             r##"H[24] = @S:tcreate@(H[19])
+H[37] = @S:tcreate@(H[19])
 for i = 1, H[19] do
   @C:ctag@(H, i)
 end"##,
@@ -1397,13 +1543,22 @@ local inv = lz[4]
 while lz[3] <= pc do
   local i = lz[3]
   local off = (i - 1) * 16
-  local xs = @C:xst32@(lz[2])
+  local xs = lz[2]
+  xs = @S:bxor@(xs, @S:lshift@(xs, 13))
+  xs = @S:bxor@(xs, @S:rshift@(xs, 17))
+  xs = @S:bxor@(xs, @S:lshift@(xs, 5))
   local p0 = @S:bxor@(@S:bu32@(buf, off), xs)
-  xs = @C:xst32@(xs)
+  xs = @S:bxor@(xs, @S:lshift@(xs, 13))
+  xs = @S:bxor@(xs, @S:rshift@(xs, 17))
+  xs = @S:bxor@(xs, @S:lshift@(xs, 5))
   local p1 = @S:bxor@(@S:bu32@(buf, off + 4), xs)
-  xs = @C:xst32@(xs)
+  xs = @S:bxor@(xs, @S:lshift@(xs, 13))
+  xs = @S:bxor@(xs, @S:rshift@(xs, 17))
+  xs = @S:bxor@(xs, @S:lshift@(xs, 5))
   local p2 = @S:bxor@(@S:bu32@(buf, off + 8), xs)
-  xs = @C:xst32@(xs)
+  xs = @S:bxor@(xs, @S:lshift@(xs, 13))
+  xs = @S:bxor@(xs, @S:rshift@(xs, 17))
+  xs = @S:bxor@(xs, @S:lshift@(xs, 5))
   local p3 = @S:bxor@(@S:bu32@(buf, off + 12), xs)
   lz[2] = xs
   lz[3] = i + 1
@@ -1419,13 +1574,15 @@ while lz[3] <= pc do
 end"##,
         );
         // Lazy constant ensure, called from RK resolution in the
-        // dispatch loop: a table entry is still an encrypted
-        // descriptor; decrypt it in place on first access.
+        // dispatch loop: descriptors live in a separate table
+        // (dsc = meta[6]); decrypt on first access, store the
+        // value in cst and clear the descriptor (Tier 0: RK sites
+        // test dsc[i] directly -- no type() call on the hot path).
         self.frag(
             "lk",
-            ", cst, i",
-            r##"local d = cst[i]
-if @S:typ@(d) ~= "table" then
+            ", cst, dsc, i",
+            r##"local d = dsc[i]
+if not d then
   return
 end
 if d[3] == 0 then
@@ -1438,7 +1595,8 @@ elseif d[3] == 3 then
   @C:cFloat@(cst, i, d)
 else
   @C:cStr@(cst, i, d)
-end"##,
+end
+dsc[i] = nil"##,
         );
         self.frag(
             "jperm",
@@ -1487,10 +1645,14 @@ return children"##,
             r##"H[9] = 0
 H[11] = 0"##,
         );
+        // Private mutable copy of the container buffer: constant
+        // payloads decrypt in place (see decBuf), so the caller's
+        // buffer must never be mutated.
         self.frag(
             "o",
             ", H",
-            r##"H[12] = @S:blen@(R)"##,
+            r##"H[12] = @S:blen@(R)
+R = @S:bfrom@(@S:bstr@(R, 0, H[12]))"##,
         );
         self.frag(
             "a",
@@ -1530,10 +1692,10 @@ return rootClosure"##,
     fn emit_run(&mut self) {
         let lkf = self.field("lk").to_string();
         let rk_b = format!(
-            "local bv = B[pc]\nif bv < 0 then c:{lkf}(consts, -bv) bv = consts[-bv] else bv = regs[bv + 1] end\n"
+            "local bv = B[pc]\nif bv < 0 then if descs[-bv] then c:{lkf}(consts, descs, -bv) end bv = consts[-bv] else bv = regs[bv + 1] end\n"
         );
         let rk_d = format!(
-            "local cv = C[pc]\nif cv < 0 then c:{lkf}(consts, -cv) cv = consts[-cv] else cv = regs[cv + 1] end\n"
+            "local cv = C[pc]\nif cv < 0 then if descs[-cv] then c:{lkf}(consts, descs, -cv) end cv = consts[-cv] else cv = regs[cv + 1] end\n"
         );
         // Leaf bodies per semantic op: operands are read directly
         // from the SoA columns at `pc` (A/B/C), RK operands resolved
@@ -1792,6 +1954,7 @@ local params = meta[2]
 local varargFlag = meta[3]
 local instrCount = meta[4]
 local lz = meta[5]
+local descs = meta[6]
 local regs = @S:tcreate@(maxRegs)
 local cells = {}
 local va = { @K:n@ = 0 }
