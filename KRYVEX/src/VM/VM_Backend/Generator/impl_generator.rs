@@ -66,7 +66,7 @@ let mut strings=Vec::new(); let mut numbers=Vec::new(); let mut rewritten_chunks
 let mut tv=Vec::new();while tv.len()<4{let v=rng.range(4,255)as u8;if !tv.contains(&v){tv.push(v);}}let const_tags=[tv[0],tv[1],tv[2],tv[3]];
 let fusion_plan=Fusion::FusionPlan::random(&mut rng);let no_fusion=Fusion::FusionPlan::disabled();
 let mut kisa_handler_map:HashMap<u32,u32>=HashMap::new();let mut kisa_handler_samples:Vec<(u32,u32)>=Vec::new();let mut kisa_id_used:HashSet<u32>=HashSet::new();for row in &mapped_opcodes{for &v in row{kisa_id_used.insert(v);}}
-let probe_cfg=Opcodes::OpcodeConfig{pc:"x".into(),stk:"x".into(),consts:"x".into(),top:"x".into(),insts:"x".into(),inst:"x".into(),upvals:"x".into(),env:"x".into(),protos:"x".into(),handlers:"x".into(),varargs:"x".into(),varargs_len:"x".into(),virtual_closures:"x".into(),builtin_reg:"x".into(),global_get:"x".into(),global_set:"x".into(),op_arr:"x".into(),a_arr:"x".into(),b_arr:"x".into(),c_arr:"x".into(),pc_cur:"x".into(),open_ups:"x".into()};
+let probe_cfg=Opcodes::OpcodeConfig{pc:"x".into(),stk:"x".into(),consts:"x".into(),top:"x".into(),insts:"x".into(),inst:"x".into(),upvals:"x".into(),env:"x".into(),protos:"x".into(),handlers:"x".into(),varargs:"x".into(),varargs_len:"x".into(),virtual_closures:"x".into(),builtin_reg:"x".into(),global_get:"x".into(),global_set:"x".into(),op_arr:"x".into(),a_arr:"x".into(),b_arr:"x".into(),c_arr:"x".into(),pc_cur:"x".into(),open_ups:"x".into(),venv:"x".into(),envstk:"x".into(),vexec:"x".into(),bootchunk:"x".into(),bootset:"x".into()};
 let probe_handlers=Opcodes::generate_handlers(&mapped_opcodes,&probe_cfg,self.ctx.seed);
 for base in 0..90{if base==0||base==88{continue;}
     if mapped_opcodes[base].is_empty(){continue;}
@@ -252,7 +252,8 @@ let payload_open = format!("[{}[", "=".repeat(payload_pad));
 let payload_close = format!("]{}]", "=".repeat(payload_pad));
 let var_junk = rng.name(); let var_vc = rng.name(); let var_builtin_reg = rng.name(); let var_gate_delta = rng.name();
 let gget = rng.name(); let gset = rng.name();
-let block_packer_vars = format!("local {}, {}, {}, {}, {};local {}=0;", var_junk, var_vc, var_builtin_reg, gget, gset, var_gate_delta);
+let var_venv = rng.name(); let var_envstk = rng.name(); let var_vexec = rng.name(); let var_bootchunk = rng.name(); let var_bootset = rng.name();
+let block_packer_vars = format!("local {}, {}, {}, {}, {}, {}, {}, {}, {}, {};local {}=0;", var_junk, var_vc, var_builtin_reg, gget, gset, var_venv, var_envstk, var_vexec, var_bootchunk, var_bootset, var_gate_delta);
 let fn_execute = "execute"; let info_bridge=rng.name();
 let var_pc = rng.name();
 let var_stk = rng.name();
@@ -268,7 +269,7 @@ let var_c_arr = rng.name();
 let var_pc_cur = rng.name();
 let var_open_ups = rng.name();
 let mut block_execute_def = String::new();
-block_execute_def.push_str(&format!("local {}={};local {}=function(l,...) local r={}(l+2,...); return r end; local function {}(chunk, env, upvals, ...) ", var_debug_info, debug_info_pool_expr, info_bridge, var_debug_info, fn_execute));
+block_execute_def.push_str(&format!("local {}={};local {}=function(l,...) local r={}(l+4,...); return r end; local function {}(chunk, env, upvals, ...) ", var_debug_info, debug_info_pool_expr, info_bridge, var_debug_info, fn_execute));
 block_execute_def.push_str(&format!("local {} = function(...) return {}[{}]('#', ...) end;", var_get_count, var_s, hex_select_idx));
 block_execute_def.push_str(&format!("local {} = {}(...);", var_L, var_get_count));
 block_execute_def.push_str(&format!("local zm = function(...) return {{n={}(...),...}} end;", var_get_count));
@@ -279,7 +280,7 @@ block_execute_def.push_str("while true do ");
 block_execute_def.push_str(&format!("{} = true;", var_state_flag));
 block_execute_def.push_str(&format!("local op = {}[{}];local {} = {};", var_opcodes, var_pc, var_pc_cur, var_pc));
 block_execute_def.push_str(&format!("{} = {} + 1;", var_pc, var_pc));
-let cfg = OpcodeConfig { pc: var_pc.clone(), stk: var_stk.clone(), consts: "chunk[5]".to_string(), top: var_top.clone(), insts: var_insts.clone(), inst: var_inst.clone(), upvals: "upvals".to_string(), env: "env".to_string(), protos: "chunk[6]".to_string(), handlers: String::new(), varargs: var_varargs.clone(), varargs_len: var_varargs_len.clone(), virtual_closures: var_vc.clone(), builtin_reg: var_builtin_reg.clone(), global_get: gget.clone(), global_set: gset.clone(), op_arr: var_opcodes.clone(), a_arr: var_a_arr.clone(), b_arr: var_b_arr.clone(), c_arr: var_c_arr.clone(), pc_cur: var_pc_cur.clone(), open_ups: var_open_ups.clone() };
+let cfg = OpcodeConfig { pc: var_pc.clone(), stk: var_stk.clone(), consts: "chunk[5]".to_string(), top: var_top.clone(), insts: var_insts.clone(), inst: var_inst.clone(), upvals: "upvals".to_string(), env: "env".to_string(), protos: "chunk[6]".to_string(), handlers: String::new(), varargs: var_varargs.clone(), varargs_len: var_varargs_len.clone(), virtual_closures: var_vc.clone(), builtin_reg: var_builtin_reg.clone(), global_get: gget.clone(), global_set: gset.clone(), op_arr: var_opcodes.clone(), a_arr: var_a_arr.clone(), b_arr: var_b_arr.clone(), c_arr: var_c_arr.clone(), pc_cur: var_pc_cur.clone(), open_ups: var_open_ups.clone(), venv: var_venv.clone(), envstk: var_envstk.clone(), vexec: var_vexec.clone(), bootchunk: var_bootchunk.clone(), bootset: var_bootset.clone() };
 let mut raw_handlers = Opcodes::generate_handlers(&mapped_opcodes, &cfg, self.ctx.seed).replace("execute(", &format!("{}(", fn_execute)).replace("__VM_INFO_BRIDGE__", &info_bridge).replace("__VM_DEBUG_INFO__", &var_debug_info);
 // 从首个 if 开始解析，保留第一个 handler。
 let mut handlers_list:Vec<(u32,String)>=Vec::new();
@@ -637,9 +638,16 @@ for part in parts {
 out.push_str(&part);
 out.push_str(" ");
 }
-let boot_chunk_var=rng.name();out.push_str(&format!("local main_chunk={}(); local {}={}(); ", fn_decode_chunk, boot_chunk_var, fn_decode_chunk));
+let boot_chunk_var=var_bootchunk.clone();out.push_str(&format!("local main_chunk={}(); {}={}(); ", fn_decode_chunk, boot_chunk_var, fn_decode_chunk));
 out.push_str(&at.trigger);
 out.push_str(&format!(" {} = {{}}; local {} = (getfenv and getfenv() or _ENV or _G); local {}; ", var_builtin_reg, var_boot_env, var_bname));
+let var_vpack = rng.name(); let var_vsel = rng.name(); let var_rsf = rng.name(); let var_rgf = rng.name(); let var_vsf = rng.name(); let var_vgf = rng.name();
+out.push_str(&format!(" {}={{}}; {}={{{}}}; {}={{}}; ", var_venv, var_envstk, var_boot_env, var_bootset));
+out.push_str(&format!("local {}={}[\"select\"] or select; local {}=function(...) return {{n={}('#',...),...}} end; {}=function(p_,e_,uv_,...) return {}(execute(p_,e_,uv_,...)) end; ", var_vsel, var_boot_env, var_vpack, var_vsel, var_vexec, var_vpack));
+out.push_str(&format!("local {}={}[\"setfenv\"]; local {}={}[\"getfenv\"]; ", var_rsf, var_boot_env, var_rgf, var_boot_env));
+out.push_str(&format!("local {}={} and function(f,t) if type(f)==\"function\" and {}[f]~=nil then if type(t)==\"table\" then {}[f]=t; return f end; return {}(f,t) end; if type(f)==\"number\" and f>=1 then local i_= #{}-f+1; if {}[i_]~=nil then {}[i_]=t; return f end; return f end; return {}(f,t) end; ", var_vsf, var_rsf, var_venv, var_venv, var_rsf, var_envstk, var_envstk, var_envstk, var_rsf));
+out.push_str(&format!("local {}={} and function(f) if f==nil then f=1 end; if type(f)==\"number\" then if f==0 then return {}(0) end; return {}[#{}-f+1] end; if type(f)==\"function\" and {}[f]~=nil then return {}[f] end; return {}(f) end; ", var_vgf, var_rgf, var_rgf, var_envstk, var_envstk, var_venv, var_venv, var_rgf));
+out.push_str(&format!("if {} then {}[\"setfenv\"]={} end; if {} then {}[\"getfenv\"]={} end; ", var_vsf, var_venv, var_vsf, var_vgf, var_venv, var_vgf));
 let builtin_helper = rng.name();
 let builtin_helper_method = rng.name();
 out.push_str(&format!(

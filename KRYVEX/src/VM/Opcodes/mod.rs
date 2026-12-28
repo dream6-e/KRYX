@@ -66,6 +66,11 @@ pub struct OpcodeConfig {
     pub c_arr: String,
     pub pc_cur: String,
     pub open_ups: String,
+    pub venv: String,
+    pub envstk: String,
+    pub vexec: String,
+    pub bootchunk: String,
+    pub bootset: String,
 }
 
 pub struct OpcodeBuilder<'a> {
@@ -139,6 +144,11 @@ impl<'a> OpcodeBuilder<'a> {
         code = code.replace("{GLOBALGET}", &self.cfg.global_get);
         code = code.replace("{GLOBALSET}", &self.cfg.global_set);
         code = code.replace("{OPENUPS}", &self.cfg.open_ups);
+        code = code.replace("{VENV}", &self.cfg.venv);
+        code = code.replace("{ENVSTK}", &self.cfg.envstk);
+        code = code.replace("{VEXEC}", &self.cfg.vexec);
+        code = code.replace("{BOOTCHUNK}", &self.cfg.bootchunk);
+        code = code.replace("{BOOTSET}", &self.cfg.bootset);
 
         let conditions: Vec<String> = self
             .opcodes

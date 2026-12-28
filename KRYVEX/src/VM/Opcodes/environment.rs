@@ -17,7 +17,7 @@ pub fn generate(m: &[Vec<u32>], cfg: &OpcodeConfig, rng: &mut OpcodesRng) -> Str
     let gg_b = getglobal.raw_inst(3);
     let gg_a = getglobal.raw_inst(2);
     out.push_str(&getglobal.build(&format!(
-        "local k = {{CONSTS}}[{}+1]; local v = {{ENV}}[k]; if v == nil and getgenv then v = getgenv()[k] end; {{STK}}[{}] = v", 
+        "local k = {{CONSTS}}[{}+1]; local v; if chunk == {{BOOTCHUNK}} or {{BOOTSET}}[chunk] then v = {{ENV}}[k]; if v == nil and getgenv then v = getgenv()[k] end else v = {{VENV}}[k]; if v == nil then v = {{ENV}}[k]; if v == nil and getgenv then v = getgenv()[k] end end end; {{STK}}[{}] = v", 
         gg_b, gg_a
     )));
 
@@ -89,7 +89,7 @@ pub fn generate(m: &[Vec<u32>], cfg: &OpcodeConfig, rng: &mut OpcodesRng) -> Str
     let check_str = all_checks.join(" or ");
 
     out.push_str(&closure.build(&format!(
-        "local p = {{PROTOS}}[{}+1]; local uv = {{}}; {{OPENUPS}} = {{OPENUPS}} or {{}}; for j = 1, p[7] do local uv_op = {}[{{PC}}]; local uv_b = {}[{{PC}}]; {{PC}} = {{PC}} + 1; if {} then local reg = uv_b; if not {{OPENUPS}}[reg] then {{OPENUPS}}[reg] = {{[4]={{STK}},[5]=nil,[6]=reg}} end; uv[j] = {{OPENUPS}}[reg] else uv[j] = {{UPVALS}}[uv_b+1] end end; {{STK}}[{}] = function(...) local __r__=zm(execute(p, getfenv and getfenv(1) or env, uv, ...)); return unpack(__r__,1,__r__.n) end",
+        "local p = {{PROTOS}}[{}+1]; if chunk == {{BOOTCHUNK}} or {{BOOTSET}}[chunk] then {{BOOTSET}}[p] = true end; local uv = {{}}; {{OPENUPS}} = {{OPENUPS}} or {{}}; for j = 1, p[7] do local uv_op = {}[{{PC}}]; local uv_b = {}[{{PC}}]; {{PC}} = {{PC}} + 1; if {} then local reg = uv_b; if not {{OPENUPS}}[reg] then {{OPENUPS}}[reg] = {{[4]={{STK}},[5]=nil,[6]=reg}} end; uv[j] = {{OPENUPS}}[reg] else uv[j] = {{UPVALS}}[uv_b+1] end end; local __w__; __w__ = function(...) local __e__ = {{VENV}}[__w__] or env; {{ENVSTK}}[#{{ENVSTK}}+1] = __e__; local __ok__, __r__ = pcall({{VEXEC}}, p, __e__, uv, ...); {{ENVSTK}}[#{{ENVSTK}}] = nil; if not __ok__ then error(__r__, 0) end; return unpack(__r__,1,__r__.n) end; {{VENV}}[__w__] = {{ENV}}; {{STK}}[{}] = __w__",
         cl_b, cfg.op_arr, cfg.b_arr, check_str, cl_a
     )));
 
@@ -105,7 +105,7 @@ pub fn generate(m: &[Vec<u32>], cfg: &OpcodeConfig, rng: &mut OpcodesRng) -> Str
     let gi_b = getimport.raw_inst(3);
     let gi_a = getimport.raw_inst(2);
     out.push_str(&getimport.build(&format!(
-        "local k = {{CONSTS}}[{}+1]; local v = {{ENV}}[k]; if v == nil and getgenv then v = getgenv()[k] end; {{STK}}[{}] = v", 
+        "local k = {{CONSTS}}[{}+1]; local v; if chunk == {{BOOTCHUNK}} or {{BOOTSET}}[chunk] then v = {{ENV}}[k]; if v == nil and getgenv then v = getgenv()[k] end else v = {{VENV}}[k]; if v == nil then v = {{ENV}}[k]; if v == nil and getgenv then v = getgenv()[k] end end end; {{STK}}[{}] = v", 
         gi_b, gi_a
     )));
 
@@ -140,7 +140,7 @@ pub fn generate(m: &[Vec<u32>], cfg: &OpcodeConfig, rng: &mut OpcodesRng) -> Str
     let ggs_b = getglobalstr.raw_inst(3);
     let ggs_a = getglobalstr.raw_inst(2);
     out.push_str(&getglobalstr.build(&format!(
-        "local k = {{CONSTS}}[{}+1]; local v = {{ENV}}[k]; if v == nil and getgenv then v = getgenv()[k] end; {{STK}}[{}] = v", 
+        "local k = {{CONSTS}}[{}+1]; local v; if chunk == {{BOOTCHUNK}} or {{BOOTSET}}[chunk] then v = {{ENV}}[k]; if v == nil and getgenv then v = getgenv()[k] end else v = {{VENV}}[k]; if v == nil then v = {{ENV}}[k]; if v == nil and getgenv then v = getgenv()[k] end end end; {{STK}}[{}] = v", 
         ggs_b, ggs_a
     )));
 

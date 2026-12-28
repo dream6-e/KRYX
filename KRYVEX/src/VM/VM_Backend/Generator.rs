@@ -1090,6 +1090,9 @@ fn rewrite_chunk(
         if builtin_rewrite.contains_key(&idx) {
             continue;
         }
+        if bytes.as_slice() == "setfenv".as_bytes() || bytes.as_slice() == "getfenv".as_bytes() {
+            continue;
+        }
         let used_by_global = raw_insts
             .iter()
             .any(|(op, _a, b, _c)| global_ops.contains(op) && *b as usize == idx);
