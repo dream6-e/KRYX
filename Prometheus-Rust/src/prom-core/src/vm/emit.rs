@@ -128,7 +128,7 @@ pub fn run(
         .unwrap_or_else(|| "?".to_string());
     let runtime_source = runtime::build(&layout, version, &chunk, ast.host_wrapper, &weights)
         .replacen("__PROTOTYPES__", &initializer, 1);
-    let source = format!("{}{}", data::rebuild(&layout), runtime_source);
+    let source = format!("{}{}", data::rebuild(&layout, version), runtime_source);
     let bytes = source.as_bytes().to_vec();
     let src = ast.source_internal("VM", bytes.clone());
     let first_runtime_sym = ast.syms.len();

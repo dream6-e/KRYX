@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::lex::escape;
+use crate::lex::{escape, LuaVersion};
 use crate::num;
 use crate::rng::Rng;
 
@@ -163,8 +163,21 @@ local function rebuild(shards, count, root)
 end
 "#;
 
-pub fn rebuild(layout: &Layout) -> String {
-    REBUILD_TEMPLATE
+pub fn rebuild(layout: &Layout, version: LuaVersion) -> String {
+    // LuaU: 文本先一次性转 buffer, 逐字节读走 buffer.readu8; Lua51 模板不变。
+    let owned;
+    let template: &str = if version == LuaVersion::LuaU {
+        owned = REBUILD_TEMPLATE
+            .replace(
+                "local text = P[__CODE__]",
+                "local text = P[__CODE__]\n    local textbuf = buffer.fromstring(text)",
+            )
+            .replace("BYT[string.byte(text, pos)]", "BYT[buffer.readu8(textbuf, pos - 1)]");
+        &owned
+    } else {
+        REBUILD_TEMPLATE
+    };
+    template
         .replace("__ALPHA__", &crate::lex::escape(layout.alpha.as_bytes()))
         .replace("__META__", &layout.fields.meta.to_string())
         .replace("__BOOT_KEY__", &BOOT_KEY.to_string())

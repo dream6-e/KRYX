@@ -135,7 +135,7 @@ impl<'a> Service<'a> {
         out
     }
 
-    fn gen_code(&mut self) -> String {
+    fn gen_code(&mut self, luau: bool) -> String {
         let mut lines = vec![
             "local floor = math.floor",
             "local char = string.char",
@@ -147,7 +147,7 @@ impl<'a> Service<'a> {
         let mut code = String::from("do\n");
         code.push_str(&lines.join("\n"));
         code.push('\n');
-        code.push_str(DECRYPT_TEMPLATE);
+        code.push_str(if luau { DECRYPT_TEMPLATE_LUAU } else { DECRYPT_TEMPLATE });
         code.replace("MUL45", &crate::num::tostring_num(self.param_mul_45 as f64))
             .replace("ADD45", &crate::num::tostring_num(self.param_add_45 as f64))
             .replace("MUL8", &crate::num::tostring_num(self.param_mul_8 as f64))
@@ -201,6 +201,48 @@ function DECRYPT(str, seed)
 			out[i] = chars[prevVal + 1];
 		end
 		realStringsLocal[seed] = table.concat(out);
+	end
+	return seed;
+end
+end
+"#;
+
+const DECRYPT_TEMPLATE_LUAU: &str = r#"local realStrings = {};
+STRINGS = setmetatable({}, {
+	__index = realStrings;
+	__metatable = nil;
+});
+function DECRYPT(str, seed)
+	local realStringsLocal = realStrings;
+	if(realStringsLocal[seed]) then return seed; else
+		local pv = {};
+		state_45 = seed % 35184372088832
+		state_8 = seed % 255 + 2
+		local len = #str;
+		local src = buffer.fromstring(str);
+		local dst = buffer.create(len);
+		local prevVal = SECRET8;
+		for i=1, len, 1 do
+			if #pv == 0 then
+				state_45 = (state_45 * MUL45 + ADD45) % 35184372088832
+				repeat
+					state_8 = state_8 * MUL8 % 257
+				until state_8 ~= 1
+				local r = state_8 % 32
+				local shift = 13 - (state_8 - r) / 32
+				local n = floor(state_45 / 2 ^ shift) % 4294967296 / 2 ^ r
+				local rnd = floor(n % 1 * 4294967296) + floor(n)
+				local low_16 = rnd % 65536
+				local high_16 = (rnd - low_16) / 65536
+				pv = { low_16 % 256, (low_16 - low_16 % 256) / 256, high_16 % 256, (high_16 - high_16 % 256) / 256 }
+			end
+			local pvlen = #pv;
+			local rv = pv[pvlen];
+			pv[pvlen] = nil;
+			prevVal = (buffer.readu8(src, i - 1) + rv + prevVal) % 256
+			buffer.writeu8(dst, i - 1, prevVal);
+		end
+		realStringsLocal[seed] = buffer.tostring(dst);
 	end
 	return seed;
 end
@@ -298,7 +340,7 @@ impl Step for EncryptStrings {
         let decrypt_sym = ast.sym("_decrypt");
         let strings_sym = ast.sym("_strings");
         let mut service = Service::new(&mut *ctx.rng);
-        let code = service.gen_code();
+        let code = service.gen_code(ctx.cfg.lua_version == LuaVersion::LuaU);
 
         let src = ast.source_internal("EncryptStrings.Decryptor", code.clone().into_bytes());
         let saved = ast.root;
