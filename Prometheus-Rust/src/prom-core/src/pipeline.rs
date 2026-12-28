@@ -654,6 +654,7 @@ impl Pipeline {
         }
 
         self.info("Renaming Variables ...");
+        localize_nils(&mut ast);
         bind::analyze(&mut ast)?;
         let unparser_probe = Unparser::new(
             self.cfg.lua_version,
@@ -745,5 +746,245 @@ impl Pipeline {
             ));
         }
         Ok((out.into_bytes(), map))
+    }
+}
+
+/// Replace literal `nil` loads with a per-scope local: each block whose own
+/// statements mention nil gets `local <letter> = nil` at its head (letter is
+/// always a single character, chosen deterministically to avoid globals and
+/// single-letter declarations already in the block), and own-level nils in
+/// that block become references to it. Nested blocks get their own local.
+/// Marked keep_name + nil_local so renaming never lengthens the name and no
+/// other local in an affected scope reuses the letter.
+fn localize_nils(ast: &mut Ast) {
+    use std::collections::HashSet;
+    // The in-process AST is a DAG: earlier steps share nodes between scopes.
+    // A Nil node mounted under two blocks can only be replaced in place once;
+    // shared nils therefore reference one chunk-level local (declared at the
+    // chunk head at the end), which is accessible from every scope.
+    let mut counts: std::collections::HashMap<crate::ast::NodeId, usize> =
+        std::collections::HashMap::new();
+    {
+        let mut stack = vec![ast.root];
+        let mut guard = 0usize;
+        while let Some(n) = stack.pop() {
+            guard += 1;
+            if guard > 5_000_000 {
+                break;
+            }
+            *counts.entry(n).or_insert(0) += 1;
+            let mut ch = Vec::new();
+            ast.children(n, &mut ch);
+            stack.extend(ch);
+        }
+    }
+    let shared_nils: HashSet<crate::ast::NodeId> = counts
+        .iter()
+        .filter(|(&id, &c)| c > 1 && matches!(ast.kind(id), Kind::Nil))
+        .map(|(&id, _)| id)
+        .collect();
+    let top_block = match ast.kind(ast.root).clone() {
+        Kind::Top { body } => body,
+        _ => ast.root,
+    };
+    let mut chunk_sym: Option<crate::ast::SymId> = None;
+    let mut globals: HashSet<String> = HashSet::new();
+    for n in ast.collect(ast.root) {
+        match &ast.node(n).kind {
+            Kind::Global { name } | Kind::AssignGlobal { name } => {
+                globals.insert(name.clone());
+            }
+            _ => {}
+        }
+    }
+
+    fn push_if_single(ast: &Ast, s: crate::ast::SymId, banned: &mut HashSet<String>) {
+        let name = ast.sym_name(s);
+        if name.len() == 1 {
+            banned.insert(name.to_string());
+        }
+    }
+
+    fn collect_decl_names(ast: &Ast, stmts: &[crate::ast::NodeId], banned: &mut HashSet<String>) {
+        for &stmt in stmts {
+            match ast.kind(stmt) {
+                Kind::LocalDecl { syms, .. } => {
+                    for &s in syms {
+                        push_if_single(ast, s, banned);
+                    }
+                }
+                Kind::LocalFuncDecl { sym, .. } => push_if_single(ast, *sym, banned),
+                Kind::For { sym, .. } => push_if_single(ast, *sym, banned),
+                Kind::ForIn { syms, .. } => {
+                    for &s in syms {
+                        push_if_single(ast, s, banned);
+                    }
+                }
+                Kind::Class { sym: Some(s), .. } => push_if_single(ast, *s, banned),
+                _ => {}
+            }
+        }
+    }
+
+    fn pick_letter(banned: &HashSet<String>) -> String {
+        const PREF: &[char] = &[
+            'q', 'x', 'z', 'j', 'v', 'k', 'w', 'y', 'p', 'u', 'o', 'i', 's', 'd', 'f', 'g', 'h',
+            'n', 'm', 'b', 'c', 'r', 't', 'e', 'a', 'l', 'Q', 'X', 'Z', 'J', 'V', 'K', 'W', 'Y',
+            'P', 'U', 'O', 'I', 'S', 'D', 'F', 'G', 'H', 'N', 'M', 'B', 'C', 'R', 'T', 'E', 'A',
+            'L',
+        ];
+        for c in PREF {
+            let s = c.to_string();
+            if !banned.contains(&s) {
+                return s;
+            }
+        }
+        "q".to_string()
+    }
+
+    fn replace_own_nils(
+        ast: &mut Ast,
+        node: crate::ast::NodeId,
+        block: crate::ast::NodeId,
+        globals: &HashSet<String>,
+        nil_sym: &mut Option<crate::ast::SymId>,
+        shared_nils: &HashSet<crate::ast::NodeId>,
+        top_block: crate::ast::NodeId,
+        chunk_sym: &mut Option<crate::ast::SymId>,
+    ) {
+        match ast.kind(node).clone() {
+            Kind::Nil if shared_nils.contains(&node) => {
+                if chunk_sym.is_none() {
+                    let mut banned = globals.clone();
+                    if let Kind::Block { stmts } = ast.kind(top_block).clone() {
+                        collect_decl_names(ast, &stmts, &mut banned);
+                    }
+                    let letter = pick_letter(&banned);
+                    let sym = ast.fresh_sym();
+                    ast.syms[sym as usize].name = letter;
+                    ast.syms[sym as usize].keep_name = true;
+                    ast.syms[sym as usize].nil_local = true;
+                    *chunk_sym = Some(sym);
+                }
+                let s = chunk_sym.unwrap();
+                *ast.kind_mut(node) = Kind::Var { sym: s };
+            }
+            Kind::Nil => {
+                if nil_sym.is_none() {
+                    let mut banned = globals.clone();
+                    if let Kind::Block { stmts } = ast.kind(block).clone() {
+                        collect_decl_names(ast, &stmts, &mut banned);
+                    }
+                    let letter = pick_letter(&banned);
+                    let sym = ast.fresh_sym();
+                    ast.syms[sym as usize].name = letter;
+                    ast.syms[sym as usize].keep_name = true;
+                    ast.syms[sym as usize].nil_local = true;
+                    *nil_sym = Some(sym);
+                }
+                let s = nil_sym.unwrap();
+                *ast.kind_mut(node) = Kind::Var { sym: s };
+            }
+            Kind::Block { .. } => {}
+            _ => {
+                let mut ch = Vec::new();
+                ast.children(node, &mut ch);
+                for c in ch {
+                    replace_own_nils(
+                        ast,
+                        c,
+                        block,
+                        globals,
+                        nil_sym,
+                        shared_nils,
+                        top_block,
+                        chunk_sym,
+                    );
+                }
+            }
+        }
+    }
+
+    fn process_block(
+        ast: &mut Ast,
+        block: crate::ast::NodeId,
+        globals: &HashSet<String>,
+        shared_nils: &HashSet<crate::ast::NodeId>,
+        top_block: crate::ast::NodeId,
+        chunk_sym: &mut Option<crate::ast::SymId>,
+    ) {
+        let stmts: Vec<crate::ast::NodeId> = match ast.kind(block).clone() {
+            Kind::Block { stmts } => stmts,
+            _ => return,
+        };
+        for &s in &stmts {
+            process_nested(ast, s, globals, shared_nils, top_block, chunk_sym);
+        }
+        let mut nil_sym: Option<crate::ast::SymId> = None;
+        for &s in &stmts {
+            replace_own_nils(
+                ast,
+                s,
+                block,
+                globals,
+                &mut nil_sym,
+                shared_nils,
+                top_block,
+                chunk_sym,
+            );
+        }
+        if let Some(sym) = nil_sym {
+            let nil_node = ast.nil();
+            let decl = ast.add(Kind::LocalDecl {
+                syms: vec![sym],
+                exprs: vec![nil_node],
+                ids: Vec::new(),
+            });
+            if let Kind::Block { stmts } = &mut ast.node_mut(block).kind {
+                stmts.insert(0, decl);
+            }
+        }
+    }
+
+    fn process_nested(
+        ast: &mut Ast,
+        node: crate::ast::NodeId,
+        globals: &HashSet<String>,
+        shared_nils: &HashSet<crate::ast::NodeId>,
+        top_block: crate::ast::NodeId,
+        chunk_sym: &mut Option<crate::ast::SymId>,
+    ) {
+        match ast.kind(node).clone() {
+            Kind::Block { .. } => {
+                process_block(ast, node, globals, shared_nils, top_block, chunk_sym)
+            }
+            _ => {
+                let mut ch = Vec::new();
+                ast.children(node, &mut ch);
+                for c in ch {
+                    process_nested(ast, c, globals, shared_nils, top_block, chunk_sym);
+                }
+            }
+        }
+    }
+
+    process_nested(
+        ast,
+        ast.root,
+        &globals,
+        &shared_nils,
+        top_block,
+        &mut chunk_sym,
+    );
+    if let Some(sym) = chunk_sym {
+        let nil_node = ast.nil();
+        let decl = ast.add(Kind::LocalDecl {
+            syms: vec![sym],
+            exprs: vec![nil_node],
+            ids: Vec::new(),
+        });
+        if let Kind::Block { stmts } = &mut ast.node_mut(top_block).kind {
+            stmts.insert(0, decl);
+        }
     }
 }

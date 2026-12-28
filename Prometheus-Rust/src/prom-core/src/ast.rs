@@ -394,6 +394,9 @@ pub struct Sym {
     pub decl: Option<NodeId>,
     pub name_span: Option<Span>,
     pub keep_name: bool,
+    // per-scope `local <letter> = nil` introduced by localize_nils: the name
+    // must stay a single letter through renaming and sanitizing
+    pub nil_local: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -504,6 +507,7 @@ impl Ast {
             decl: None,
             name_span: None,
             keep_name: false,
+            nil_local: false,
         });
         (self.syms.len() - 1) as SymId
     }

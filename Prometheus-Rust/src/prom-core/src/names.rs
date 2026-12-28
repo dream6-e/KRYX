@@ -358,12 +358,34 @@ fn rename_scope(
             }
         }
         let len = ast.scopes[scope as usize].variables.len();
+        // nil locals keep their single-letter name; reserve it up front so a
+        // regular local earlier in this scope cannot take the letter
+        for id in 1..=len {
+            if let Some(s) = ast.scopes[scope as usize].symbols[id - 1] {
+                if ast.syms[s as usize].nil_local {
+                    forbidden.insert(ast.scopes[scope as usize].variables[id - 1].clone());
+                }
+            }
+        }
         let mut index = 0usize;
         for id in 1..=len {
             let sym = ast.scopes[scope as usize].symbols[id - 1];
             if let Some(s) = sym {
                 if protected.contains(&s) || ast.syms[s as usize].keep_name {
-                    let name = ast.scopes[scope as usize].variables[id - 1].clone();
+                    let mut name = ast.scopes[scope as usize].variables[id - 1].clone();
+                    if ast.syms[s as usize].nil_local && forbidden.contains(&name) {
+                        // the letter would shadow an outer/global reference:
+                        // pick another single letter free in this scope
+                        for cand in ('a'..='z').chain('A'..='Z') {
+                            let cand = cand.to_string();
+                            if !forbidden.contains(&cand) {
+                                name = cand;
+                                break;
+                            }
+                        }
+                        ast.scopes[scope as usize].variables[id - 1] = name.clone();
+                        ast.syms[s as usize].name = name.clone();
+                    }
                     forbidden.insert(name);
                     continue;
                 }
@@ -431,10 +453,35 @@ fn sanitize_scope(ast: &mut Ast, scope: ScopeId, keywords: &[&str]) {
             }
         }
         let len = ast.scopes[scope as usize].variables.len();
+        for id in 1..=len {
+            if let Some(s) = ast.scopes[scope as usize].symbols[id - 1] {
+                if ast.syms[s as usize].nil_local {
+                    forbidden.insert(ast.scopes[scope as usize].variables[id - 1].clone());
+                }
+            }
+        }
         let mut attempts: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
         for id in 1..=len {
             let original = ast.scopes[scope as usize].variables[id - 1].clone();
+            if let Some(s) = ast.scopes[scope as usize].symbols[id - 1] {
+                if ast.syms[s as usize].nil_local {
+                    let mut name = original.clone();
+                    if forbidden.contains(&name) {
+                        for cand in ('a'..='z').chain('A'..='Z') {
+                            let cand = cand.to_string();
+                            if !forbidden.contains(&cand) {
+                                name = cand;
+                                break;
+                            }
+                        }
+                        ast.scopes[scope as usize].variables[id - 1] = name.clone();
+                        ast.syms[s as usize].name = name.clone();
+                    }
+                    forbidden.insert(name);
+                    continue;
+                }
+            }
             let mut base: String = original
                 .chars()
                 .map(|c| {
