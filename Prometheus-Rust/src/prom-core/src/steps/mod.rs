@@ -691,21 +691,62 @@ fn flatten_method_legacy(ast: &mut Ast, body: NodeId, rng: &mut crate::rng::Rng)
 //   local X = <rank of the first case>
 //   while X do X, a, b = S(X, a, b) end
 //   return H(R, 1, R.n)                   -- only when the body returns values
-// Fisher-Yates over a Park-Miller LCG, mirrored by the init block the artifact
-// emits, so the compiler and the artifact agree on the rank permutation while
-// the permutation itself never appears in the output.
-fn lcg_perm(n: usize, seed: i64) -> Vec<usize> {
-    let mut perm: Vec<usize> = (0..n).collect();
-    if n < 2 {
-        return perm;
+// The rank permutation and successor edges are rebuilt at load time by the
+// shared init helper (per-machine algorithm family and encoded store layout,
+// mirrored by init_perm), so neither appears in the output.
+fn prime_at_least(mut c: i64) -> i64 {
+    fn is_prime(v: i64) -> bool {
+        if v < 2 {
+            return false;
+        }
+        let mut d = 2i64;
+        while d * d <= v {
+            if v % d == 0 {
+                return false;
+            }
+            d += 1;
+        }
+        true
     }
-    let mut x = seed.rem_euclid(2_147_483_647).max(1);
-    let mut i = n - 1;
-    while i >= 1 {
-        x = (x * 48271) % 2_147_483_647;
-        let j = (x % (i as i64 + 1)) as usize;
-        perm.swap(i, j);
-        i -= 1;
+    while !is_prime(c) {
+        c += 1;
+    }
+    c
+}
+
+// Rank permutation for one machine, mirrored by the shared load-time helper
+// so compiler and artifact agree while the permutation never appears in the
+// output. mode 1: backward Fisher-Yates over a Lehmer LCG (seed, p1 =
+// multiplier, p2 = modulus); mode 2: forward Fisher-Yates; mode 3: keyed
+// permutation by order statistics of (p1*k+p2)%p3. Returns perm[c] = rank
+// (0-based) of case c.
+fn init_perm(n: usize, mode: i64, seed: i64, p1: i64, p2: i64, p3: i64) -> Vec<usize> {
+    let mut perm: Vec<usize> = (0..n).collect();
+    match mode {
+        1 => {
+            let mut x = seed.rem_euclid(p2).max(1);
+            let mut i = n;
+            while i >= 2 {
+                i -= 1;
+                x = (x * p1) % p2;
+                let j = (x % (i as i64 + 1)) as usize;
+                perm.swap(i, j);
+            }
+        }
+        2 => {
+            let mut x = seed.rem_euclid(p2).max(1);
+            for i in 0..n.saturating_sub(1) {
+                x = (x * p1) % p2;
+                let j = i + (x % ((n - i) as i64)) as usize;
+                perm.swap(i, j);
+            }
+        }
+        _ => {
+            let v: Vec<i64> = (0..n).map(|k| (p1 * k as i64 + p2) % p3).collect();
+            for k in 0..n {
+                perm[k] = (0..n).filter(|&j| v[j] < v[k]).count();
+            }
+        }
     }
     perm
 }
@@ -837,14 +878,30 @@ fn flatten_method(
     // The case bodies sit at shuffled ranks, and the successor of a rank lives
     // in `store`, which the artifact rebuilds at load time from a seed -- neither
     // the edge set nor the source order is written out anywhere.
+    // per-machine load-time init: algorithm family, its parameters, and the
+    // encoded store layout (stride/offset), all drawn per flattened function
+    const LEHMER_MULTS: [i64; 4] = [48271, 69621, 16807, 39373];
+    let mode: i64 = if n > 512 {
+        1 + rng.below(2) as i64
+    } else {
+        1 + rng.below(3) as i64
+    };
     let seed = rng.range(1, 2_147_483_646);
-    let perm = lcg_perm(n, seed);
+    let (p1, p2, p3): (i64, i64, i64) = if mode == 3 {
+        let prime = prime_at_least((n + 1 + rng.below(64)) as i64);
+        (rng.range(1, prime - 1), rng.range(0, prime - 1), prime)
+    } else {
+        (LEHMER_MULTS[rng.below(LEHMER_MULTS.len())], 2_147_483_647, 0)
+    };
+    let stride = 1 + rng.below(4) as i64;
+    let off = rng.range(0, 3);
+    let perm = init_perm(n, mode, seed, p1, p2, p3);
     let mut body_of_rank = vec![0usize; n];
     for k in 0..n {
         body_of_rank[perm[k]] = k;
     }
     let base = *slot;
-    *slot += n + 1;
+    *slot += stride as usize * (n + 1) + off as usize + 1;
 
     let xp = dispatcher_state_sym(ast);
     let xo = dispatcher_state_sym(ast);
@@ -896,11 +953,19 @@ fn flatten_method(
     let n_arg = ast.num(n.max(1) as f64);
     let seed_arg = ast.num(seed as f64);
     let base_arg = ast.num(base as f64);
+    let mode_arg = ast.num(mode as f64);
+    let p1_arg = ast.num(p1 as f64);
+    let p2_arg = ast.num(p2 as f64);
+    let p3_arg = ast.num(p3 as f64);
+    let stride_arg = ast.num(stride as f64);
+    let off_arg = ast.num(off as f64);
     let helper = ast.var(init_helper);
     let init_call = ast.add(Kind::PassSelfCallStmt {
         base: helper,
         name: init_method.to_string(),
-        args: vec![n_arg, seed_arg, base_arg],
+        args: vec![
+            n_arg, seed_arg, base_arg, mode_arg, p1_arg, p2_arg, p3_arg, stride_arg, off_arg,
+        ],
     });
     inits.push(init_call);
 
@@ -917,9 +982,20 @@ fn flatten_method(
         if terminal || idx + 1 >= n {
             args.push(ast.nil());
         } else {
-            // next rank from the table the artifact rebuilt at load time
+            // next rank from the table the artifact rebuilt at load time;
+            // the key is computed from X with this machine's stride/offset
+            let xv = ast.var(xp);
+            let stride_n = ast.num(stride as f64);
+            let prod = ast.add(Kind::Mul {
+                lhs: stride_n,
+                rhs: xv,
+            });
+            let base_off = ast.num((base + off as usize) as f64);
+            let key = ast.add(Kind::Add {
+                lhs: base_off,
+                rhs: prod,
+            });
             let st = ast.var(store);
-            let key = ast.num((base + r + 1) as f64);
             args.push(ast.index_bracket(st, key));
         }
         args.extend(param_vars.iter().copied());
@@ -1075,202 +1151,369 @@ fn random_init_method(rng: &mut Rng) -> String {
     format!("{first}{second}")
 }
 
-fn build_init_helper(ast: &mut Ast, store: SymId, sym: SymId, method_name: &str) -> NodeId {
-    let n_sym = ast.fresh_sym();
-    let seed_sym = ast.fresh_sym();
-    let base_sym = ast.fresh_sym();
-    let table_sym = ast.fresh_sym();
-    let it = ast.fresh_sym();
-    let jj = ast.fresh_sym();
-    let kk = ast.fresh_sym();
+fn hx_set_var(ast: &mut Ast, s: SymId, e: NodeId) -> NodeId {
+    let l = ast.add(Kind::AssignVar { sym: s });
+    ast.add(Kind::Assign { lhs: vec![l], rhs: vec![e] })
+}
 
+fn hx_decl(ast: &mut Ast, s: SymId, e: NodeId) -> NodeId {
+    ast.add(Kind::LocalDecl {
+        syms: vec![s],
+        exprs: vec![e],
+        ids: Vec::new(),
+    })
+}
+
+fn hx_index(ast: &mut Ast, base: SymId, idx: NodeId) -> NodeId {
+    let b = ast.var(base);
+    ast.add(Kind::Index {
+        base: b,
+        index: idx,
+        dot: false,
+    })
+}
+
+fn hx_set_index(ast: &mut Ast, base: SymId, idx: NodeId, val: NodeId) -> NodeId {
+    let b = ast.var(base);
+    let l = ast.add(Kind::AssignIndex {
+        base: b,
+        index: idx,
+        dot: false,
+    });
+    ast.add(Kind::Assign {
+        lhs: vec![l],
+        rhs: vec![val],
+    })
+}
+
+fn hx_for(
+    ast: &mut Ast,
+    s: SymId,
+    init: NodeId,
+    fin: NodeId,
+    inc: f64,
+    body: Vec<NodeId>,
+) -> NodeId {
+    let step = ast.num(inc);
+    let b = ast.block(body);
+    ast.add(Kind::For {
+        sym: s,
+        init,
+        fin,
+        inc: step,
+        body: b,
+        id: 0,
+    })
+}
+
+fn hx_add(ast: &mut Ast, a: NodeId, b: NodeId) -> NodeId {
+    ast.add(Kind::Add { lhs: a, rhs: b })
+}
+
+fn hx_sub(ast: &mut Ast, a: NodeId, b: NodeId) -> NodeId {
+    ast.add(Kind::Sub { lhs: a, rhs: b })
+}
+
+fn hx_mul(ast: &mut Ast, a: NodeId, b: NodeId) -> NodeId {
+    ast.add(Kind::Mul { lhs: a, rhs: b })
+}
+
+fn hx_mod(ast: &mut Ast, a: NodeId, b: NodeId) -> NodeId {
+    ast.add(Kind::Mod { lhs: a, rhs: b })
+}
+
+fn hx_lt(ast: &mut Ast, a: NodeId, b: NodeId) -> NodeId {
+    ast.add(Kind::Lt { lhs: a, rhs: b })
+}
+
+fn hx_eq(ast: &mut Ast, a: NodeId, b: NodeId) -> NodeId {
+    ast.add(Kind::Eq { lhs: a, rhs: b })
+}
+
+fn hx_sub_one(ast: &mut Ast, a: NodeId) -> NodeId {
+    let one = ast.num(1.0);
+    hx_sub(ast, a, one)
+}
+
+/// Shared load-time helper: rebuilds one machine's rank permutation and
+/// successor edges into the shared store. (c, S, F, k, mode, p1, p2, p3,
+/// stride, off): mode 1/2 = Fisher-Yates (backward/forward) over a Lehmer
+/// LCG with multiplier p1 modulo p2 seeded by F; mode 3 = keyed permutation
+/// by order statistics of (p1*i+p2)%p3. Edges are written at encoded keys
+/// k + stride*(rank+1) + off, matching the leaf tails' computed index.
+/// Every local below is declared exactly once: bind rejects a symbol with
+/// multiple declarations even across sibling scopes, so each branch gets
+/// its own x/i/j symbols.
+fn build_init_helper(ast: &mut Ast, store: SymId, sym: SymId, method_name: &str) -> NodeId {
+    let n_s = ast.fresh_sym();
+    let seed_s = ast.fresh_sym();
+    let base_s = ast.fresh_sym();
+    let mode_s = ast.fresh_sym();
+    let p1_s = ast.fresh_sym();
+    let p2_s = ast.fresh_sym();
+    let p3_s = ast.fresh_sym();
+    let stride_s = ast.fresh_sym();
+    let off_s = ast.fresh_sym();
+    let t_s = ast.fresh_sym();
+    let bx1_s = ast.fresh_sym();
+    let bi1_s = ast.fresh_sym();
+    let bj1_s = ast.fresh_sym();
+    let bx2_s = ast.fresh_sym();
+    let bi2_s = ast.fresh_sym();
+    let bj2_s = ast.fresh_sym();
+    let v_s = ast.fresh_sym();
+    let iv_s = ast.fresh_sym();
+    let irk_s = ast.fresh_sym();
+    let j2_s = ast.fresh_sym();
+    let r_s = ast.fresh_sym();
+    let kk_s = ast.fresh_sym();
+    let nk_s = ast.fresh_sym();
+
+    // local t = {[0]=0}  (identity defaults via `or` fallbacks, as before)
     let zero_key = ast.num(0.0);
     let zero_value = ast.num(0.0);
     let zero_entry = ast.add(Kind::KeyedEntry {
         key: zero_key,
         value: zero_value,
     });
-    let table = ast.add(Kind::Table {
+    let t_table = ast.add(Kind::Table {
         entries: vec![zero_entry],
     });
-    let table_decl = ast.add(Kind::LocalDecl {
-        syms: vec![table_sym],
-        exprs: vec![table],
-        ids: Vec::new(),
-    });
+    let t_decl = hx_decl(ast, t_s, t_table);
 
-    let seed_read = ast.var(seed_sym);
-    let c48271 = ast.num(48271.0);
-    let mul = ast.add(Kind::Mul {
-        lhs: seed_read,
-        rhs: c48271,
-    });
-    let modulus = ast.num(2_147_483_647.0);
-    let next_seed = ast.add(Kind::Mod {
-        lhs: mul,
-        rhs: modulus,
-    });
-    let seed_lhs = ast.add(Kind::AssignVar { sym: seed_sym });
-    let update_seed = ast.add(Kind::Assign {
-        lhs: vec![seed_lhs],
-        rhs: vec![next_seed],
-    });
+    // x = (x*p1)%p2, shared by both Fisher-Yates branches (per-branch x sym)
+    let make_update_x = |ast: &mut Ast, xs: SymId| {
+        let xv = ast.var(xs);
+        let p1v = ast.var(p1_s);
+        let mul = hx_mul(ast, xv, p1v);
+        let p2v = ast.var(p2_s);
+        let m = hx_mod(ast, mul, p2v);
+        hx_set_var(ast, xs, m)
+    };
+    // t[i],t[j] = t[j]or j, t[i]or i  (per-branch i/j syms)
+    let make_swap = |ast: &mut Ast, is: SymId, js: SymId| {
+        let lib = ast.var(t_s);
+        let lik = ast.var(is);
+        let li = ast.add(Kind::AssignIndex {
+            base: lib,
+            index: lik,
+            dot: false,
+        });
+        let ljb = ast.var(t_s);
+        let ljk = ast.var(js);
+        let lj = ast.add(Kind::AssignIndex {
+            base: ljb,
+            index: ljk,
+            dot: false,
+        });
+        let rjb = ast.var(t_s);
+        let rjk = ast.var(js);
+        let rj_idx = ast.add(Kind::Index {
+            base: rjb,
+            index: rjk,
+            dot: false,
+        });
+        let rjf = ast.var(js);
+        let rj_or = ast.add(Kind::Or {
+            lhs: rj_idx,
+            rhs: rjf,
+        });
+        let rib = ast.var(t_s);
+        let rik = ast.var(is);
+        let ri_idx = ast.add(Kind::Index {
+            base: rib,
+            index: rik,
+            dot: false,
+        });
+        let rif = ast.var(is);
+        let ri_or = ast.add(Kind::Or {
+            lhs: ri_idx,
+            rhs: rif,
+        });
+        ast.add(Kind::Assign {
+            lhs: vec![li, lj],
+            rhs: vec![rj_or, ri_or],
+        })
+    };
 
-    let i_for_bound = ast.var(it);
-    let bound_one = ast.num(1.0);
-    let bound = ast.add(Kind::Add {
-        lhs: i_for_bound,
-        rhs: bound_one,
-    });
-    let seed_for_j = ast.var(seed_sym);
-    let j_value = ast.add(Kind::Mod {
-        lhs: seed_for_j,
-        rhs: bound,
-    });
-    let set_j = ast.add(Kind::LocalDecl {
-        syms: vec![jj],
-        exprs: vec![j_value],
-        ids: Vec::new(),
-    });
-
-    let lhs_i_base = ast.var(table_sym);
-    let lhs_i_key = ast.var(it);
-    let lhs_i = ast.add(Kind::AssignIndex {
-        base: lhs_i_base,
-        index: lhs_i_key,
-        dot: false,
-    });
-    let lhs_j_base = ast.var(table_sym);
-    let lhs_j_key = ast.var(jj);
-    let lhs_j = ast.add(Kind::AssignIndex {
-        base: lhs_j_base,
-        index: lhs_j_key,
-        dot: false,
-    });
-
-    let rhs_j_base = ast.var(table_sym);
-    let rhs_j_key = ast.var(jj);
-    let rhs_j_index = ast.add(Kind::Index {
-        base: rhs_j_base,
-        index: rhs_j_key,
-        dot: false,
-    });
-    let rhs_j_fallback = ast.var(jj);
-    let rhs_j = ast.add(Kind::Or {
-        lhs: rhs_j_index,
-        rhs: rhs_j_fallback,
-    });
-    let rhs_i_base = ast.var(table_sym);
-    let rhs_i_key = ast.var(it);
-    let rhs_i_index = ast.add(Kind::Index {
-        base: rhs_i_base,
-        index: rhs_i_key,
-        dot: false,
-    });
-    let rhs_i_fallback = ast.var(it);
-    let rhs_i = ast.add(Kind::Or {
-        lhs: rhs_i_index,
-        rhs: rhs_i_fallback,
-    });
-    let swap = ast.add(Kind::Assign {
-        lhs: vec![lhs_i, lhs_j],
-        rhs: vec![rhs_j, rhs_i],
-    });
-
-    let loop_body = ast.block(vec![update_seed, set_j, swap]);
-    let n_for_start = ast.var(n_sym);
-    let n_minus_one = ast.num(1.0);
-    let start = ast.add(Kind::Sub {
-        lhs: n_for_start,
-        rhs: n_minus_one,
-    });
-    let finish = ast.num(1.0);
-    let step = ast.num(-1.0);
-    let init_loop = ast.add(Kind::For {
-        sym: it,
-        init: start,
-        fin: finish,
-        inc: step,
-        body: loop_body,
+    // mode 1: backward Fisher-Yates
+    let seed_read1 = ast.var(seed_s);
+    let x_decl1 = hx_decl(ast, bx1_s, seed_read1);
+    let upd1 = make_update_x(ast, bx1_s);
+    let x_for_j = ast.var(bx1_s);
+    let i_for_j = ast.var(bi1_s);
+    let one_a = ast.num(1.0);
+    let j_bound = hx_add(ast, i_for_j, one_a);
+    let j_val1 = hx_mod(ast, x_for_j, j_bound);
+    let j_decl1 = hx_decl(ast, bj1_s, j_val1);
+    let swap1 = make_swap(ast, bi1_s, bj1_s);
+    let loop1_body = ast.block(vec![upd1, j_decl1, swap1]);
+    let n_for_start = ast.var(n_s);
+    let start1 = hx_sub_one(ast, n_for_start);
+    let fin1 = ast.num(1.0);
+    let inc1 = ast.num(-1.0);
+    let loop1 = ast.add(Kind::For {
+        sym: bi1_s,
+        init: start1,
+        fin: fin1,
+        inc: inc1,
+        body: loop1_body,
         id: 0,
     });
+    let branch1 = ast.block(vec![x_decl1, loop1]);
 
-    let edge_key_base = ast.var(table_sym);
-    let edge_key_index = ast.var(kk);
-    let edge_key_rank = ast.add(Kind::Index {
-        base: edge_key_base,
-        index: edge_key_index,
-        dot: false,
+    // mode 2: forward Fisher-Yates
+    let seed_read2 = ast.var(seed_s);
+    let x_decl2 = hx_decl(ast, bx2_s, seed_read2);
+    let upd2 = make_update_x(ast, bx2_s);
+    let n_for_range = ast.var(n_s);
+    let i_for_range = ast.var(bi2_s);
+    let range_span = hx_sub(ast, n_for_range, i_for_range);
+    let x_for_mod = ast.var(bx2_s);
+    let mod_val = hx_mod(ast, x_for_mod, range_span);
+    let i_for_j2 = ast.var(bi2_s);
+    let j_val2 = hx_add(ast, i_for_j2, mod_val);
+    let j_decl2 = hx_decl(ast, bj2_s, j_val2);
+    let swap2 = make_swap(ast, bi2_s, bj2_s);
+    let loop2_body = ast.block(vec![upd2, j_decl2, swap2]);
+    let init2 = ast.num(0.0);
+    let n_for_fin = ast.var(n_s);
+    let two = ast.num(2.0);
+    let fin2 = hx_sub(ast, n_for_fin, two);
+    let inc2 = ast.num(1.0);
+    let loop2 = ast.add(Kind::For {
+        sym: bi2_s,
+        init: init2,
+        fin: fin2,
+        inc: inc2,
+        body: loop2_body,
+        id: 0,
     });
-    let edge_key_one = ast.num(1.0);
-    let edge_key_plus_one = ast.add(Kind::Add {
-        lhs: edge_key_rank,
-        rhs: edge_key_one,
+    let branch2 = ast.block(vec![x_decl2, loop2]);
+
+    // mode 3: keyed permutation by counting (p1*i+p2)%p3 order statistics
+    let v_table = ast.add(Kind::Table {
+        entries: Vec::new(),
     });
-    let edge_base = ast.var(base_sym);
-    let edge_key = ast.add(Kind::Add {
-        lhs: edge_key_plus_one,
-        rhs: edge_base,
+    let v_decl = hx_decl(ast, v_s, v_table);
+    let p1_i2 = ast.var(p1_s);
+    let i2_a = ast.var(iv_s);
+    let prod = hx_mul(ast, p1_i2, i2_a);
+    let p2v = ast.var(p2_s);
+    let keyed = hx_add(ast, prod, p2v);
+    let p3v = ast.var(p3_s);
+    let v_val = hx_mod(ast, keyed, p3v);
+    let i2_for_set = ast.var(iv_s);
+    let v_set = hx_set_index(ast, v_s, i2_for_set, v_val);
+    let v_init = ast.num(0.0);
+    let n_for_vfin = ast.var(n_s);
+    let v_fin = hx_sub_one(ast, n_for_vfin);
+    let v_loop = hx_for(ast, iv_s, v_init, v_fin, 1.0, vec![v_set]);
+    let r_zero = ast.num(0.0);
+    let r_decl = hx_decl(ast, r_s, r_zero);
+    let j2_for_index = ast.var(j2_s);
+    let v_j = hx_index(ast, v_s, j2_for_index);
+    let i2_for_index = ast.var(irk_s);
+    let v_i2 = hx_index(ast, v_s, i2_for_index);
+    let cmp = hx_lt(ast, v_j, v_i2);
+    let r_cur = ast.var(r_s);
+    let r_one = ast.num(1.0);
+    let r_next = hx_add(ast, r_cur, r_one);
+    let r_inc = hx_set_var(ast, r_s, r_next);
+    let if_body = ast.block(vec![r_inc]);
+    let if_node = ast.add(Kind::If {
+        cond: cmp,
+        body: if_body,
+        elseifs: Vec::new(),
+        elsebody: None,
     });
-    let edge_store = ast.var(store);
-    let edge_lhs = ast.add(Kind::AssignIndex {
-        base: edge_store,
-        index: edge_key,
-        dot: false,
+    let inner_init = ast.num(0.0);
+    let n_for_inner = ast.var(n_s);
+    let inner_fin = hx_sub_one(ast, n_for_inner);
+    let inner_loop = hx_for(ast, j2_s, inner_init, inner_fin, 1.0, vec![if_node]);
+    let i2_for_tset = ast.var(irk_s);
+    let r_for_tset = ast.var(r_s);
+    let t_set = hx_set_index(ast, t_s, i2_for_tset, r_for_tset);
+    let rk_init = ast.num(0.0);
+    let n_for_rkfin = ast.var(n_s);
+    let rk_fin = hx_sub_one(ast, n_for_rkfin);
+    let rk_loop = hx_for(ast, irk_s, rk_init, rk_fin, 1.0, vec![r_decl, inner_loop, t_set]);
+    let branch3 = ast.block(vec![v_decl, v_loop, rk_loop]);
+
+    let mode_read1 = ast.var(mode_s);
+    let one_mode = ast.num(1.0);
+    let cond1 = hx_eq(ast, mode_read1, one_mode);
+    let mode_read2 = ast.var(mode_s);
+    let two_mode = ast.num(2.0);
+    let cond2 = hx_eq(ast, mode_read2, two_mode);
+    let mode_if = ast.add(Kind::If {
+        cond: cond1,
+        body: branch1,
+        elseifs: vec![crate::ast::ElseIfStmt {
+            cond: cond2,
+            body: branch2,
+        }],
+        elsebody: Some(branch3),
     });
 
-    let next_i = ast.var(kk);
+    // materialize identity defaults the sparse swaps never wrote (the
+    // forward shuffle may leave the last slot untouched)
+    let nk_for_read = ast.var(nk_s);
+    let tk_existing = hx_index(ast, t_s, nk_for_read);
+    let nk_for_default = ast.var(nk_s);
+    let tk_or = ast.add(Kind::Or {
+        lhs: tk_existing,
+        rhs: nk_for_default,
+    });
+    let nk_for_set = ast.var(nk_s);
+    let t_norm = hx_set_index(ast, t_s, nk_for_set, tk_or);
+    let norm_init = ast.num(0.0);
+    let n_for_normfin = ast.var(n_s);
+    let norm_fin = hx_sub_one(ast, n_for_normfin);
+    let norm_loop = hx_for(ast, nk_s, norm_init, norm_fin, 1.0, vec![t_norm]);
+
+    // store[base + stride*(t[kk]+1) + off] = t[(kk+1)%S]+1
+    let kk_for_t = ast.var(kk_s);
+    let tk_rank = hx_index(ast, t_s, kk_for_t);
+    let tk_one = ast.num(1.0);
+    let tk_plus = hx_add(ast, tk_rank, tk_one);
+    let stride_v = ast.var(stride_s);
+    let prod2 = hx_mul(ast, stride_v, tk_plus);
+    let base_v = ast.var(base_s);
+    let key_part = hx_add(ast, base_v, prod2);
+    let off_v = ast.var(off_s);
+    let edge_key = hx_add(ast, key_part, off_v);
+    let kk_for_wrap = ast.var(kk_s);
+    let kk_one = ast.num(1.0);
+    let kk_plus = hx_add(ast, kk_for_wrap, kk_one);
+    let n_for_wrap = ast.var(n_s);
+    let wrap = hx_mod(ast, kk_plus, n_for_wrap);
+    let next_rank = hx_index(ast, t_s, wrap);
     let next_one = ast.num(1.0);
-    let next_position = ast.add(Kind::Add {
-        lhs: next_i,
-        rhs: next_one,
-    });
-    let n_for_wrap = ast.var(n_sym);
-    let next_wrap = ast.add(Kind::Mod {
-        lhs: next_position,
-        rhs: n_for_wrap,
-    });
-    let next_rank_base = ast.var(table_sym);
-    let next_rank = ast.add(Kind::Index {
-        base: next_rank_base,
-        index: next_wrap,
-        dot: false,
-    });
-    let next_value_one = ast.num(1.0);
-    let edge_value = ast.add(Kind::Add {
-        lhs: next_rank,
-        rhs: next_value_one,
-    });
-    let write_edge = ast.add(Kind::Assign {
-        lhs: vec![edge_lhs],
-        rhs: vec![edge_value],
-    });
-    let edge_body = ast.block(vec![write_edge]);
-    let edge_start = ast.num(0.0);
-    let edge_n = ast.var(n_sym);
-    let edge_end_one = ast.num(1.0);
-    let edge_end = ast.add(Kind::Sub {
-        lhs: edge_n,
-        rhs: edge_end_one,
-    });
-    let edge_step = ast.num(1.0);
-    let edge_loop = ast.add(Kind::For {
-        sym: kk,
-        init: edge_start,
-        fin: edge_end,
-        inc: edge_step,
-        body: edge_body,
-        id: 0,
-    });
+    let edge_value = hx_add(ast, next_rank, next_one);
+    let write_edge = hx_set_index(ast, store, edge_key, edge_value);
+    let edge_init = ast.num(0.0);
+    let n_for_edgefin = ast.var(n_s);
+    let edge_fin = hx_sub_one(ast, n_for_edgefin);
+    let edge_loop = hx_for(ast, kk_s, edge_init, edge_fin, 1.0, vec![write_edge]);
 
-    let body = ast.block(vec![table_decl, init_loop, edge_loop]);
-    let self_sym = ast.fresh_sym();
-    let self_arg = ast.var(self_sym);
-    let n_arg = ast.var(n_sym);
-    let seed_arg = ast.var(seed_sym);
-    let base_arg = ast.var(base_sym);
+    let body = ast.block(vec![t_decl, mode_if, norm_loop, edge_loop]);
+    let self_s = ast.fresh_sym();
+    let self_arg = ast.var(self_s);
+    let n_arg = ast.var(n_s);
+    let seed_arg = ast.var(seed_s);
+    let base_arg = ast.var(base_s);
+    let mode_arg = ast.var(mode_s);
+    let p1_arg = ast.var(p1_s);
+    let p2_arg = ast.var(p2_s);
+    let p3_arg = ast.var(p3_s);
+    let stride_arg = ast.var(stride_s);
+    let off_arg = ast.var(off_s);
     let method = ast.add(Kind::FuncLit {
-        args: vec![self_arg, n_arg, seed_arg, base_arg],
+        args: vec![
+            self_arg, n_arg, seed_arg, base_arg, mode_arg, p1_arg, p2_arg, p3_arg, stride_arg,
+            off_arg,
+        ],
         body,
     });
     let method_key = ast.str_expr(method_name);
