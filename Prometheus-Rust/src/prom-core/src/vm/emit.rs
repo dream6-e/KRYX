@@ -1,6 +1,6 @@
 // emit scattered data, startup reconstruction, and a generated interpreter.
 
-use crate::ast::{Ast, Kind, NodeId, SymId};
+use crate::ast::{Ast, Kind, NodeId};
 use crate::lex::LuaVersion;
 use crate::parse::Parser;
 use crate::rng::Rng;
@@ -28,7 +28,7 @@ fn stmts_of(ast: &Ast, id: NodeId) -> Result<Vec<NodeId>, Error> {
 }
 
 // The binary-search dispatcher and its bad-op path share this local state.
-fn keep_dispatch_state_name(ast: &mut Ast, first_runtime_sym: usize) -> Result<SymId, Error> {
+fn keep_dispatch_state_name(ast: &mut Ast, first_runtime_sym: usize) -> Result<(), Error> {
     let mut state = None;
     for (id, sym) in ast.syms.iter().enumerate().skip(first_runtime_sym) {
         if sym.name == "opcode" {
@@ -44,112 +44,6 @@ fn keep_dispatch_state_name(ast: &mut Ast, first_runtime_sym: usize) -> Result<S
     let symbol = &mut ast.syms[state as usize];
     symbol.name = "_".into();
     symbol.keep_name = true;
-    Ok(state)
-}
-
-// Replace the literal threshold on every `opcode <= split` comparison in the
-// dispatch tree with `d(t[split])`, where `t` is a per-build mask table
-// (split -> affine-masked id, parameters from the layout) and `d` inverts
-// the mask: `local function d(v) return ((v - B) % M) * INV % M end`.
-// Both names are keep_name so the emitted code reads literally
-// `if _ <= d(t[538983]) then`. Leaf `== id` tests stay as they are.
-fn install_opcode_mask(
-    ast: &mut Ast,
-    top: NodeId,
-    opcode_sym: SymId,
-    layout: &Layout,
-) -> Result<(), Error> {
-    let mut loop_body = None;
-    for n in ast.collect(top) {
-        if let Kind::LocalFuncDecl { sym, body, .. } = &ast.node(n).kind {
-            if ast.sym_name(*sym) == "loop" {
-                if loop_body.replace(*body).is_some() {
-                    return Err(Error::General("vm: multiple loop functions".into()));
-                }
-            }
-        }
-    }
-    let loop_body = loop_body.ok_or_else(|| Error::General("vm: no loop function".into()))?;
-    // (node, lhs, split id) for every threshold comparison in the tree
-    let mut splits: Vec<(NodeId, NodeId, i64)> = Vec::new();
-    for n in ast.collect(loop_body) {
-        if let Kind::Le { lhs, rhs } = &ast.node(n).kind {
-            let (l, r) = (*lhs, *rhs);
-            let is_opcode = matches!(ast.kind(l), Kind::Var { sym } if *sym == opcode_sym);
-            if is_opcode {
-                if let Kind::Number {
-                    value: crate::ast::Num::F(v),
-                } = ast.kind(r)
-                {
-                    splits.push((n, l, *v as i64));
-                }
-            }
-        }
-    }
-    if splits.is_empty() {
-        return Ok(());
-    }
-    let mut ids: Vec<i64> = splits.iter().map(|&(_, _, s)| s).collect();
-    ids.sort_unstable();
-    ids.dedup();
-
-    let t_sym = ast.fresh_sym();
-    ast.syms[t_sym as usize].name = "t".into();
-    ast.syms[t_sym as usize].keep_name = true;
-    let d_sym = ast.fresh_sym();
-    ast.syms[d_sym as usize].name = "d".into();
-    ast.syms[d_sym as usize].keep_name = true;
-    let v_sym = ast.fresh_sym();
-    ast.syms[v_sym as usize].name = "v".into();
-
-    let mut entries = Vec::new();
-    for id in &ids {
-        let key = ast.int(*id);
-        let value = ast.int(layout.mask_enc(*id));
-        entries.push(ast.add(Kind::KeyedEntry { key, value }));
-    }
-    let table = ast.add(Kind::Table { entries });
-    let t_decl = ast.add(Kind::LocalDecl {
-        syms: vec![t_sym],
-        exprs: vec![table],
-        ids: Vec::new(),
-    });
-
-    let modulus = layout.line_base;
-    let v_node = ast.var(v_sym);
-    let b_node = ast.int(layout.mask_add);
-    let sub = ast.add(Kind::Sub { lhs: v_node, rhs: b_node });
-    let mod_node = ast.int(modulus);
-    let m1 = ast.add(Kind::Mod { lhs: sub, rhs: mod_node });
-    let inv_node = ast.int(layout.mask_inv);
-    let mul = ast.add(Kind::Mul { lhs: m1, rhs: inv_node });
-    let mod_node2 = ast.int(modulus);
-    let expr = ast.add(Kind::Mod { lhs: mul, rhs: mod_node2 });
-    let ret = ast.add(Kind::Return { args: vec![expr] });
-    let fn_body = ast.block(vec![ret]);
-    let v_arg = ast.var(v_sym);
-    let d_decl = ast.add(Kind::LocalFuncDecl {
-        sym: d_sym,
-        args: vec![v_arg],
-        body: fn_body,
-    });
-
-    match &mut ast.node_mut(loop_body).kind {
-        Kind::Block { stmts } => {
-            stmts.insert(0, d_decl);
-            stmts.insert(0, t_decl);
-        }
-        _ => return Err(Error::General("vm: loop body is not a block".into())),
-    }
-
-    for (le_node, lhs, split) in splits {
-        let t_var = ast.var(t_sym);
-        let key = ast.int(split);
-        let idx = ast.index_bracket(t_var, key);
-        let d_var = ast.var(d_sym);
-        let call = ast.call(d_var, vec![idx]);
-        *ast.kind_mut(le_node) = Kind::Le { lhs, rhs: call };
-    }
     Ok(())
 }
 
@@ -238,8 +132,7 @@ pub fn run(
     let src = ast.source_internal("VM", bytes.clone());
     let first_runtime_sym = ast.syms.len();
     let top = Parser::parse_fragment(ast, &bytes, src, version)?;
-    let opcode_sym = keep_dispatch_state_name(ast, first_runtime_sym)?;
-    install_opcode_mask(ast, top, opcode_sym, &layout)?;
+    keep_dispatch_state_name(ast, first_runtime_sym)?;
 
     let body = body_of(ast, top)?;
     let stmts = stmts_of(ast, body)?;

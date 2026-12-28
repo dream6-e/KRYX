@@ -1556,6 +1556,18 @@ pub(crate) fn flatten_dispatch(ast: &mut Ast, rng: &mut crate::rng::Rng) {
         return;
     }
     ast.dispatched = true;
+    // Exemption: the VM runtime subtree (interpreter loop, unseal, string
+    // decryption, proto runners) is already VM-obfuscated; flattening its
+    // host functions again only adds a pack/unpack state machine around
+    // every VM call. Exempt the whole runtime subtree (and its data
+    // table) from flattening, for every caller of flatten_dispatch.
+    let mut native: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+    if let Some(rt) = ast.vm_runtime {
+        native.extend(ast.collect(rt));
+    }
+    if let Some(data) = ast.vm_data {
+        native.extend(ast.collect(data));
+    }
     let nodes: Vec<NodeId> = ast.collect(ast.root);
     let mut fns = Vec::new();
     for n in nodes {
@@ -1563,7 +1575,11 @@ pub(crate) fn flatten_dispatch(ast: &mut Ast, rng: &mut crate::rng::Rng) {
             Kind::FuncLit { body, .. }
             | Kind::FuncDecl { body, .. }
             | Kind::LocalFuncDecl { body, .. }
-            | Kind::ClassMethod { body, .. } => fns.push(body),
+            | Kind::ClassMethod { body, .. } => {
+                if !native.contains(&body) {
+                    fns.push(body);
+                }
+            }
             _ => {}
         }
     }

@@ -329,18 +329,6 @@ pub fn rename(ast: &mut Ast, gen: &NameGen, prefix: &str, keywords: &[&str]) -> 
         }
     }
 
-    // VM opcode-mask locals are emitted literally as `d`/`t`; keep every
-    // other generated name away from them in all scopes so the mask symbols
-    // can never shadow (or be shadowed by) a same-named local.
-    if ast
-        .syms
-        .iter()
-        .any(|s| s.keep_name && !s.nil_local && (s.name == "d" || s.name == "t"))
-    {
-        globals.insert("d".to_string());
-        globals.insert("t".to_string());
-    }
-
     let g = ast.global_scope;
     rename_scope(ast, g, gen, prefix, keywords, &protected, &globals);
     Ok(())
@@ -491,10 +479,6 @@ fn sanitize_scope(ast: &mut Ast, scope: ScopeId, keywords: &[&str]) {
                         ast.syms[s as usize].name = name.clone();
                     }
                     forbidden.insert(name);
-                    continue;
-                }
-                if ast.syms[s as usize].keep_name && !forbidden.contains(&original) {
-                    forbidden.insert(original.clone());
                     continue;
                 }
             }
