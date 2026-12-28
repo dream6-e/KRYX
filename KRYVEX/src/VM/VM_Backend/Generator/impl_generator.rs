@@ -651,9 +651,11 @@ out.push_str(&format!("local {}={} and function(f) if f==nil then f=1 end; if ty
 out.push_str(&format!("if {} then {}[\"setfenv\"]={} end; if {} then {}[\"getfenv\"]={} end; ", var_vsf, var_venv, var_vsf, var_vgf, var_venv, var_vgf));
 let builtin_helper = rng.name();
 let builtin_helper_method = rng.name();
+let builtin_getter_method = rng.name();
+let builtin_setter_method = rng.name();
 out.push_str(&format!(
-    "local {h}={{t={reg},e={benv},d={dec},s={gs}}};{h}.{method}=function(self,slot_,li_,ri_)local n_=self.d(self.s[li_],ri_);local v_=self.e[n_];if v_==nil and getgenv then v_=getgenv()[n_] end;self.t[slot_]=v_ end;",
-    h = builtin_helper, method = builtin_helper_method, reg = var_builtin_reg, benv = var_boot_env, dec = fn_dec_str, gs = global_strings
+    "local {h}={{t={reg},e={benv},d={dec},s={gs}}};{h}.{method}=function(self,slot_,li_,ri_)local n_=self.d(self.s[li_],ri_);local v_=self.e[n_];if v_==nil and getgenv then v_=getgenv()[n_] end;self.t[slot_]=v_ end;{h}.{gmethod}=function(self,nm) return function(e) local v=e[nm]; if v==nil and getgenv then v=getgenv()[nm] end; return v end end;{h}.{smethod}=function(self,nm) return function(e,val) e[nm]=val; if getgenv then getgenv()[nm]=val end end end;",
+    h = builtin_helper, method = builtin_helper_method, gmethod = builtin_getter_method, smethod = builtin_setter_method, reg = var_builtin_reg, benv = var_boot_env, dec = fn_dec_str, gs = global_strings
 ));
 for (i, _name) in Opcodes::builtins::BUILTIN_NAMES.iter().enumerate() {
     let slot = builtin_slot_perm[i];
@@ -677,12 +679,12 @@ var_bname, fn_dec_str, global_strings, lua_idx, raw_idx
 for slot in aliases {
 let alias_obf = rng.obfuscate_num(*slot as i64, 1, &keys);
 out.push_str(&format!(
-"{}[{}]=(function(nm) return function(e) local v=e[nm]; if v==nil and getgenv then v=getgenv()[nm] end; return v end end)({}); ",
-gget, alias_obf, var_bname
+"{}[{}]={}:{}({}); ",
+gget, alias_obf, builtin_helper, builtin_getter_method, var_bname
 ));
 out.push_str(&format!(
-"{}[{}]=(function(nm) return function(e, val) e[nm]=val; if getgenv then getgenv()[nm]=val end end end)({}); ",
-gset, alias_obf, var_bname
+"{}[{}]={}:{}({}); ",
+gset, alias_obf, builtin_helper, builtin_setter_method, var_bname
 ));
 }
 }
