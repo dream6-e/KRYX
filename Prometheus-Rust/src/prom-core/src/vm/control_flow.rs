@@ -9,6 +9,7 @@ use std::mem;
 
 use crate::rng::Rng;
 
+use super::opcodes::is_cmp_jump;
 use super::{Arg, Ins, Op, Proto};
 
 #[derive(Clone, Copy)]
@@ -29,6 +30,7 @@ fn target_slots(ins: &Ins) -> Option<Vec<TargetSlot>> {
     match ins.op {
         Op::Jmp => arg(0),
         Op::JTrue | Op::JFalse => arg(1),
+        op if is_cmp_jump(op) => arg(2),
         Op::ForNext => arg(3),
         Op::IterNext => match ins.args.get(3) {
             Some(Arg::L(list)) if list.len() >= 4 => {
@@ -97,7 +99,8 @@ fn ends_block(op: Op) -> bool {
     matches!(
         op,
         Op::Jmp | Op::JTrue | Op::JFalse | Op::ForNext | Op::IterNext
-    ) || is_return(op)
+    ) || is_cmp_jump(op)
+        || is_return(op)
         || is_tail_call(op)
 }
 

@@ -67,6 +67,48 @@ pub enum Op {
     Return3,
     IterNext,
     AddSub,
+    // Super opcodes: fused adjacent instruction pairs produced by the
+    // optimizer peephole. Arithmetic supers carry [dst, x, y, z] and compute
+    // (x op1 y) op2 z in one dispatch; the intermediate register is either
+    // the destination itself or provably dead after the pair. Compare-jump
+    // supers carry [left, right, target, temp] and evaluate the comparison,
+    // clear the boolean temp (as JTrue/JFalse do) and branch in one dispatch.
+    MulAdd,
+    MulSub,
+    MulSubR,
+    AddMod,
+    MulMod,
+    ModAdd,
+    ModMod,
+    AddAdd,
+    SubAdd,
+    SubSub,
+    LtJFalse,
+    LtJTrue,
+    LeJFalse,
+    LeJTrue,
+    GtJFalse,
+    GtJTrue,
+    GeJFalse,
+    GeJTrue,
+    EqJFalse,
+    EqJTrue,
+    NeJFalse,
+    NeJTrue,
+    // Constant-operand variants of the arithmetic supers: the third operand
+    // slot is a constant index (K[d]) instead of a register, created when a
+    // Load feeding the consumer sits between the pair and is dropped.
+    MulAddK,
+    MulSubK,
+    MulSubRK,
+    AddModK,
+    MulModK,
+    ModAddK,
+    ModModK,
+    AddAddK,
+    SubAddK,
+    SubSubK,
+    AddSubK,
     // One-to-one operand-layout variants used by the VM instruction mutator.
     // They preserve the operation and operand evaluation order, but move the
     // destination/source fields so the bytecode does not expose one fixed form.
@@ -84,7 +126,7 @@ pub enum Op {
     NotAlt,
 }
 
-pub const NAMES: [&str; 76] = [
+pub const NAMES: [&str; 109] = [
     "LOAD",
     "NIL",
     "MOVE",
@@ -149,6 +191,39 @@ pub const NAMES: [&str; 76] = [
     "RETURN3",
     "ITERNEXT",
     "ADDSUB",
+    "MULADD",
+    "MULSUB",
+    "MULSUBR",
+    "ADDMOD",
+    "MULMOD",
+    "MODADD",
+    "MODMOD",
+    "ADDADD",
+    "SUBADD",
+    "SUBSUB",
+    "LTJFALSE",
+    "LTJTRUE",
+    "LEJFALSE",
+    "LEJTRUE",
+    "GTJFALSE",
+    "GTJTRUE",
+    "GEJFALSE",
+    "GEJTRUE",
+    "EQJFALSE",
+    "EQJTRUE",
+    "NEJFALSE",
+    "NEJTRUE",
+    "MULADDK",
+    "MULSUBK",
+    "MULSUBRK",
+    "ADDMODK",
+    "MULMODK",
+    "MODADDK",
+    "MODMODK",
+    "ADDADDK",
+    "SUBADDK",
+    "SUBSUBK",
+    "ADDSUBK",
     "LOAD_ALT",
     "MOVE_ALT",
     "GETTABLE_ALT",
@@ -163,7 +238,7 @@ pub const NAMES: [&str; 76] = [
     "NOT_ALT",
 ];
 
-pub const ALL: [Op; 76] = [
+pub const ALL: [Op; 109] = [
     Op::Load,
     Op::Nil,
     Op::Move,
@@ -228,6 +303,39 @@ pub const ALL: [Op; 76] = [
     Op::Return3,
     Op::IterNext,
     Op::AddSub,
+    Op::MulAdd,
+    Op::MulSub,
+    Op::MulSubR,
+    Op::AddMod,
+    Op::MulMod,
+    Op::ModAdd,
+    Op::ModMod,
+    Op::AddAdd,
+    Op::SubAdd,
+    Op::SubSub,
+    Op::LtJFalse,
+    Op::LtJTrue,
+    Op::LeJFalse,
+    Op::LeJTrue,
+    Op::GtJFalse,
+    Op::GtJTrue,
+    Op::GeJFalse,
+    Op::GeJTrue,
+    Op::EqJFalse,
+    Op::EqJTrue,
+    Op::NeJFalse,
+    Op::NeJTrue,
+    Op::MulAddK,
+    Op::MulSubK,
+    Op::MulSubRK,
+    Op::AddModK,
+    Op::MulModK,
+    Op::ModAddK,
+    Op::ModModK,
+    Op::AddAddK,
+    Op::SubAddK,
+    Op::SubSubK,
+    Op::AddSubK,
     Op::LoadAlt,
     Op::MoveAlt,
     Op::GetTableAlt,
@@ -247,6 +355,58 @@ pub const OP_COUNT: usize = ALL.len();
 pub const WEIGHT_COUNT: usize = OP_COUNT + 1;
 pub type Weights = [u64; WEIGHT_COUNT];
 
+/// Arithmetic super opcodes with operand layout [dst, x, y, z] computing
+/// `(x op1 y) op2 z` in one dispatch (AddSub included).
+pub fn is_arith_super(op: Op) -> bool {
+    matches!(
+        op,
+        Op::AddSub
+            | Op::MulAdd
+            | Op::MulSub
+            | Op::MulSubR
+            | Op::AddMod
+            | Op::MulMod
+            | Op::ModAdd
+            | Op::ModMod
+            | Op::AddAdd
+            | Op::SubAdd
+            | Op::SubSub
+            | Op::MulAddK
+            | Op::MulSubK
+            | Op::MulSubRK
+            | Op::AddModK
+            | Op::MulModK
+            | Op::ModAddK
+            | Op::ModModK
+            | Op::AddAddK
+            | Op::SubAddK
+            | Op::SubSubK
+            | Op::AddSubK
+    )
+}
+
+/// Compare-and-branch super opcodes with operand layout
+/// [left, right, target, temp]: evaluate the comparison, clear the boolean
+/// temp register and conditionally set pc to target, in one dispatch.
+/// The branch target is operand index 2.
+pub fn is_cmp_jump(op: Op) -> bool {
+    matches!(
+        op,
+        Op::LtJFalse
+            | Op::LtJTrue
+            | Op::LeJFalse
+            | Op::LeJTrue
+            | Op::GtJFalse
+            | Op::GtJTrue
+            | Op::GeJFalse
+            | Op::GeJTrue
+            | Op::EqJFalse
+            | Op::EqJTrue
+            | Op::NeJFalse
+            | Op::NeJTrue
+    )
+}
+
 pub fn name(op: Op) -> &'static str {
     NAMES[op as usize - 1]
 }
@@ -263,7 +423,7 @@ mod tests {
     #[test]
     fn opcode_names_round_trip_and_ids_are_one_based() {
         assert_eq!(NAMES.len(), ALL.len());
-        assert_eq!(ALL.len(), 76);
+        assert_eq!(ALL.len(), 109);
         for (index, op) in ALL.iter().enumerate() {
             assert_eq!(*op as usize, index + 1);
             assert_eq!(name(*op), NAMES[index]);

@@ -123,6 +123,8 @@ local function unseal(P, idx, K)
                 cols[1][pc] = jump_map[cols[1][pc]]
             elseif op == __OP_JFALSE__ or op == __OP_JTRUE__ then
                 cols[2][pc] = jump_map[cols[2][pc]]
+            elseif op == __OP_LTJFALSE__ or op == __OP_LTJTRUE__ or op == __OP_LEJFALSE__ or op == __OP_LEJTRUE__ or op == __OP_GTJFALSE__ or op == __OP_GTJTRUE__ or op == __OP_GEJFALSE__ or op == __OP_GEJTRUE__ or op == __OP_EQJFALSE__ or op == __OP_EQJTRUE__ or op == __OP_NEJFALSE__ or op == __OP_NEJTRUE__ then
+                cols[3][pc] = jump_map[cols[3][pc]]
             elseif op == __OP_FORNEXT__ then
                 cols[4][pc] = jump_map[cols[4][pc]]
             elseif op == __OP_ITERNEXT__ then
@@ -187,6 +189,18 @@ pub fn rebuild(layout: &Layout) -> String {
         .replace("__OP_JMP__", &layout.ids[&Op::Jmp].to_string())
         .replace("__OP_JFALSE__", &layout.ids[&Op::JFalse].to_string())
         .replace("__OP_JTRUE__", &layout.ids[&Op::JTrue].to_string())
+        .replace("__OP_LTJFALSE__", &layout.ids[&Op::LtJFalse].to_string())
+        .replace("__OP_LTJTRUE__", &layout.ids[&Op::LtJTrue].to_string())
+        .replace("__OP_LEJFALSE__", &layout.ids[&Op::LeJFalse].to_string())
+        .replace("__OP_LEJTRUE__", &layout.ids[&Op::LeJTrue].to_string())
+        .replace("__OP_GTJFALSE__", &layout.ids[&Op::GtJFalse].to_string())
+        .replace("__OP_GTJTRUE__", &layout.ids[&Op::GtJTrue].to_string())
+        .replace("__OP_GEJFALSE__", &layout.ids[&Op::GeJFalse].to_string())
+        .replace("__OP_GEJTRUE__", &layout.ids[&Op::GeJTrue].to_string())
+        .replace("__OP_EQJFALSE__", &layout.ids[&Op::EqJFalse].to_string())
+        .replace("__OP_EQJTRUE__", &layout.ids[&Op::EqJTrue].to_string())
+        .replace("__OP_NEJFALSE__", &layout.ids[&Op::NeJFalse].to_string())
+        .replace("__OP_NEJTRUE__", &layout.ids[&Op::NeJTrue].to_string())
         .replace("__OP_FORNEXT__", &layout.ids[&Op::ForNext].to_string())
         .replace("__OP_ITERNEXT__", &layout.ids[&Op::IterNext].to_string())
 }

@@ -55,6 +55,7 @@ fn collect_weights(proto: &super::Proto, out: &mut Weights) {
         let target = match ins.op {
             super::Op::Jmp => ins.args.first().map(|a| a.num()),
             super::Op::JTrue | super::Op::JFalse => ins.args.get(1).map(|a| a.num()),
+            op if super::opcodes::is_cmp_jump(op) => ins.args.get(2).map(|a| a.num()),
             super::Op::ForNext => ins.args.get(3).map(|a| a.num()),
             super::Op::IterNext => match ins.args.get(3) {
                 Some(super::Arg::L(list)) => {

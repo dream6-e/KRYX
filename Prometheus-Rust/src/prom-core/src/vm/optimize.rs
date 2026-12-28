@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use super::opcodes::Op;
+use super::opcodes::{is_arith_super, is_cmp_jump, Op};
 use super::{n, Arg, Ins, KConst, Proto};
 
 #[derive(Clone)]
@@ -21,30 +21,33 @@ fn is_unary(op: Op) -> bool {
 }
 
 fn is_binary(op: Op) -> bool {
-    matches!(
-        op,
-        Op::Add
-            | Op::AddAlt
-            | Op::Sub
-            | Op::SubAlt
-            | Op::Mul
-            | Op::MulAlt
-            | Op::Div
-            | Op::DivAlt
-            | Op::IDiv
-            | Op::Mod
-            | Op::Pow
-            | Op::Concat
-            | Op::ConcatAlt
-            | Op::Lt
-            | Op::LtAlt
-            | Op::Le
-            | Op::Gt
-            | Op::Ge
-            | Op::Eq
-            | Op::EqAlt
-            | Op::Ne
-    )
+    // arithmetic super opcodes are binary chains: they write their first
+    // operand and read the remaining three
+    is_arith_super(op)
+        || matches!(
+            op,
+            Op::Add
+                | Op::AddAlt
+                | Op::Sub
+                | Op::SubAlt
+                | Op::Mul
+                | Op::MulAlt
+                | Op::Div
+                | Op::DivAlt
+                | Op::IDiv
+                | Op::Mod
+                | Op::Pow
+                | Op::Concat
+                | Op::ConcatAlt
+                | Op::Lt
+                | Op::LtAlt
+                | Op::Le
+                | Op::Gt
+                | Op::Ge
+                | Op::Eq
+                | Op::EqAlt
+                | Op::Ne
+        )
 }
 
 fn is_call(op: Op) -> bool {
@@ -167,6 +170,12 @@ fn update_nil(state: &mut HashSet<u32>, ins: &Ins) {
         state.insert(ins.args[0].num() as u32);
         return;
     }
+    if is_cmp_jump(op) {
+        if let Some(v) = ins.args.get(3) {
+            state.insert(v.num() as u32);
+        }
+        return;
+    }
     if op == Op::ForPrep {
         for i in 0..3 {
             state.remove(&(ins.args[i].num() as u32));
@@ -229,6 +238,7 @@ fn initial_nil(proto: &Proto, first: usize) -> HashSet<u32> {
     for ins in &proto.code {
         if (ins.op == Op::Jmp && ins.args[0].num() == 1)
             || ((ins.op == Op::JTrue || ins.op == Op::JFalse) && ins.args[1].num() == 1)
+            || (is_cmp_jump(ins.op) && ins.args.get(2).map(|a| a.num()) == Some(1))
             || (ins.op == Op::ForNext && ins.args[3].num() == 1)
             || (ins.op == Op::IterNext
                 && matches!(ins.args.get(3), Some(Arg::L(list))
@@ -492,6 +502,12 @@ fn successors_of(ins: &Ins, pc: usize, count: usize) -> Vec<usize> {
                 out.push(pc + 1);
             }
         }
+        op if is_cmp_jump(op) => {
+            push(&mut out, ins.args[2].num());
+            if pc < count {
+                out.push(pc + 1);
+            }
+        }
         op if terminal(op) => {}
         _ => {
             if pc < count {
@@ -568,6 +584,18 @@ fn reads_reg(proto: &Proto, ins: &Ins, r: u32) -> bool {
         Op::Return2 => eq(0) || eq(1),
         Op::Return3 => eq(0) || eq(1) || eq(2),
         Op::JTrue | Op::JFalse => eq(0),
+        Op::LtJFalse
+        | Op::LtJTrue
+        | Op::LeJFalse
+        | Op::LeJTrue
+        | Op::GtJFalse
+        | Op::GtJTrue
+        | Op::GeJFalse
+        | Op::GeJTrue
+        | Op::EqJFalse
+        | Op::EqJTrue
+        | Op::NeJFalse
+        | Op::NeJTrue => eq(0) || eq(1),
         Op::Add
         | Op::AddAlt
         | Op::Sub
@@ -604,7 +632,28 @@ fn reads_reg(proto: &Proto, ins: &Ins, r: u32) -> bool {
                 eq(1) || eq(2)
             }
         }
-        Op::AddSub => eq(1) || eq(2) || eq(3),
+        Op::MulAddK
+        | Op::MulSubK
+        | Op::MulSubRK
+        | Op::AddModK
+        | Op::MulModK
+        | Op::ModAddK
+        | Op::ModModK
+        | Op::AddAddK
+        | Op::SubAddK
+        | Op::SubSubK
+        | Op::AddSubK => eq(1) || eq(2),
+        Op::AddSub
+        | Op::MulAdd
+        | Op::MulSub
+        | Op::MulSubR
+        | Op::AddMod
+        | Op::MulMod
+        | Op::ModAdd
+        | Op::ModMod
+        | Op::AddAdd
+        | Op::SubAdd
+        | Op::SubSub => eq(1) || eq(2) || eq(3),
         Op::Not | Op::Neg | Op::Len => eq(1),
         Op::NotAlt => eq(0),
         Op::ForPrep => eq(0) || eq(1) || eq(2),
@@ -676,6 +725,27 @@ fn writes_reg(proto: &Proto, ins: &Ins, r: u32) -> bool {
         | Op::Eq
         | Op::Ne
         | Op::AddSub
+        | Op::MulAdd
+        | Op::MulSub
+        | Op::MulSubR
+        | Op::AddMod
+        | Op::MulMod
+        | Op::ModAdd
+        | Op::ModMod
+        | Op::AddAdd
+        | Op::SubAdd
+        | Op::SubSub
+        | Op::MulAddK
+        | Op::MulSubK
+        | Op::MulSubRK
+        | Op::AddModK
+        | Op::MulModK
+        | Op::ModAddK
+        | Op::ModModK
+        | Op::AddAddK
+        | Op::SubAddK
+        | Op::SubSubK
+        | Op::AddSubK
         | Op::Not
         | Op::Neg
         | Op::Len
@@ -712,6 +782,18 @@ fn writes_reg(proto: &Proto, ins: &Ins, r: u32) -> bool {
                     _ => false,
                 }
         }
+        Op::LtJFalse
+        | Op::LtJTrue
+        | Op::LeJFalse
+        | Op::LeJTrue
+        | Op::GtJFalse
+        | Op::GtJTrue
+        | Op::GeJFalse
+        | Op::GeJTrue
+        | Op::EqJFalse
+        | Op::EqJTrue
+        | Op::NeJFalse
+        | Op::NeJTrue => num(3) == Some(r),
         _ => {
             let _ = proto;
             false
@@ -919,7 +1001,17 @@ fn safe_transfer(proto: &Proto, ins: &Ins, state: &[u64]) -> Vec<u64> {
                 }
             }
         }
-        Op::AddSub => {
+        Op::AddSub
+        | Op::MulAdd
+        | Op::MulSub
+        | Op::MulSubR
+        | Op::AddMod
+        | Op::MulMod
+        | Op::ModAdd
+        | Op::ModMod
+        | Op::AddAdd
+        | Op::SubAdd
+        | Op::SubSub => {
             if let Some(d) = dst {
                 let left = num(1).map(|r| num_get(state, r)).unwrap_or(false);
                 let right = num(2).map(|r| num_get(state, r)).unwrap_or(false);
@@ -1007,6 +1099,48 @@ fn safe_transfer(proto: &Proto, ins: &Ins, state: &[u64]) -> Vec<u64> {
         | Op::TailCall1
         | Op::TailCall2
         | Op::TailCall3 => {}
+        Op::MulAddK
+        | Op::MulSubK
+        | Op::MulSubRK
+        | Op::AddModK
+        | Op::MulModK
+        | Op::ModAddK
+        | Op::ModModK
+        | Op::AddAddK
+        | Op::SubAddK
+        | Op::SubSubK
+        | Op::AddSubK => {
+            if let Some(d) = dst {
+                let left = num(1).map(|r| num_get(state, r)).unwrap_or(false);
+                let right = num(2).map(|r| num_get(state, r)).unwrap_or(false);
+                let k_is_num = num(3)
+                    .and_then(|k| proto.constants.get((k as usize).saturating_sub(1)))
+                    .map(|c| matches!(c, KConst::Num(_)))
+                    .unwrap_or(false);
+                if left && right && k_is_num {
+                    num_mark(&mut out, d);
+                } else {
+                    safe_clear(&mut out, d);
+                }
+            }
+        }
+        Op::LtJFalse
+        | Op::LtJTrue
+        | Op::LeJFalse
+        | Op::LeJTrue
+        | Op::GtJFalse
+        | Op::GtJTrue
+        | Op::GeJFalse
+        | Op::GeJTrue
+        | Op::EqJFalse
+        | Op::EqJTrue
+        | Op::NeJFalse
+        | Op::NeJTrue => {
+            // the boolean temp is cleared to nil, like JTrue/JFalse
+            if let Some(t) = num(3) {
+                safe_mark(&mut out, t);
+            }
+        }
     }
     out
 }
@@ -1118,6 +1252,162 @@ fn clear_can_go(
     true
 }
 
+fn num_arg(ins: &Ins, i: usize) -> Option<i64> {
+    match ins.args.get(i) {
+        Some(Arg::N(v)) => Some(*v),
+        _ => None,
+    }
+}
+
+// normalized binary operands: (plain op, dst, x, y). Alt forms carry the
+// destination in the last slot instead of the first.
+fn binary_operands(ins: &Ins) -> Option<(Op, i64, i64, i64)> {
+    let (op, di, xi, yi) = match ins.op {
+        Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow | Op::Concat => {
+            (ins.op, 0, 1, 2)
+        }
+        Op::AddAlt => (Op::Add, 2, 0, 1),
+        Op::SubAlt => (Op::Sub, 2, 0, 1),
+        Op::MulAlt => (Op::Mul, 2, 0, 1),
+        Op::DivAlt => (Op::Div, 2, 0, 1),
+        Op::ConcatAlt => (Op::Concat, 2, 0, 1),
+        _ => return None,
+    };
+    Some((op, num_arg(ins, di)?, num_arg(ins, xi)?, num_arg(ins, yi)?))
+}
+
+// normalized comparison operands: (plain op, dst, x, y)
+fn cmp_operands(ins: &Ins) -> Option<(Op, i64, i64, i64)> {
+    let (op, di, xi, yi) = match ins.op {
+        Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq | Op::Ne => (ins.op, 0, 1, 2),
+        Op::LtAlt => (Op::Lt, 2, 0, 1),
+        Op::EqAlt => (Op::Eq, 2, 0, 1),
+        _ => return None,
+    };
+    Some((op, num_arg(ins, di)?, num_arg(ins, xi)?, num_arg(ins, yi)?))
+}
+
+fn load_info(ins: &Ins) -> Option<(i64, i64)> {
+    match ins.op {
+        Op::Load => Some((num_arg(ins, 0)?, num_arg(ins, 1)?)),
+        Op::LoadAlt => Some((num_arg(ins, 1)?, num_arg(ins, 0)?)),
+        _ => None,
+    }
+}
+
+// fused opcode for `(x op1 y) op2 z` where the intermediate register feeds
+// the consumer on the left (t_left) or on the right
+fn arith_super_op(op1: Op, op2: Op, t_left: bool) -> Option<Op> {
+    Some(match (op1, op2) {
+        (Op::Mul, Op::Add) => Op::MulAdd,
+        (Op::Mul, Op::Sub) => {
+            if t_left {
+                Op::MulSub
+            } else {
+                Op::MulSubR
+            }
+        }
+        (Op::Add, Op::Mod) if t_left => Op::AddMod,
+        (Op::Mul, Op::Mod) if t_left => Op::MulMod,
+        (Op::Mod, Op::Add) => Op::ModAdd,
+        (Op::Mod, Op::Mod) if t_left => Op::ModMod,
+        (Op::Add, Op::Add) => Op::AddAdd,
+        (Op::Sub, Op::Add) => Op::SubAdd,
+        (Op::Sub, Op::Sub) if t_left => Op::SubSub,
+        (Op::Add, Op::Sub) if t_left => Op::AddSub,
+        _ => return None,
+    })
+}
+
+fn arith_super_op_k(op1: Op, op2: Op, t_left: bool) -> Option<Op> {
+    Some(match (op1, op2) {
+        (Op::Mul, Op::Add) => Op::MulAddK,
+        (Op::Mul, Op::Sub) => {
+            if t_left {
+                Op::MulSubK
+            } else {
+                Op::MulSubRK
+            }
+        }
+        (Op::Add, Op::Mod) if t_left => Op::AddModK,
+        (Op::Mul, Op::Mod) if t_left => Op::MulModK,
+        (Op::Mod, Op::Add) => Op::ModAddK,
+        (Op::Mod, Op::Mod) if t_left => Op::ModModK,
+        (Op::Add, Op::Add) => Op::AddAddK,
+        (Op::Sub, Op::Add) => Op::SubAddK,
+        (Op::Sub, Op::Sub) if t_left => Op::SubSubK,
+        (Op::Add, Op::Sub) if t_left => Op::AddSubK,
+        _ => return None,
+    })
+}
+
+fn cmp_jump_op(cmp: Op, jump_true: bool) -> Op {
+    match (cmp, jump_true) {
+        (Op::Lt, false) => Op::LtJFalse,
+        (Op::Lt, true) => Op::LtJTrue,
+        (Op::Le, false) => Op::LeJFalse,
+        (Op::Le, true) => Op::LeJTrue,
+        (Op::Gt, false) => Op::GtJFalse,
+        (Op::Gt, true) => Op::GtJTrue,
+        (Op::Ge, false) => Op::GeJFalse,
+        (Op::Ge, true) => Op::GeJTrue,
+        (Op::Eq, false) => Op::EqJFalse,
+        (Op::Eq, true) => Op::EqJTrue,
+        _ => {
+            if jump_true {
+                Op::NeJTrue
+            } else {
+                Op::NeJFalse
+            }
+        }
+    }
+}
+
+fn is_control_transfer(op: Op) -> bool {
+    terminal(op)
+        || matches!(op, Op::JTrue | Op::JFalse | Op::ForNext | Op::IterNext)
+        || is_cmp_jump(op)
+}
+
+fn clear_touches(ins: &Ins, reg: i64) -> bool {
+    match ins.op {
+        Op::Clear => num_arg(ins, 0) == Some(reg),
+        Op::ClearS => matches!(ins.args.first(), Some(Arg::L(list)) if list.contains(&reg)),
+        _ => false,
+    }
+}
+
+// The intermediate register t produced just before `from_pc` (1-based) is
+// dead on the fallthrough path when it is cleared or overwritten before any
+// read, with no intervening jump target or control transfer. Conservative:
+// anything unproven keeps the unfused pair.
+fn temp_dead_after(proto: &Proto, targeted: &[bool], from_pc: usize, t: u32) -> bool {
+    let count = proto.code.len();
+    let mut j = from_pc;
+    while j <= count {
+        if targeted[j] {
+            return false;
+        }
+        let ins = &proto.code[j - 1];
+        if reads_reg(proto, ins, t) {
+            return false;
+        }
+        if writes_reg(proto, ins, t) {
+            return true;
+        }
+        if is_return(ins.op) || is_tail_call(ins.op) {
+            // the frame exits here and t was not read: its value is
+            // unobservable from this point on
+            return true;
+        }
+        if is_control_transfer(ins.op) {
+            return false;
+        }
+        j += 1;
+    }
+    false
+}
+
 fn simplify(proto: &mut Proto) {
     let count = proto.code.len();
     if count == 0 {
@@ -1194,6 +1484,7 @@ fn simplify(proto: &mut Proto) {
                     }
                 }
             }
+            op if is_cmp_jump(op) => mark(ins.args[2].num()),
             _ => {}
         }
     }
@@ -1209,44 +1500,286 @@ fn simplify(proto: &mut Proto) {
         if let Some(list) = clear_lists[pc].take() {
             ins.args = vec![Arg::L(list)];
         }
-        if pc < count
-            && !remove[pc + 1]
-            && clear_lists[pc + 1].is_none()
-            && !targeted[pc + 1]
-            && ins.line == proto.code[pc].line
-        {
-            let second = &proto.code[pc];
-            let fused_op = match (ins.op, second.op) {
-                (Op::Add, Op::Sub) => Some(Op::AddSub),
-                _ => None,
-            };
-            if let Some(fused_op) = fused_op {
-                let first = &ins;
-                if first.args.len() >= 3 && second.args.len() >= 3 {
-                    let d = first.args[0].num();
-                    if second.args[0].num() == d
-                        && second.args[1].num() == d
-                        && second.args[2].num() != d
-                    {
+        // Super-opcode fusion. The consumer instruction must not be a jump
+        // target: control flow reaching it directly would observe the
+        // intermediate register that the fused form never materializes.
+        let mut fused_done = false;
+        // compare + conditional jump: the fused handler evaluates the
+        // comparison, clears the boolean temp and branches in one dispatch.
+        // Operand temporaries are freed between the comparison and the jump,
+        // so Clear/ClearS instructions that do not touch the boolean temp
+        // may sit in between; they are re-emitted after the fused jump
+        // (their registers are not read by the comparison result).
+        if let Some((cmp, t, x, y)) = cmp_operands(&ins) {
+            let mut jump_pc = pc + 1;
+            let mut skipped: Vec<usize> = Vec::new();
+            let mut shape_ok = true;
+            while jump_pc <= count {
+                if targeted[jump_pc] {
+                    shape_ok = false;
+                    break;
+                }
+                let between = &proto.code[jump_pc - 1];
+                match between.op {
+                    Op::Clear => {
+                        if num_arg(between, 0) == Some(t) {
+                            shape_ok = false;
+                            break;
+                        }
+                        skipped.push(jump_pc);
+                        jump_pc += 1;
+                    }
+                    Op::ClearS => {
+                        let touches =
+                            matches!(between.args.first(), Some(Arg::L(list)) if list.contains(&t));
+                        if touches {
+                            shape_ok = false;
+                            break;
+                        }
+                        skipped.push(jump_pc);
+                        jump_pc += 1;
+                    }
+                    Op::JTrue | Op::JFalse => break,
+                    _ => {
+                        shape_ok = false;
+                        break;
+                    }
+                }
+            }
+            if shape_ok && jump_pc <= count {
+                let second = &proto.code[jump_pc - 1];
+                if matches!(second.op, Op::JTrue | Op::JFalse)
+                    && !remove[jump_pc]
+                    && clear_lists[jump_pc].is_none()
+                    && num_arg(second, 0) == Some(t)
+                {
+                    if let Some(target) = num_arg(second, 1) {
                         let fused = Ins {
-                            op: fused_op,
-                            args: vec![
-                                n(d),
-                                n(first.args[1].num()),
-                                n(first.args[2].num()),
-                                n(second.args[2].num()),
-                            ],
-                            line: first.line,
+                            op: cmp_jump_op(cmp, second.op == Op::JTrue),
+                            args: vec![n(x), n(y), n(target), n(t)],
+                            line: ins.line,
                         };
                         new_code.push(fused);
                         let idx = new_code.len() as i64;
                         old_to_new[pc] = idx;
-                        old_to_new[pc + 1] = idx;
-                        pc += 2;
-                        continue;
+                        old_to_new[jump_pc] = idx;
+                        for skip_pc in &skipped {
+                            if remove[*skip_pc] {
+                                continue;
+                            }
+                            let mut clear_ins = proto.code[skip_pc - 1].clone();
+                            if let Some(list) = clear_lists[*skip_pc].take() {
+                                clear_ins.args = vec![Arg::L(list)];
+                            }
+                            new_code.push(clear_ins);
+                            old_to_new[*skip_pc] = new_code.len() as i64;
+                        }
+                        pc = jump_pc + 1;
+                        fused_done = true;
                     }
                 }
             }
+        }
+        if fused_done {
+            continue;
+        }
+        // arithmetic chain: (x op1 y) op2 z, where the intermediate register
+        // is the consumer's other operand. The fused single-expression
+        // handler reads every operand before assigning the destination, so
+        // aliasing between dst and an operand is safe; the intermediate
+        // register must additionally be dead after the pair unless it is
+        // the destination itself. When a constant Load feeding the consumer
+        // sits in the window, the K form folds it into the fused handler
+        // (dropping the Load); otherwise the Load is reordered ahead.
+        if let Some((op1, t, x, y)) = binary_operands(&ins) {
+            // Scan the window between producer and consumer: operand temps
+            // are freed (Clear/ClearS) and a constant operand is Loaded in
+            // between, so the consumer is the first non-Clear/non-Load
+            // instruction. Clears touching the intermediate register abort
+            // the fusion; other clears are dropped or re-emitted after the
+            // fused instruction depending on what they touch (see below).
+            let mut consumer_pc = pc + 1;
+            let mut seg_clears: Vec<usize> = Vec::new();
+            let mut seg_load: Option<(usize, i64, i64)> = None;
+            let mut window_ok = true;
+            while consumer_pc <= count {
+                let between = &proto.code[consumer_pc - 1];
+                match between.op {
+                    Op::Clear | Op::ClearS => {
+                        if targeted[consumer_pc] || clear_touches(between, t) {
+                            window_ok = false;
+                            break;
+                        }
+                        seg_clears.push(consumer_pc);
+                        consumer_pc += 1;
+                    }
+                    Op::Load | Op::LoadAlt => {
+                        if targeted[consumer_pc] || seg_load.is_some() {
+                            window_ok = false;
+                            break;
+                        }
+                        match load_info(between) {
+                            Some((u, k)) => {
+                                seg_load = Some((consumer_pc, u, k));
+                                consumer_pc += 1;
+                            }
+                            None => {
+                                window_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if window_ok
+                && consumer_pc <= count
+                && !remove[consumer_pc]
+                && clear_lists[consumer_pc].is_none()
+                && !targeted[consumer_pc]
+            {
+                let consumer = &proto.code[consumer_pc - 1];
+                if consumer.line == ins.line {
+                    if let Some((op2, d, p, q)) = binary_operands(consumer) {
+                        let z_t = if p == t && q != t {
+                            Some((q, true))
+                        } else if q == t && p != t {
+                            Some((p, false))
+                        } else {
+                            None
+                        };
+                        if let Some((z, t_left)) = z_t {
+                            // disposition of each skipped clear at emission:
+                            // Drop when the clear is elided anyway, when it
+                            // touches the destination (overwritten by the
+                            // fused write), or when it touches the loaded
+                            // register before its Load; Fail when a live
+                            // clear would destroy a value the consumer reads
+                            // (z in direct form, the loaded register after
+                            // its Load in load forms); Emit after the fused
+                            // instruction otherwise.
+                            let clear_plan = |skip_pc: usize,
+                                              u_opt: Option<i64>,
+                                              load_pc_opt: Option<usize>|
+                             -> Option<bool> {
+                                if remove[skip_pc] {
+                                    return Some(false);
+                                }
+                                let rins = &proto.code[skip_pc - 1];
+                                // a live clear after the Load would make the
+                                // consumer read nil instead of the loaded
+                                // value: never fuse past it (this check must
+                                // precede the destination-drop below, since
+                                // the loaded register may be the destination)
+                                if let Some(u) = u_opt {
+                                    if clear_touches(rins, u)
+                                        && !load_pc_opt.map_or(false, |lp| skip_pc < lp)
+                                    {
+                                        return None;
+                                    }
+                                } else if clear_touches(rins, z) {
+                                    // direct form: the consumer reads z after
+                                    // this clear, so dropping it would change
+                                    // the operand value
+                                    return None;
+                                }
+                                if clear_touches(rins, d) {
+                                    return Some(false);
+                                }
+                                if let Some(u) = u_opt {
+                                    if clear_touches(rins, u) {
+                                        // before the Load: the load overwrites
+                                        // the register anyway
+                                        return Some(false);
+                                    }
+                                }
+                                Some(true)
+                            };
+                            let t_dead = d == t
+                                || temp_dead_after(proto, &targeted, consumer_pc + 1, t as u32);
+                            let mut chosen: Option<(Op, i64, bool)> = None; // (fused_op, third operand, emit_load_first)
+                            if t_dead {
+                                if let Some((load_pc, u, k)) = seg_load {
+                                    if z == u {
+                                        let u_live_ok = u == d
+                                            || temp_dead_after(
+                                                proto,
+                                                &targeted,
+                                                consumer_pc + 1,
+                                                u as u32,
+                                            );
+                                        let clears_ok = seg_clears.iter().all(|&sp| {
+                                            clear_plan(sp, Some(u), Some(load_pc)).is_some()
+                                        });
+                                        if clears_ok && u_live_ok {
+                                            if let Some(fop) = arith_super_op_k(op1, op2, t_left) {
+                                                chosen = Some((fop, k, false));
+                                            }
+                                        }
+                                        if chosen.is_none()
+                                            && clears_ok
+                                            && u != x
+                                            && u != y
+                                            && u != t
+                                        {
+                                            if let Some(fop) = arith_super_op(op1, op2, t_left) {
+                                                chosen = Some((fop, z, true));
+                                            }
+                                        }
+                                    }
+                                } else if let Some(fop) = arith_super_op(op1, op2, t_left) {
+                                    let clears_ok = seg_clears
+                                        .iter()
+                                        .all(|&sp| clear_plan(sp, None, None).is_some());
+                                    if clears_ok {
+                                        chosen = Some((fop, z, false));
+                                    }
+                                }
+                            }
+                            if let Some((fused_op, third, emit_load_first)) = chosen {
+                                let u_opt = seg_load.map(|(_, u, _)| u);
+                                let load_pc_opt = seg_load.map(|(lp, _, _)| lp);
+                                if emit_load_first {
+                                    let lp = load_pc_opt.expect("load form");
+                                    new_code.push(proto.code[lp - 1].clone());
+                                    old_to_new[lp] = new_code.len() as i64;
+                                }
+                                new_code.push(Ins {
+                                    op: fused_op,
+                                    args: vec![n(d), n(x), n(y), n(third)],
+                                    line: ins.line,
+                                });
+                                let idx = new_code.len() as i64;
+                                old_to_new[pc] = idx;
+                                old_to_new[consumer_pc] = idx;
+                                if let Some((lp, _, _)) = seg_load {
+                                    if !emit_load_first {
+                                        old_to_new[lp] = idx;
+                                    }
+                                }
+                                for &skip_pc in &seg_clears {
+                                    match clear_plan(skip_pc, u_opt, load_pc_opt) {
+                                        Some(true) => {
+                                            let mut clear_ins = proto.code[skip_pc - 1].clone();
+                                            if let Some(list) = clear_lists[skip_pc].take() {
+                                                clear_ins.args = vec![Arg::L(list)];
+                                            }
+                                            new_code.push(clear_ins);
+                                            old_to_new[skip_pc] = new_code.len() as i64;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                pc = consumer_pc + 1;
+                                fused_done = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if fused_done {
+            continue;
         }
         new_code.push(ins);
         old_to_new[pc] = new_code.len() as i64;
@@ -1271,6 +1804,10 @@ fn simplify(proto: &mut Proto) {
             Op::JTrue | Op::JFalse => {
                 let target = ins.args[1].num() as usize;
                 ins.args[1] = n(old_to_new[target]);
+            }
+            op if is_cmp_jump(op) => {
+                let target = ins.args[2].num() as usize;
+                ins.args[2] = n(old_to_new[target]);
             }
             Op::ForNext => {
                 let target = ins.args[3].num() as usize;
@@ -1331,6 +1868,10 @@ fn optimize_code(proto: &mut Proto) {
                     }
                 }
             }
+            op if is_cmp_jump(op) => {
+                leaders[pc + 1] = true;
+                leaders[ins.args[2].num() as usize] = true;
+            }
             op if terminal(op) => leaders[pc + 1] = true,
             _ => {}
         }
@@ -1380,6 +1921,10 @@ fn optimize_code(proto: &mut Proto) {
             Op::JTrue | Op::JFalse => {
                 let target = entry.ins.args[1].num() as usize;
                 entry.ins.args[1] = n(old_to_new[target]);
+            }
+            op if is_cmp_jump(op) => {
+                let target = entry.ins.args[2].num() as usize;
+                entry.ins.args[2] = n(old_to_new[target]);
             }
             Op::ForNext => {
                 let target = entry.ins.args[3].num() as usize;
@@ -1472,5 +2017,149 @@ mod tests {
             .code
             .iter()
             .any(|ins| ins.op == Op::Clear && ins.args[0].num() == 5));
+    }
+
+    #[test]
+    fn super_opcode_fuses_mul_add_constant_chain() {
+        // (x * y) + 1 where the constant load sits between the pair and its
+        // destination reuses the freed operand register: the Load is dropped
+        // into the K form.
+        let mut p = proto(
+            vec![
+                Ins::new(Op::GetUp, vec![n(3), n(1)]),
+                Ins::new(Op::Mul, vec![n(2), n(1), n(3)]),
+                Ins::new(Op::Clear, vec![n(3)]),
+                Ins::new(Op::Load, vec![n(3), n(1)]),
+                Ins::new(Op::Add, vec![n(2), n(2), n(3)]),
+                Ins::new(Op::Return1, vec![n(2)]),
+            ],
+            vec![KConst::Num(3.0), KConst::Num(1.0)],
+            3,
+        );
+        for ins in &mut p.code {
+            ins.line = 3;
+        }
+        run(&mut p);
+        assert!(
+            p.code.iter().any(|ins| ins.op == Op::MulAddK),
+            "{:?}",
+            p.code
+        );
+        assert!(!p.code.iter().any(|ins| ins.op == Op::Mul));
+        assert!(!p.code.iter().any(|ins| ins.op == Op::Load));
+    }
+
+    #[test]
+    fn super_opcode_fuses_dead_temp_chain_but_not_live_temp() {
+        let mut p = proto(
+            vec![
+                Ins::new(Op::Mul, vec![n(6), n(2), n(7)]),
+                Ins::new(Op::Add, vec![n(8), n(1), n(6)]),
+                Ins::new(Op::Clear, vec![n(6)]),
+                Ins::new(Op::Return1, vec![n(8)]),
+            ],
+            vec![],
+            8,
+        );
+        for ins in &mut p.code {
+            ins.line = 1;
+        }
+        run(&mut p);
+        assert!(
+            p.code.iter().any(|ins| ins.op == Op::MulAdd),
+            "{:?}",
+            p.code
+        );
+
+        // the intermediate survives in a local read afterwards: no fusion
+        let mut live = proto(
+            vec![
+                Ins::new(Op::Mul, vec![n(2), n(1), n(3)]),
+                Ins::new(Op::Add, vec![n(4), n(2), n(5)]),
+                Ins::new(Op::Move, vec![n(6), n(2)]),
+                Ins::new(Op::Add, vec![n(4), n(4), n(6)]),
+                Ins::new(Op::Return1, vec![n(4)]),
+            ],
+            vec![],
+            6,
+        );
+        for ins in &mut live.code {
+            ins.line = 1;
+        }
+        run(&mut live);
+        assert!(
+            !live.code.iter().any(|ins| ins.op == Op::MulAdd),
+            "{:?}",
+            live.code
+        );
+    }
+
+    #[test]
+    fn super_opcode_fuses_compare_and_jump_past_clears() {
+        let mut p = proto(
+            vec![
+                Ins::new(Op::Mod, vec![n(8), n(1), n(10)]),
+                Ins::new(Op::Eq, vec![n(6), n(8), n(11)]),
+                Ins::new(Op::Clear, vec![n(8)]),
+                Ins::new(Op::JFalse, vec![n(6), n(6)]),
+                Ins::new(Op::Load, vec![n(9), n(1)]),
+                Ins::new(Op::Return1, vec![n(9)]),
+            ],
+            vec![KConst::Num(7.0)],
+            11,
+        );
+        for ins in &mut p.code {
+            ins.line = 4;
+        }
+        run(&mut p);
+        assert!(
+            p.code.iter().any(|ins| ins.op == Op::EqJFalse),
+            "{:?}",
+            p.code
+        );
+        assert!(!p.code.iter().any(|ins| ins.op == Op::JFalse));
+        let fused = p.code.iter().find(|ins| ins.op == Op::EqJFalse).unwrap();
+        assert_eq!(fused.args.len(), 4);
+        assert_eq!(fused.args[3].num(), 6);
+
+        let mut q = proto(
+            vec![
+                Ins::new(Op::Lt, vec![n(3), n(1), n(2)]),
+                Ins::new(Op::JTrue, vec![n(3), n(4)]),
+                Ins::new(Op::Return1, vec![n(1)]),
+                Ins::new(Op::Return0, vec![]),
+            ],
+            vec![],
+            3,
+        );
+        run(&mut q);
+        assert!(
+            q.code.iter().any(|ins| ins.op == Op::LtJTrue),
+            "{:?}",
+            q.code
+        );
+    }
+
+    #[test]
+    fn super_opcode_generalizes_addsub_to_dead_temp() {
+        let mut p = proto(
+            vec![
+                Ins::new(Op::Add, vec![n(2), n(1), n(3)]),
+                Ins::new(Op::Sub, vec![n(4), n(2), n(5)]),
+                Ins::new(Op::Clear, vec![n(2)]),
+                Ins::new(Op::Return1, vec![n(4)]),
+            ],
+            vec![],
+            5,
+        );
+        for ins in &mut p.code {
+            ins.line = 1;
+        }
+        run(&mut p);
+        assert!(
+            p.code.iter().any(|ins| ins.op == Op::AddSub),
+            "{:?}",
+            p.code
+        );
     }
 }

@@ -129,8 +129,40 @@ R[a] = make(x, y, F[1])",
     (Op::JTrue, "x = R[a]; R[a] = nil; if x then pc = b end"),
     (Op::Add, "R[a] = R[b] + R[c]"),
     (Op::AddAlt, "R[c] = R[a] + R[b]"),
-    (Op::AddSub, "R[a] = R[b] + R[c]
-R[a] = R[a] - R[d]"),
+    (Op::AddSub, "R[a] = R[b] + R[c] - R[d]"),
+    (Op::MulAdd, "R[a] = R[b] * R[c] + R[d]"),
+    (Op::MulSub, "R[a] = R[b] * R[c] - R[d]"),
+    (Op::MulSubR, "R[a] = R[d] - R[b] * R[c]"),
+    (Op::AddMod, "R[a] = (R[b] + R[c]) % R[d]"),
+    (Op::MulMod, "R[a] = R[b] * R[c] % R[d]"),
+    (Op::ModAdd, "R[a] = R[b] % R[c] + R[d]"),
+    (Op::ModMod, "R[a] = R[b] % R[c] % R[d]"),
+    (Op::AddAdd, "R[a] = R[b] + R[c] + R[d]"),
+    (Op::SubAdd, "R[a] = R[b] - R[c] + R[d]"),
+    (Op::SubSub, "R[a] = R[b] - R[c] - R[d]"),
+    (Op::LtJFalse, "x = R[a] < R[b]; R[d] = nil; if not x then pc = c end"),
+    (Op::LtJTrue, "x = R[a] < R[b]; R[d] = nil; if x then pc = c end"),
+    (Op::LeJFalse, "x = R[a] <= R[b]; R[d] = nil; if not x then pc = c end"),
+    (Op::LeJTrue, "x = R[a] <= R[b]; R[d] = nil; if x then pc = c end"),
+    (Op::GtJFalse, "x = R[a] > R[b]; R[d] = nil; if not x then pc = c end"),
+    (Op::GtJTrue, "x = R[a] > R[b]; R[d] = nil; if x then pc = c end"),
+    (Op::GeJFalse, "x = R[a] >= R[b]; R[d] = nil; if not x then pc = c end"),
+    (Op::GeJTrue, "x = R[a] >= R[b]; R[d] = nil; if x then pc = c end"),
+    (Op::EqJFalse, "x = R[a] == R[b]; R[d] = nil; if not x then pc = c end"),
+    (Op::EqJTrue, "x = R[a] == R[b]; R[d] = nil; if x then pc = c end"),
+    (Op::NeJFalse, "x = R[a] ~= R[b]; R[d] = nil; if not x then pc = c end"),
+    (Op::NeJTrue, "x = R[a] ~= R[b]; R[d] = nil; if x then pc = c end"),
+    (Op::MulAddK, "R[a] = R[b] * R[c] + K[d]"),
+    (Op::MulSubK, "R[a] = R[b] * R[c] - K[d]"),
+    (Op::MulSubRK, "R[a] = K[d] - R[b] * R[c]"),
+    (Op::AddModK, "R[a] = (R[b] + R[c]) % K[d]"),
+    (Op::MulModK, "R[a] = R[b] * R[c] % K[d]"),
+    (Op::ModAddK, "R[a] = R[b] % R[c] + K[d]"),
+    (Op::ModModK, "R[a] = R[b] % R[c] % K[d]"),
+    (Op::AddAddK, "R[a] = R[b] + R[c] + K[d]"),
+    (Op::SubAddK, "R[a] = R[b] - R[c] + K[d]"),
+    (Op::SubSubK, "R[a] = R[b] - R[c] - K[d]"),
+    (Op::AddSubK, "R[a] = R[b] + R[c] - K[d]"),
     (Op::Sub, "R[a] = R[b] - R[c]"),
     (Op::SubAlt, "R[c] = R[a] - R[b]"),
     (Op::Mul, "R[a] = R[b] * R[c]"),
@@ -383,6 +415,39 @@ fn operand_mask(op: Op) -> u8 {
         | Op::ForCheck
         | Op::ForNext
         | Op::AddSub
+        | Op::MulAdd
+        | Op::MulSub
+        | Op::MulSubR
+        | Op::AddMod
+        | Op::MulMod
+        | Op::ModAdd
+        | Op::ModMod
+        | Op::AddAdd
+        | Op::SubAdd
+        | Op::SubSub
+        | Op::LtJFalse
+        | Op::LtJTrue
+        | Op::LeJFalse
+        | Op::LeJTrue
+        | Op::GtJFalse
+        | Op::GtJTrue
+        | Op::GeJFalse
+        | Op::GeJTrue
+        | Op::EqJFalse
+        | Op::EqJTrue
+        | Op::NeJFalse
+        | Op::NeJTrue
+        | Op::MulAddK
+        | Op::MulSubK
+        | Op::MulSubRK
+        | Op::AddModK
+        | Op::MulModK
+        | Op::ModAddK
+        | Op::ModModK
+        | Op::AddAddK
+        | Op::SubAddK
+        | Op::SubSubK
+        | Op::AddSubK
         | Op::Call1
         | Op::Call2
         | Op::Call3
@@ -445,8 +510,14 @@ pub fn build(layout: &Layout, version: LuaVersion, weights: &Weights) -> String 
         let weight = weights.get(op as usize).copied().unwrap_or(0);
         // Mutated opcodes absent from this program need no runtime handler. This
         // keeps dispatch depth and generated source size proportional to actual
-        // mutations rather than the full set of supported variants.
-        if weight == 0 && is_mutation_variant(op) {
+        // mutations rather than the full set of supported variants. Super
+        // opcodes follow the same rule: a fused handler is only emitted when
+        // the optimizer actually produced that fusion.
+        if weight == 0
+            && (is_mutation_variant(op)
+                || super::opcodes::is_arith_super(op)
+                || super::opcodes::is_cmp_jump(op))
+        {
             continue;
         }
         let body = runtime_calls::body(op)
