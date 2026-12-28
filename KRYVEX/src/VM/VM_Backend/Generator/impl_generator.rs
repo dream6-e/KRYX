@@ -475,7 +475,7 @@ let obf_s_protos = rng.format_num(s_protos);
 let obf_s_debug = rng.format_num(s_debug);
 let obf_s_ret = rng.format_num(s_ret);
 let tag_bool_obf=rng.obfuscate_num(const_tags[1] as i64,2,&keys);let tag_num_obf=rng.obfuscate_num(const_tags[2] as i64,2,&keys);let tag_str_obf=rng.obfuscate_num(const_tags[3] as i64,2,&keys);let fn_skip_pad=rng.name();
-let kisa_inst_body = Kisa::lua_instruction_body(&fn_c,&var_p,&var_a2,&fn_a5,external);
+let kisa_inst_body = Kisa::lua_instruction_body(&fn_c,&var_p,&var_a2,&fn_a5,&fn_dec_num,&global_numbers,external);
 let mut block_dec_chunk = format!(
 "local function {fn_skip_pad}() local n_={fn_a3}();for i_=1,n_ do {fn_a3}() end end;local function {fn_dec_chunk}() \
 local {fn_c}, {t}, {var_state} = {{}}, nil, {obf_s_init}; \

@@ -27,6 +27,7 @@ pub fn write_section(
     rng: &mut StdRng,
     inst_count: u32,
     records: &[(u32, u8, u32, u32, usize)],
+    reg: &mut dyn FnMut(u32) -> u32,
 ) {
     debug_assert_eq!(inst_count as usize, records.len());
     let mut groups: Vec<Vec<u32>> = vec![Vec::new(); 12];
@@ -90,12 +91,17 @@ pub fn write_section(
         rng.random_range(5..=27) as u32,
     ];
 
+    let packed_params = rots[0] | (rots[1] << 5) | (rots[2] << 10) | ((minv as u32) << 15) | ((madd as u32) << 23);
+    let slot_a = reg(mask_a);
+    let slot_b = reg(mask_b);
+    let slot_c = reg(mask_c);
+    let slot_p = reg(packed_params);
     let mut header = Vec::new();
     header.extend_from_slice(&order);
-    header.extend_from_slice(&mask_a.to_le_bytes());
-    header.extend_from_slice(&mask_b.to_le_bytes());
-    header.extend_from_slice(&mask_c.to_le_bytes());
-    header.extend_from_slice(&[minv, madd, rots[0] as u8, rots[1] as u8, rots[2] as u8]);
+    header.extend_from_slice(&slot_a.to_le_bytes());
+    header.extend_from_slice(&slot_b.to_le_bytes());
+    header.extend_from_slice(&slot_c.to_le_bytes());
+    header.extend_from_slice(&slot_p.to_le_bytes());
     header.push(active_groups.len() as u8);
     for &(g, raw_code) in &active_groups {
         header.extend_from_slice(&raw_code.to_le_bytes());
@@ -145,7 +151,7 @@ pub fn write_section(
     }
 }
 
-pub fn lua_instruction_body(fn_c: &str, p_var: &str, pos_var: &str, read_u32_fn: &str, external: bool) -> String {
+pub fn lua_instruction_body(fn_c: &str, p_var: &str, pos_var: &str, read_u32_fn: &str, dec_fn: &str, gn_var: &str, external: bool) -> String {
     let copy_code = if external {
         format!("local bb_=buffer.create(nbytes_);buffer.copy(bb_,0,{p_var},start_,nbytes_); {pos_var}=start_+nbytes_;")
     } else {
@@ -157,10 +163,12 @@ local start_=__POS__; local nbytes_=hlen_+cnt_*11;
 __COPY__
 local ru32_=buffer.readu32; local ru8_=buffer.readu8;
 local ord_={ru8_(bb_,0),ru8_(bb_,1),ru8_(bb_,2),ru8_(bb_,3)};
-local ma_=ru32_(bb_,4); local mb_=ru32_(bb_,8); local mc_=ru32_(bb_,12);
-local minv_=ru8_(bb_,16); local madd_=ru8_(bb_,17);
-local rta_=ru8_(bb_,18); local rtb_=ru8_(bb_,19); local rtc_=ru8_(bb_,20);
-local hp_=21; local gc_=ru8_(bb_,hp_); hp_=hp_+1; local D_={};
+local sa_=ru32_(bb_,4); local sb_=ru32_(bb_,8); local sc_=ru32_(bb_,12); local sp_=ru32_(bb_,16);
+local ma_=__DEC__(__GN__[sa_+1],sa_); local mb_=__DEC__(__GN__[sb_+1],sb_); local mc_=__DEC__(__GN__[sc_+1],sc_);
+local prm_=__DEC__(__GN__[sp_+1],sp_);
+local rta_=prm_%32; local rtb_=math.floor(prm_/32)%32; local rtc_=math.floor(prm_/1024)%32;
+local minv_=math.floor(prm_/32768)%256; local madd_=math.floor(prm_/8388608)%256;
+local hp_=21; local gc_=ru8_(bb_,20); local D_={};
 for g_=1,gc_ do
  local code_=ru32_(bb_,hp_); local n_=ru8_(bb_,hp_+4); hp_=hp_+5;
  local arr_={}; for j_=1,n_ do arr_[j_]=ru32_(bb_,hp_); hp_=hp_+4 end;
@@ -200,6 +208,8 @@ end;"#;
         .replace("__R32__", read_u32_fn)
         .replace("__POS__", pos_var)
         .replace("__COPY__", &copy_code)
+        .replace("__DEC__", dec_fn)
+        .replace("__GN__", gn_var)
 }
 
 #[cfg(test)]
@@ -212,7 +222,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(99);
         let records = vec![(80_001u32, 1u8, 2u32, 3u32, 0usize), (80_002, 4, 5, 6, 0)];
         let mut out = Vec::new();
-        write_section(&mut out, &mut rng, 2, &records);
+        write_section(&mut out, &mut rng, 2, &records, &mut |v| v);
         let hlen = u32::from_le_bytes([out[4], out[5], out[6], out[7]]) as usize;
         assert_eq!(out.len(), 8 + hlen + 2 * 11);
         for &field in &out[8..12] { assert!((1..=4).contains(&field)); }

@@ -1186,7 +1186,14 @@ fn rewrite_chunk(
     for rec in &mut exec_records {
         if let Some(&mapped_id) = kisa_map.get(&rec.0) { rec.0 = mapped_id; }
     }
-    Kisa::write_section(w, rng, inst_count, &exec_records);
+    {
+        let mut reg = |v: u32| -> u32 {
+            let idx = numbers.len() as u32;
+            numbers.push((v as f64).to_bits());
+            idx
+        };
+        Kisa::write_section(w, rng, inst_count, &exec_records, &mut reg);
+    }
 
     Fusion::write_pad(w, rng, 20);
     let const_count = local_consts.len() as u32;
