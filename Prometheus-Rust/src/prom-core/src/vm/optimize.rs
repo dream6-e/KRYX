@@ -17,25 +17,32 @@ struct Out {
 }
 
 fn is_unary(op: Op) -> bool {
-    matches!(op, Op::Not | Op::Neg | Op::Len)
+    matches!(op, Op::Not | Op::Neg | Op::Len | Op::NotAlt)
 }
 
 fn is_binary(op: Op) -> bool {
     matches!(
         op,
         Op::Add
+            | Op::AddAlt
             | Op::Sub
+            | Op::SubAlt
             | Op::Mul
+            | Op::MulAlt
             | Op::Div
+            | Op::DivAlt
             | Op::IDiv
             | Op::Mod
             | Op::Pow
             | Op::Concat
+            | Op::ConcatAlt
             | Op::Lt
+            | Op::LtAlt
             | Op::Le
             | Op::Gt
             | Op::Ge
             | Op::Eq
+            | Op::EqAlt
             | Op::Ne
     )
 }
@@ -58,15 +65,36 @@ fn is_return(op: Op) -> bool {
     )
 }
 
+fn destination_index(op: Op) -> usize {
+    match op {
+        Op::LoadAlt | Op::MoveAlt | Op::NotAlt => 1,
+        Op::GetTableAlt
+        | Op::AddAlt
+        | Op::SubAlt
+        | Op::MulAlt
+        | Op::DivAlt
+        | Op::ConcatAlt
+        | Op::LtAlt
+        | Op::EqAlt => 2,
+        _ => 0,
+    }
+}
+
+fn destination(ins: &Ins) -> Option<i64> {
+    ins.args.get(destination_index(ins.op)).map(Arg::num)
+}
+
 fn is_write(op: Op) -> bool {
     matches!(
         op,
         Op::Load
+            | Op::LoadAlt
             | Op::Cell
             | Op::GetCell
             | Op::GetUp
             | Op::Global
             | Op::GetTable
+            | Op::GetTableAlt
             | Op::Table
             | Op::Args
             | Op::Take
@@ -80,17 +108,20 @@ fn producer(ins: &Ins) -> Option<i64> {
     if matches!(
         ins.op,
         Op::Load
+            | Op::LoadAlt
             | Op::Nil
             | Op::Global
             | Op::GetUp
             | Op::GetCell
             | Op::GetTable
+            | Op::GetTableAlt
             | Op::Not
             | Op::Neg
             | Op::Len
+            | Op::NotAlt
     ) || is_binary(ins.op)
     {
-        return Some(ins.args[0].num());
+        return destination(ins);
     }
     if is_call(ins.op) && ins.args.get(3).map(|a| a.num()) == Some(1) {
         return Some(ins.args[0].num());
@@ -121,9 +152,10 @@ fn update_nil(state: &mut HashSet<u32>, ins: &Ins) {
         state.insert(ins.args[0].num() as u32);
         return;
     }
-    if op == Op::Move {
-        let dst = ins.args[0].num() as u32;
-        let src = ins.args[1].num() as u32;
+    if op == Op::Move || op == Op::MoveAlt {
+        let (dst_index, src_index) = if op == Op::MoveAlt { (1, 0) } else { (0, 1) };
+        let dst = ins.args[dst_index].num() as u32;
+        let src = ins.args[src_index].num() as u32;
         if state.contains(&src) {
             state.insert(dst);
         } else {
@@ -169,7 +201,9 @@ fn update_nil(state: &mut HashSet<u32>, ins: &Ins) {
         return;
     }
     if is_write(op) {
-        state.remove(&(ins.args[0].num() as u32));
+        if let Some(dst) = destination(ins) {
+            state.remove(&(dst as u32));
+        }
         return;
     }
     if op == Op::Jmp
@@ -177,6 +211,7 @@ fn update_nil(state: &mut HashSet<u32>, ins: &Ins) {
         || op == Op::SetUp
         || op == Op::SetGlobal
         || op == Op::SetTable
+        || op == Op::SetTableAlt
         || is_tail_call(op)
         || is_return(op)
     {
@@ -471,8 +506,10 @@ fn is_hazard(op: Op) -> bool {
     !matches!(
         op,
         Op::Load
+            | Op::LoadAlt
             | Op::Nil
             | Op::Move
+            | Op::MoveAlt
             | Op::Clear
             | Op::ClearS
             | Op::Jmp
@@ -506,10 +543,12 @@ fn reads_reg(proto: &Proto, ins: &Ins, r: u32) -> bool {
     let eq = |i: usize| num(i) == Some(r);
     match ins.op {
         Op::Move | Op::Cell | Op::GetCell | Op::SetUp | Op::SetGlobal | Op::Take => eq(1),
+        Op::MoveAlt => eq(0),
         Op::SetCell => eq(0) || eq(1),
         Op::IterCheck => eq(0),
         Op::GetTable => eq(1) || eq(2),
-        Op::CheckMethod | Op::SetTable => eq(0) || eq(1) || eq(2),
+        Op::GetTableAlt => eq(0) || eq(1),
+        Op::CheckMethod | Op::SetTable | Op::SetTableAlt => eq(0) || eq(1) || eq(2),
         Op::Expand => {
             eq(0)
                 || list_has_reg(ins, 2, r)
@@ -530,21 +569,44 @@ fn reads_reg(proto: &Proto, ins: &Ins, r: u32) -> bool {
         Op::Return3 => eq(0) || eq(1) || eq(2),
         Op::JTrue | Op::JFalse => eq(0),
         Op::Add
+        | Op::AddAlt
         | Op::Sub
+        | Op::SubAlt
         | Op::Mul
+        | Op::MulAlt
         | Op::Div
+        | Op::DivAlt
         | Op::IDiv
         | Op::Mod
         | Op::Pow
         | Op::Concat
+        | Op::ConcatAlt
         | Op::Lt
+        | Op::LtAlt
         | Op::Le
         | Op::Gt
         | Op::Ge
         | Op::Eq
-        | Op::Ne => eq(1) || eq(2),
+        | Op::EqAlt
+        | Op::Ne => {
+            if matches!(
+                ins.op,
+                Op::AddAlt
+                    | Op::SubAlt
+                    | Op::MulAlt
+                    | Op::DivAlt
+                    | Op::ConcatAlt
+                    | Op::LtAlt
+                    | Op::EqAlt
+            ) {
+                eq(0) || eq(1)
+            } else {
+                eq(1) || eq(2)
+            }
+        }
         Op::AddSub => eq(1) || eq(2) || eq(3),
         Op::Not | Op::Neg | Op::Len => eq(1),
+        Op::NotAlt => eq(0),
         Op::ForPrep => eq(0) || eq(1) || eq(2),
         Op::ForCheck => eq(1) || eq(2) || eq(3),
         Op::ForNext => eq(0) || eq(1) || (num(2) != Some(0) && eq(2)),
@@ -566,6 +628,7 @@ fn reads_reg(proto: &Proto, ins: &Ins, r: u32) -> bool {
             }
         }
         Op::Load
+        | Op::LoadAlt
         | Op::Nil
         | Op::Clear
         | Op::ClearS
@@ -622,6 +685,15 @@ fn writes_reg(proto: &Proto, ins: &Ins, r: u32) -> bool {
         | Op::JTrue
         | Op::JFalse
         | Op::ForNext => dst == Some(r),
+        Op::LoadAlt | Op::MoveAlt | Op::NotAlt => num(1) == Some(r),
+        Op::GetTableAlt
+        | Op::AddAlt
+        | Op::SubAlt
+        | Op::MulAlt
+        | Op::DivAlt
+        | Op::ConcatAlt
+        | Op::LtAlt
+        | Op::EqAlt => num(2) == Some(r),
         Op::ForPrep => (0..3).any(|i| num(i) == Some(r)),
         Op::ClearS => list_has_reg(ins, 0, r),
         Op::Call | Op::Call0 | Op::Call1 | Op::Call2 | Op::Call3 => {
@@ -648,13 +720,13 @@ fn writes_reg(proto: &Proto, ins: &Ins, r: u32) -> bool {
 }
 
 fn preclears_reg(proto: &Proto, ins: &Ins, r: u32) -> bool {
-    let dest = ins.args.first().map(|a| a.num() as u32);
+    let dest = destination(ins).map(|d| d as u32);
     if dest != Some(r) {
         return false;
     }
     match ins.op {
         Op::Table | Op::Global => true,
-        Op::Cell | Op::GetTable | Op::Call => !reads_reg(proto, ins, r),
+        Op::Cell | Op::GetTable | Op::GetTableAlt | Op::Call => !reads_reg(proto, ins, r),
         Op::Call0 | Op::Call1 | Op::Call2 | Op::Call3 => {
             if ins.args.get(1).map(|a| a.num() as u32) == Some(r) {
                 return false;
@@ -719,7 +791,7 @@ fn drop_num(state: &mut [u64], reg: u32) {
 fn safe_transfer(proto: &Proto, ins: &Ins, state: &[u64]) -> Vec<u64> {
     let mut out = state.to_vec();
     let num = |i: usize| ins.args.get(i).map(|a| a.num() as u32);
-    let dst = num(0);
+    let dst = destination(ins).map(|d| d as u32);
     let clear_dst = |out: &mut Vec<u64>| {
         if let Some(d) = dst {
             safe_clear(out, d);
@@ -729,6 +801,18 @@ fn safe_transfer(proto: &Proto, ins: &Ins, state: &[u64]) -> Vec<u64> {
         Op::Load => {
             clear_dst(&mut out);
             if let (Some(d), Some(k)) = (dst, ins.args.get(1).map(|a| a.num() as usize)) {
+                if let Some(c) = proto.constants.get(k.saturating_sub(1)) {
+                    match c {
+                        KConst::Num(_) => num_mark(&mut out, d),
+                        KConst::Bool(_) | KConst::Nil => safe_mark(&mut out, d),
+                        KConst::Str(_) => {}
+                    }
+                }
+            }
+        }
+        Op::LoadAlt => {
+            clear_dst(&mut out);
+            if let (Some(d), Some(k)) = (dst, ins.args.first().map(|a| a.num() as usize)) {
                 if let Some(c) = proto.constants.get(k.saturating_sub(1)) {
                     match c {
                         KConst::Num(_) => num_mark(&mut out, d),
@@ -759,9 +843,10 @@ fn safe_transfer(proto: &Proto, ins: &Ins, state: &[u64]) -> Vec<u64> {
                 }
             }
         }
-        Op::Move => {
+        Op::Move | Op::MoveAlt => {
+            let src_index = if ins.op == Op::MoveAlt { 0 } else { 1 };
             if let Some(d) = dst {
-                if let Some(src) = num(1) {
+                if let Some(src) = num(src_index) {
                     if safe_get(state, src) {
                         if num_get(state, src) {
                             num_mark(&mut out, d);
@@ -807,10 +892,26 @@ fn safe_transfer(proto: &Proto, ins: &Ins, state: &[u64]) -> Vec<u64> {
                 }
             }
         }
-        Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow => {
+        Op::Add
+        | Op::AddAlt
+        | Op::Sub
+        | Op::SubAlt
+        | Op::Mul
+        | Op::MulAlt
+        | Op::Div
+        | Op::DivAlt
+        | Op::IDiv
+        | Op::Mod
+        | Op::Pow => {
+            let (left_index, right_index) =
+                if matches!(ins.op, Op::AddAlt | Op::SubAlt | Op::MulAlt | Op::DivAlt) {
+                    (0, 1)
+                } else {
+                    (1, 2)
+                };
             if let Some(d) = dst {
-                let left = num(1).map(|r| num_get(state, r)).unwrap_or(false);
-                let right = num(2).map(|r| num_get(state, r)).unwrap_or(false);
+                let left = num(left_index).map(|r| num_get(state, r)).unwrap_or(false);
+                let right = num(right_index).map(|r| num_get(state, r)).unwrap_or(false);
                 if left && right {
                     num_mark(&mut out, d);
                 } else {
@@ -830,7 +931,16 @@ fn safe_transfer(proto: &Proto, ins: &Ins, state: &[u64]) -> Vec<u64> {
                 }
             }
         }
-        Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq | Op::Ne | Op::Not => {
+        Op::Lt
+        | Op::LtAlt
+        | Op::Le
+        | Op::Gt
+        | Op::Ge
+        | Op::Eq
+        | Op::EqAlt
+        | Op::Ne
+        | Op::Not
+        | Op::NotAlt => {
             if let Some(d) = dst {
                 safe_mark(&mut out, d);
             }
@@ -845,6 +955,7 @@ fn safe_transfer(proto: &Proto, ins: &Ins, state: &[u64]) -> Vec<u64> {
             }
         }
         Op::Concat
+        | Op::ConcatAlt
         | Op::Len
         | Op::Global
         | Op::GlobalV
@@ -852,6 +963,7 @@ fn safe_transfer(proto: &Proto, ins: &Ins, state: &[u64]) -> Vec<u64> {
         | Op::GetCell
         | Op::GetUp
         | Op::GetTable
+        | Op::GetTableAlt
         | Op::GetSort
         | Op::Table
         | Op::Args
@@ -880,6 +992,7 @@ fn safe_transfer(proto: &Proto, ins: &Ins, state: &[u64]) -> Vec<u64> {
         | Op::SetUp
         | Op::SetGlobal
         | Op::SetTable
+        | Op::SetTableAlt
         | Op::Expand
         | Op::CheckMethod
         | Op::IterCheck

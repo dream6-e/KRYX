@@ -48,8 +48,20 @@ fn probe_text(rng: &mut Rng) -> String {
     s
 }
 
+fn random_state_labels(rng: &mut Rng, count: usize) -> Vec<i64> {
+    let mut labels = Vec::with_capacity(count);
+    while labels.len() < count {
+        let label = rng.range(1, 9_999);
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    labels
+}
+
 fn sanity_check(rng: &mut Rng) -> String {
     let passes = rng.range(1, 10);
+    let state_labels = random_state_labels(rng, (passes + 1) as usize);
     let mut answers = Vec::new();
     for _ in 0..passes {
         answers.push(rng.range(1, 1 << 24) % 2 == 1);
@@ -57,26 +69,32 @@ fn sanity_check(rng: &mut Rng) -> String {
     let primary = random_text(rng);
 
     let mut s = String::new();
-    s.push_str(&format!("do local valid = '{}';", primary));
-    s.push_str(&format!("for i = 0, {} do\n", passes));
+    s.push_str(&format!("do local valid = '{}';\n", primary));
+    let state_ids = state_labels
+        .iter()
+        .map(|label| label.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    s.push_str(&format!("    local state_ids = {{{}}};\n", state_ids));
+    s.push_str("    for state_index = 1, #state_ids do\n");
+    s.push_str("        local i = state_ids[state_index]\n");
     for i in 0..=passes {
+        let label = state_labels[i as usize];
         if i == 0 {
-            s.push_str("        if i == 0 then\n");
+            s.push_str(&format!("        if i == {} then\n", label));
             s.push_str(&format!("            if valid ~= '{}' then\n", primary));
-            s.push_str(
-                "                local function f() pcall(f); pcall(f) end; pcall(f)\n",
-            );
+            s.push_str("                local function f() pcall(f); pcall(f) end; pcall(f)\n");
             s.push_str("            end\n");
             s.push_str(&format!("            valid = {};\n", tf(answers[0])));
         } else if i == 1 {
-            s.push_str("        elseif i == 1 then\n");
+            s.push_str(&format!("        elseif i == {} then\n", label));
             s.push_str(&format!(
                 "            if valid == {} then\n",
                 tf(answers[0])
             ));
             s.push_str("            end\n");
         } else {
-            s.push_str(&format!("        elseif i == {} then\n", i));
+            s.push_str(&format!("        elseif i == {} then\n", label));
             if i % 2 == 0 {
                 let index = i.min(passes);
                 s.push_str(&format!(
@@ -90,9 +108,7 @@ fn sanity_check(rng: &mut Rng) -> String {
                     tf(answers[index as usize - 1])
                 ));
                 s.push_str("            else\n");
-                s.push_str(
-                    "                local function f() pcall(f); pcall(f) end; pcall(f)\n",
-                );
+                s.push_str("                local function f() pcall(f); pcall(f) end; pcall(f)\n");
                 s.push_str("            end\n");
             }
         }
@@ -354,5 +370,38 @@ mod tests {
         let mut rng = Rng::new(7);
         let t = probe_text(&mut rng);
         assert!(!t.bytes().all(|b| b.is_ascii_digit()));
+    }
+
+    #[test]
+    fn sanity_check_uses_unique_one_to_four_digit_state_labels() {
+        let code = sanity_check(&mut Rng::new(19));
+        let declaration = code
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("local state_ids = {"))
+            .expect("state label table");
+        let values = declaration.strip_suffix("};").expect("table terminator");
+        let labels: Vec<i64> = values
+            .split(", ")
+            .map(|value| value.parse().expect("numeric state label"))
+            .collect();
+
+        assert!((2..=11).contains(&labels.len()));
+        assert!(labels.iter().all(|label| (1..=9_999).contains(label)));
+        let mut unique = labels.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), labels.len());
+
+        let branch_labels: Vec<i64> = code
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                let value = line
+                    .strip_prefix("if i == ")
+                    .or_else(|| line.strip_prefix("elseif i == "))?;
+                value.strip_suffix(" then")?.parse().ok()
+            })
+            .collect();
+        assert_eq!(branch_labels, labels);
     }
 }

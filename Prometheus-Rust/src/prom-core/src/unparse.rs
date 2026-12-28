@@ -25,47 +25,6 @@ pub struct Unparser {
     pub literal_parens: f64,
     line_cursor: u32,
     spans: Vec<Span>,
-    /// set while emitting an expression that gets wrapped in `[`...`]`
-    /// (index brackets, table keys): long-bracket strings are banned
-    /// there because `[` + `[=[` lexes as a level-0 long string.
-    no_long_strings: bool,
-}
-
-/// Emit `value` as a long-bracket string when that avoids escape noise
-/// (base85 payloads are full of `"` and `\`), else None for the quoted
-/// form. Level selection mirrors `pack::loader::bracketed`: level >= 1
-/// (Lua 5.1 rejects nested `[[`), and the closer must occur neither in
-/// the value nor across the value/closer boundary. Values containing CR
-/// are excluded (long strings normalize CR/CRLF on read) and non-UTF-8
-/// values fall back; a leading LF is doubled because the reader skips
-/// the first newline after the opener.
-fn long_string(value: &[u8]) -> Option<String> {
-    if value.contains(&b'\r')
-        || !value.contains(&b'"') && !value.contains(&b'\\')
-    {
-        return None;
-    }
-    let text = std::str::from_utf8(value).ok()?;
-    let mut level = 1usize;
-    let close = loop {
-        let close = format!("]{}]", "=".repeat(level));
-        let mut joined = String::with_capacity(text.len() + close.len());
-        joined.push_str(text);
-        joined.push_str(&close);
-        if joined.find(&close) == Some(text.len()) {
-            break close;
-        }
-        level += 1;
-    };
-    let open = format!("[{}[", "=".repeat(level));
-    let mut out = String::with_capacity(open.len() + text.len() + close.len() + 1);
-    out.push_str(&open);
-    if text.starts_with('\n') {
-        out.push('\n');
-    }
-    out.push_str(text);
-    out.push_str(&close);
-    Some(out)
 }
 
 impl Unparser {
@@ -86,7 +45,6 @@ impl Unparser {
             literal_parens: 0.2,
             line_cursor: 1,
             spans: Vec::new(),
-            no_long_strings: false,
         }
     }
 
@@ -815,14 +773,10 @@ impl Unparser {
         tabs: usize,
         rng: &mut Rng,
     ) -> Result<(), Error> {
-        // A Call base never needs parens (`f()()` parses left-assoc), and
-        // a source-parenthesised base gets its pair from `expression()`
-        // itself -- wrapping again would double them up, as in
-        // `return(((function() ... end))())()` for `(function() ... end)()()`.
         let simple = matches!(
             ast.node(base).kind,
-            Kind::Index { .. } | Kind::Var { .. } | Kind::Global { .. } | Kind::Call { .. }
-        ) || ast.node(base).paren;
+            Kind::Index { .. } | Kind::Var { .. } | Kind::Global { .. }
+        );
         if simple {
             out.push_str(&self.expression(ast, base, Some(tabs), rng)?);
         } else {
@@ -831,22 +785,6 @@ impl Unparser {
             out.push(')');
         }
         Ok(())
-    }
-
-    /// Emit an expression that will be wrapped in `[`...`]`; long-bracket
-    /// strings are suppressed inside (see `no_long_strings`).
-    fn expression_in_brackets(
-        &mut self,
-        ast: &mut Ast,
-        id: NodeId,
-        tabbing: Option<usize>,
-        rng: &mut Rng,
-    ) -> Result<String, Error> {
-        let save = self.no_long_strings;
-        self.no_long_strings = true;
-        let r = self.expression(ast, id, tabbing, rng);
-        self.no_long_strings = save;
-        r
     }
 
     fn expression(
@@ -879,14 +817,7 @@ impl Unparser {
             Kind::Number { value } => Ok(self.number(value)),
             Kind::Global { name } | Kind::AssignGlobal { name } => Ok(name),
             Kind::Var { sym } | Kind::AssignVar { sym } => Ok(ast.sym_name(sym).to_string()),
-            Kind::Str { value } => Ok(match if self.no_long_strings {
-                None
-            } else {
-                long_string(&value)
-            } {
-                Some(s) => s,
-                None => format!("\"{}\"", escape(&value)),
-            }),
+            Kind::Str { value } => Ok(format!("\"{}\"", escape(&value))),
             Kind::Nil => Ok("nil".into()),
             Kind::Vararg => Ok("...".into()),
             Kind::Or { lhs, rhs } => {
@@ -1055,7 +986,19 @@ impl Unparser {
                 };
                 let mut b = self.expression(ast, base, tabbing, rng)?;
                 let bk = ast.node(base).kind.clone();
-                if matches!(bk, Kind::Vararg)
+                // `dot` only changes string-key output; numeric keys still use brackets.
+                let maybe_parenthesize_name = !ast.node(base).paren
+                    && matches!(
+                        &bk,
+                        Kind::Var { .. }
+                            | Kind::Global { .. }
+                            | Kind::AssignVar { .. }
+                            | Kind::AssignGlobal { .. }
+                    )
+                    && matches!(ast.node(index).kind, Kind::Number { .. })
+                    && rng.f() < 0.5;
+                if maybe_parenthesize_name
+                    || matches!(bk, Kind::Vararg)
                     || self.prec(ast, base) > self.prec(ast, id)
                     || matches!(bk, Kind::Str { .. } | Kind::Number { .. } | Kind::Nil)
                 {
@@ -1065,7 +1008,7 @@ impl Unparser {
                     if let Kind::Str { value } = ast.node(index).kind.clone() {
                         if let Ok(s) = std::str::from_utf8(&value) {
                             if !self.is_valid_identifier(s) {
-                                let idx = self.expression_in_brackets(ast, index, tabbing, rng)?;
+                                let idx = self.expression(ast, index, tabbing, rng)?;
                                 return Ok(format!("{}[{}]", b, idx));
                             }
                             let t = self.tag(s.to_string(), index, ast);
@@ -1073,7 +1016,7 @@ impl Unparser {
                         }
                     }
                 }
-                let idx = self.expression_in_brackets(ast, index, tabbing, rng)?;
+                let idx = self.expression(ast, index, tabbing, rng)?;
                 Ok(format!("{}[{}]", b, idx))
             }
             Kind::Call { base, args } => {
@@ -1110,7 +1053,11 @@ impl Unparser {
             }
             Kind::Table { entries } => {
                 if entries.is_empty() {
-                    return Ok("{}".into());
+                    return Ok(if rng.f() < 0.5 {
+                        "({})".to_string()
+                    } else {
+                        "{}".to_string()
+                    });
                 }
                 let inline = entries.len() <= 3;
                 let table_tabbing = tabbing.unwrap_or(0) + 1;
@@ -1144,7 +1091,7 @@ impl Unparser {
                                         out.push_str(&t);
                                     } else {
                                         out.push('[');
-                                        out.push_str(&self.expression_in_brackets(
+                                        out.push_str(&self.expression(
                                             ast,
                                             key,
                                             Some(table_tabbing),
@@ -1154,7 +1101,7 @@ impl Unparser {
                                     }
                                 } else {
                                     out.push('[');
-                                    out.push_str(&self.expression_in_brackets(
+                                    out.push_str(&self.expression(
                                         ast,
                                         key,
                                         Some(table_tabbing),
@@ -1164,7 +1111,7 @@ impl Unparser {
                                 }
                             } else {
                                 out.push('[');
-                                out.push_str(&self.expression_in_brackets(
+                                out.push_str(&self.expression(
                                     ast,
                                     key,
                                     Some(table_tabbing),
@@ -1481,4 +1428,76 @@ pub fn render(
     let code = output.concat();
     let map = SourceMap::build(ast, &origins, line, include_sources);
     Ok((code, map))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::Parser;
+
+    #[test]
+    fn parenthesizes_half_of_variable_numeric_indexes() {
+        let source = "local t = {}; t[13] = 1; return t[13]";
+        let mut parenthesized = 0usize;
+        let mut total = 0usize;
+
+        for seed in 1..=1024i64 {
+            let mut ast = Ast::new();
+            let sid = ast.source("test", Some(source.as_bytes().to_vec()), false);
+            ast.root =
+                Parser::parse_top(&mut ast, source.as_bytes(), sid, LuaVersion::Lua51, false)
+                    .unwrap();
+            if seed % 2 == 0 {
+                let indexes = ast.collect(ast.root);
+                for index in indexes {
+                    if let Kind::Index { dot, .. } | Kind::AssignIndex { dot, .. } =
+                        &mut ast.node_mut(index).kind
+                    {
+                        // `dot` is only a string-key formatting preference; numeric indexes
+                        // are still emitted with brackets either way.
+                        *dot = true;
+                    }
+                }
+            }
+
+            let mut unparser = Unparser::new(LuaVersion::Lua51, false, false, true);
+            unparser.literal_parens = 0.0;
+            let mut rng = Rng::new(seed);
+            let (output, _) = unparser.unparse(&mut ast, &mut rng).unwrap();
+            let count = output.matches(")[13]").count();
+            assert!(count <= 2, "{}", output);
+            parenthesized += count;
+            total += 2;
+        }
+
+        let rate = parenthesized as f64 / total as f64;
+        assert!((0.47..=0.53).contains(&rate), "parenthesized rate: {rate}");
+    }
+
+    #[test]
+    fn parenthesizes_half_of_empty_tables() {
+        let source = "local a = {}; local b = {}; local c = {}; local d = {}; return {}";
+        let table_count = 5usize;
+        let mut parenthesized = 0usize;
+        let mut total = 0usize;
+
+        for seed in 1..=1024i64 {
+            let mut ast = Ast::new();
+            let sid = ast.source("test", Some(source.as_bytes().to_vec()), false);
+            ast.root =
+                Parser::parse_top(&mut ast, source.as_bytes(), sid, LuaVersion::Lua51, false)
+                    .unwrap();
+
+            let mut unparser = Unparser::new(LuaVersion::Lua51, false, false, true);
+            let mut rng = Rng::new(seed);
+            let (output, _) = unparser.unparse(&mut ast, &mut rng).unwrap();
+            let count = output.matches("({})").count();
+            assert!(count <= table_count, "{}", output);
+            parenthesized += count;
+            total += table_count;
+        }
+
+        let rate = parenthesized as f64 / total as f64;
+        assert!((0.47..=0.53).contains(&rate), "parenthesized rate: {rate}");
+    }
 }

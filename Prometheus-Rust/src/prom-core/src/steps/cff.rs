@@ -81,4 +81,3 @@ impl Step for Cff {
         Ok(None)
     }
 }
-

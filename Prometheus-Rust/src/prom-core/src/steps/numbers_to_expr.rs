@@ -1,6 +1,7 @@
 // Numbers To Expressions step
 
 use crate::ast::*;
+use crate::lex::LuaVersion;
 use crate::num;
 use crate::pipeline::StepSpec;
 use crate::rng::Rng;
@@ -28,11 +29,7 @@ impl NumbersToExpressions {
         let d = [
             Setting::num("Threshold", 1.0).min(0.0).max(1.0),
             Setting::num("InternalThreshold", 0.2).min(0.0).max(0.8),
-            Setting::enumeration(
-                "Mode",
-                "compact",
-                &["compact", "expression"],
-            ),
+            Setting::enumeration("Mode", "compact", &["compact", "expression"]),
             Setting::num("MinDigits", 0.0).min(0.0).max(20.0),
             Setting::num("HexChance", 0.5).min(0.0).max(1.0),
             Setting::boolean("NumberRepresentationMutation", false)
@@ -75,37 +72,60 @@ struct Gen<'a> {
     internal: f64,
     min_digits: usize,
     hex_chance: f64,
+    allow_hex_underscores: bool,
 }
 
 const TWO_POW_53: f64 = 9007199254740992.0;
+const HEX_UNDERSCORE_CHANCE: f64 = 0.4;
+
+/// Add one or two separators between hex digits on a subset of literals.
+/// Lua 5.1 does not accept numeric separators, so callers only enable this for Luau.
+fn maybe_add_hex_underscores(rng: &mut Rng, digits: &mut Vec<u8>, enabled: bool) {
+    if !enabled || digits.len() < 2 || rng.f() >= HEX_UNDERSCORE_CHANCE {
+        return;
+    }
+
+    let mut positions: Vec<usize> = (1..digits.len()).collect();
+    rng.shuffle(&mut positions);
+    let count = 1 + rng.below(positions.len().min(2));
+    positions.truncate(count);
+    positions.sort_unstable_by(|a, b| b.cmp(a));
+    for position in positions {
+        digits.insert(position, b'_');
+    }
+}
 
 /// `0x1A3f` with the case of every hex letter picked at random.
 /// Negative values come out as `-0x…` (unary minus on a hex literal, which both
 /// Lua 5.1 and Luau accept). Returns `None` when the text does not read back as
 /// the very same double.
-fn hex_text(rng: &mut Rng, val: f64) -> Option<Vec<u8>> {
+fn hex_text(rng: &mut Rng, val: f64, allow_underscores: bool) -> Option<Vec<u8>> {
     if val != val.floor() || val.abs() > TWO_POW_53 {
         return None;
     }
-    let mut text = String::new();
+    let mut prefix = Vec::new();
     if val < 0.0 {
-        text.push('-');
+        prefix.push(b'-');
     }
-    text.push('0');
-    text.push(if rng.below(2) == 0 { 'x' } else { 'X' });
-    for c in format!("{:X}", val.abs() as u64).into_bytes() {
+    prefix.push(b'0');
+    prefix.push(if rng.below(2) == 0 { b'x' } else { b'X' });
+
+    let mut digits = format!("{:X}", val.abs() as u64).into_bytes();
+    for c in &mut digits {
         if c.is_ascii_alphabetic() && rng.below(2) == 0 {
-            text.push((c as char).to_ascii_lowercase());
-        } else {
-            text.push(c as char);
+            *c = c.to_ascii_lowercase();
         }
     }
-    let bytes = text.into_bytes();
-    if num::tonumber(&bytes) == Some(val) {
-        Some(bytes)
-    } else {
-        None
+    let digit_start = prefix.len();
+    prefix.extend_from_slice(&digits);
+    if num::tonumber(&prefix) != Some(val) {
+        return None;
     }
+
+    maybe_add_hex_underscores(rng, &mut digits, allow_underscores);
+    prefix.truncate(digit_start);
+    prefix.extend_from_slice(&digits);
+    Some(prefix)
 }
 
 /// `314e-2` for `3.14`: shift the decimal point by a random exponent and keep
@@ -169,7 +189,7 @@ impl<'a> Gen<'a> {
         // next to `42` reads less like a machine translation than a file where
         // every single number is hex.
         if hex_allowed && self.rng.f() < self.hex_chance {
-            if let Some(t) = hex_text(self.rng, val) {
+            if let Some(t) = hex_text(self.rng, val, self.allow_hex_underscores) {
                 return ast.num_raw(t);
             }
         }
@@ -209,15 +229,19 @@ impl<'a> Gen<'a> {
                     if val.fract() != 0.0 || val < 0.0 || val > u32::MAX as f64 {
                         return ast.num(val);
                     }
-                    let text = format!("0x{:X}", val as u64);
-                    let mut out = Vec::with_capacity(text.len());
-                    for c in text.bytes() {
+                    let _ = self.rng.f(); // preserve the old draw for the leading `0`
+                    let x = if self.rng.f() > 0.5 { b'X' } else { b'x' };
+                    let mut digits = format!("{:X}", val as u64).into_bytes();
+                    for c in &mut digits {
                         if self.rng.f() > 0.5 {
-                            out.push(c.to_ascii_uppercase());
+                            *c = c.to_ascii_uppercase();
                         } else {
-                            out.push(c.to_ascii_lowercase());
+                            *c = c.to_ascii_lowercase();
                         }
                     }
+                    maybe_add_hex_underscores(self.rng, &mut digits, self.allow_hex_underscores);
+                    let mut out = vec![b'0', x];
+                    out.extend_from_slice(&digits);
                     return ast.num_raw(out);
                 }
                 "binary" => {
@@ -368,6 +392,7 @@ impl Step for NumbersToExpressions {
                 internal: self.internal_threshold,
                 min_digits: self.min_digits,
                 hex_chance: self.hex_chance,
+                allow_hex_underscores: ctx.cfg.lua_version == LuaVersion::LuaU,
             },
             threshold: self.threshold,
             compact: self.compact,
@@ -407,6 +432,7 @@ mod tests {
                 internal: 0.2,
                 min_digits: 0,
                 hex_chance: 1.0,
+                allow_hex_underscores: false,
             };
             let node = g.create(&mut ast, val, 16);
             let raw = raw_of(node, &ast);
@@ -420,6 +446,80 @@ mod tests {
                 assert_eq!(num::tonumber(text.as_bytes()), Some(val), "{}", text);
             }
         }
+    }
+
+    #[test]
+    fn hex_literals_get_random_separators_for_luau_only() {
+        let value = 0xABCDEF as f64;
+        let mut rng = Rng::new(12345);
+        let mut separated = 0usize;
+        let mut layouts = std::collections::HashSet::new();
+        const SAMPLES: usize = 10_000;
+
+        for _ in 0..SAMPLES {
+            let text = hex_text(&mut rng, value, true).unwrap();
+            let text = String::from_utf8(text).unwrap();
+            let digits = &text[2..];
+            let positions: Vec<usize> = digits
+                .match_indices('_')
+                .map(|(position, _)| position)
+                .collect();
+            assert!(positions.len() <= 2, "{}", text);
+            if !positions.is_empty() {
+                separated += 1;
+                assert!((1..=2).contains(&positions.len()), "{}", text);
+                for &position in &positions {
+                    assert!(position > 0 && position + 1 < digits.len());
+                    assert!(digits.as_bytes()[position - 1].is_ascii_hexdigit());
+                    assert!(digits.as_bytes()[position + 1].is_ascii_hexdigit());
+                }
+                layouts.insert(positions);
+            }
+            let plain = text.replace('_', "");
+            assert_eq!(num::tonumber(plain.as_bytes()), Some(value));
+        }
+
+        let rate = separated as f64 / SAMPLES as f64;
+        assert!((0.37..=0.43).contains(&rate), "separator rate: {rate}");
+        assert!(layouts.len() >= 4, "separator positions were not varied");
+
+        for _ in 0..32 {
+            let text = hex_text(&mut rng, value, false).unwrap();
+            assert!(!text.contains(&b'_'));
+        }
+    }
+
+    #[test]
+    fn expression_mode_hex_mutation_can_add_separators() {
+        let value = 0xABCDEF as f64;
+        let mut rng = Rng::new(54321);
+        let formats = vec!["hex".to_string()];
+        let mut gen = Gen {
+            rng: &mut rng,
+            formats: &formats,
+            mutation: true,
+            internal: 0.2,
+            min_digits: 0,
+            hex_chance: 1.0,
+            allow_hex_underscores: true,
+        };
+        let mut ast = Ast::new();
+        let mut separated = 0usize;
+        const SAMPLES: usize = 1_000;
+
+        for _ in 0..SAMPLES {
+            let node = gen.create(&mut ast, value, 16);
+            let text = String::from_utf8(raw_of(node, &ast)).unwrap();
+            let separator_count = text.bytes().filter(|&byte| byte == b'_').count();
+            assert!(separator_count <= 2, "{}", text);
+            if separator_count > 0 {
+                separated += 1;
+            }
+            assert_eq!(num::tonumber(text.replace('_', "").as_bytes()), Some(value));
+        }
+
+        let rate = separated as f64 / SAMPLES as f64;
+        assert!((0.35..=0.45).contains(&rate), "separator rate: {rate}");
     }
 
     #[test]
