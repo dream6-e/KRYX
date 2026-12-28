@@ -163,6 +163,17 @@ R[a] = make(x, y, F[1])",
     (Op::SubAddK, "R[a] = R[b] - R[c] + K[d]"),
     (Op::SubSubK, "R[a] = R[b] - R[c] - K[d]"),
     (Op::AddSubK, "R[a] = R[b] + R[c] - K[d]"),
+    (Op::MulAddKAlt, "R[d] = R[a] * R[b] + K[c]"),
+    (Op::MulSubKAlt, "R[d] = R[a] * R[b] - K[c]"),
+    (Op::MulSubRKAlt, "R[d] = K[c] - R[a] * R[b]"),
+    (Op::AddModKAlt, "R[d] = (R[a] + R[b]) % K[c]"),
+    (Op::MulModKAlt, "R[d] = R[a] * R[b] % K[c]"),
+    (Op::ModAddKAlt, "R[d] = R[a] % R[b] + K[c]"),
+    (Op::ModModKAlt, "R[d] = R[a] % R[b] % K[c]"),
+    (Op::AddAddKAlt, "R[d] = R[a] + R[b] + K[c]"),
+    (Op::SubAddKAlt, "R[d] = R[a] - R[b] + K[c]"),
+    (Op::SubSubKAlt, "R[d] = R[a] - R[b] - K[c]"),
+    (Op::AddSubKAlt, "R[d] = R[a] + R[b] - K[c]"),
     (Op::Sub, "R[a] = R[b] - R[c]"),
     (Op::SubAlt, "R[c] = R[a] - R[b]"),
     (Op::Mul, "R[a] = R[b] * R[c]"),
@@ -448,6 +459,17 @@ fn operand_mask(op: Op) -> u8 {
         | Op::SubAddK
         | Op::SubSubK
         | Op::AddSubK
+        | Op::MulAddKAlt
+        | Op::MulSubKAlt
+        | Op::MulSubRKAlt
+        | Op::AddModKAlt
+        | Op::MulModKAlt
+        | Op::ModAddKAlt
+        | Op::ModModKAlt
+        | Op::AddAddKAlt
+        | Op::SubAddKAlt
+        | Op::SubSubKAlt
+        | Op::AddSubKAlt
         | Op::Call1
         | Op::Call2
         | Op::Call3
@@ -501,6 +523,17 @@ fn is_mutation_variant(op: Op) -> bool {
             | Op::LtAlt
             | Op::EqAlt
             | Op::NotAlt
+            | Op::MulAddKAlt
+            | Op::MulSubKAlt
+            | Op::MulSubRKAlt
+            | Op::AddModKAlt
+            | Op::MulModKAlt
+            | Op::ModAddKAlt
+            | Op::ModModKAlt
+            | Op::AddAddKAlt
+            | Op::SubAddKAlt
+            | Op::SubSubKAlt
+            | Op::AddSubKAlt
     )
 }
 

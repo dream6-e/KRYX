@@ -9,6 +9,7 @@ use super::{Arg, Ins, Proto};
 
 const SWAP_TWO: &[usize] = &[1, 0];
 const ROTATE_THREE: &[usize] = &[1, 2, 0];
+const ROTATE_FOUR: &[usize] = &[1, 2, 3, 0];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MutationStats {
@@ -36,6 +37,18 @@ fn variant(op: Op) -> Option<(Op, &'static [usize])> {
         Op::Eq => (Op::EqAlt, ROTATE_THREE),
         // [dst, src] -> [src, dst]
         Op::Not => (Op::NotAlt, SWAP_TWO),
+        // [dst, x, y, k] -> [x, y, k, dst]
+        Op::MulAddK => (Op::MulAddKAlt, ROTATE_FOUR),
+        Op::MulSubK => (Op::MulSubKAlt, ROTATE_FOUR),
+        Op::MulSubRK => (Op::MulSubRKAlt, ROTATE_FOUR),
+        Op::AddModK => (Op::AddModKAlt, ROTATE_FOUR),
+        Op::MulModK => (Op::MulModKAlt, ROTATE_FOUR),
+        Op::ModAddK => (Op::ModAddKAlt, ROTATE_FOUR),
+        Op::ModModK => (Op::ModModKAlt, ROTATE_FOUR),
+        Op::AddAddK => (Op::AddAddKAlt, ROTATE_FOUR),
+        Op::SubAddK => (Op::SubAddKAlt, ROTATE_FOUR),
+        Op::SubSubK => (Op::SubSubKAlt, ROTATE_FOUR),
+        Op::AddSubK => (Op::AddSubKAlt, ROTATE_FOUR),
         _ => return None,
     })
 }
@@ -108,6 +121,7 @@ mod tests {
             Ins::new(Op::Lt, vec![n(1), n(2), n(3)]),
             Ins::new(Op::Eq, vec![n(1), n(2), n(3)]),
             Ins::new(Op::Not, vec![n(1), n(2)]),
+            Ins::new(Op::MulAddK, vec![n(1), n(2), n(3), n(4)]),
         ]
     }
 
@@ -185,6 +199,15 @@ mod tests {
                     ins.args[2].clone(),
                     ins.args[0].clone(),
                     ins.args[1].clone(),
+                ],
+            ),
+            Op::MulAddKAlt => (
+                Op::MulAddK,
+                vec![
+                    ins.args[3].clone(),
+                    ins.args[0].clone(),
+                    ins.args[1].clone(),
+                    ins.args[2].clone(),
                 ],
             ),
             Op::NotAlt => (Op::Not, vec![ins.args[1].clone(), ins.args[0].clone()]),

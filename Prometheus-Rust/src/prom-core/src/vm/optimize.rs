@@ -79,6 +79,17 @@ fn destination_index(op: Op) -> usize {
         | Op::ConcatAlt
         | Op::LtAlt
         | Op::EqAlt => 2,
+        Op::MulAddKAlt
+        | Op::MulSubKAlt
+        | Op::MulSubRKAlt
+        | Op::AddModKAlt
+        | Op::MulModKAlt
+        | Op::ModAddKAlt
+        | Op::ModModKAlt
+        | Op::AddAddKAlt
+        | Op::SubAddKAlt
+        | Op::SubSubKAlt
+        | Op::AddSubKAlt => 3,
         _ => 0,
     }
 }
@@ -643,6 +654,17 @@ fn reads_reg(proto: &Proto, ins: &Ins, r: u32) -> bool {
         | Op::SubAddK
         | Op::SubSubK
         | Op::AddSubK => eq(1) || eq(2),
+        Op::MulAddKAlt
+        | Op::MulSubKAlt
+        | Op::MulSubRKAlt
+        | Op::AddModKAlt
+        | Op::MulModKAlt
+        | Op::ModAddKAlt
+        | Op::ModModKAlt
+        | Op::AddAddKAlt
+        | Op::SubAddKAlt
+        | Op::SubSubKAlt
+        | Op::AddSubKAlt => eq(0) || eq(1),
         Op::AddSub
         | Op::MulAdd
         | Op::MulSub
@@ -794,6 +816,17 @@ fn writes_reg(proto: &Proto, ins: &Ins, r: u32) -> bool {
         | Op::EqJTrue
         | Op::NeJFalse
         | Op::NeJTrue => num(3) == Some(r),
+        Op::MulAddKAlt
+        | Op::MulSubKAlt
+        | Op::MulSubRKAlt
+        | Op::AddModKAlt
+        | Op::MulModKAlt
+        | Op::ModAddKAlt
+        | Op::ModModKAlt
+        | Op::AddAddKAlt
+        | Op::SubAddKAlt
+        | Op::SubSubKAlt
+        | Op::AddSubKAlt => num(3) == Some(r),
         _ => {
             let _ = proto;
             false
@@ -1114,6 +1147,31 @@ fn safe_transfer(proto: &Proto, ins: &Ins, state: &[u64]) -> Vec<u64> {
                 let left = num(1).map(|r| num_get(state, r)).unwrap_or(false);
                 let right = num(2).map(|r| num_get(state, r)).unwrap_or(false);
                 let k_is_num = num(3)
+                    .and_then(|k| proto.constants.get((k as usize).saturating_sub(1)))
+                    .map(|c| matches!(c, KConst::Num(_)))
+                    .unwrap_or(false);
+                if left && right && k_is_num {
+                    num_mark(&mut out, d);
+                } else {
+                    safe_clear(&mut out, d);
+                }
+            }
+        }
+        Op::MulAddKAlt
+        | Op::MulSubKAlt
+        | Op::MulSubRKAlt
+        | Op::AddModKAlt
+        | Op::MulModKAlt
+        | Op::ModAddKAlt
+        | Op::ModModKAlt
+        | Op::AddAddKAlt
+        | Op::SubAddKAlt
+        | Op::SubSubKAlt
+        | Op::AddSubKAlt => {
+            if let Some(d) = dst {
+                let left = num(0).map(|r| num_get(state, r)).unwrap_or(false);
+                let right = num(1).map(|r| num_get(state, r)).unwrap_or(false);
+                let k_is_num = num(2)
                     .and_then(|k| proto.constants.get((k as usize).saturating_sub(1)))
                     .map(|c| matches!(c, KConst::Num(_)))
                     .unwrap_or(false);
@@ -2162,4 +2220,5 @@ mod tests {
             p.code
         );
     }
+
 }

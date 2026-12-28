@@ -109,6 +109,19 @@ pub enum Op {
     SubAddK,
     SubSubK,
     AddSubK,
+    // Slot-rotated variants of the constant-operand supers, produced by the
+    // instruction mutator: [x, y, k, dst] instead of [dst, x, y, k].
+    MulAddKAlt,
+    MulSubKAlt,
+    MulSubRKAlt,
+    AddModKAlt,
+    MulModKAlt,
+    ModAddKAlt,
+    ModModKAlt,
+    AddAddKAlt,
+    SubAddKAlt,
+    SubSubKAlt,
+    AddSubKAlt,
     // One-to-one operand-layout variants used by the VM instruction mutator.
     // They preserve the operation and operand evaluation order, but move the
     // destination/source fields so the bytecode does not expose one fixed form.
@@ -126,7 +139,7 @@ pub enum Op {
     NotAlt,
 }
 
-pub const NAMES: [&str; 109] = [
+pub const NAMES: [&str; 120] = [
     "LOAD",
     "NIL",
     "MOVE",
@@ -224,6 +237,17 @@ pub const NAMES: [&str; 109] = [
     "SUBADDK",
     "SUBSUBK",
     "ADDSUBK",
+    "MULADDK_ALT",
+    "MULSUBK_ALT",
+    "MULSUBRK_ALT",
+    "ADDMODK_ALT",
+    "MULMODK_ALT",
+    "MODADDK_ALT",
+    "MODMODK_ALT",
+    "ADDADDK_ALT",
+    "SUBADDK_ALT",
+    "SUBSUBK_ALT",
+    "ADDSUBK_ALT",
     "LOAD_ALT",
     "MOVE_ALT",
     "GETTABLE_ALT",
@@ -238,7 +262,7 @@ pub const NAMES: [&str; 109] = [
     "NOT_ALT",
 ];
 
-pub const ALL: [Op; 109] = [
+pub const ALL: [Op; 120] = [
     Op::Load,
     Op::Nil,
     Op::Move,
@@ -336,6 +360,17 @@ pub const ALL: [Op; 109] = [
     Op::SubAddK,
     Op::SubSubK,
     Op::AddSubK,
+    Op::MulAddKAlt,
+    Op::MulSubKAlt,
+    Op::MulSubRKAlt,
+    Op::AddModKAlt,
+    Op::MulModKAlt,
+    Op::ModAddKAlt,
+    Op::ModModKAlt,
+    Op::AddAddKAlt,
+    Op::SubAddKAlt,
+    Op::SubSubKAlt,
+    Op::AddSubKAlt,
     Op::LoadAlt,
     Op::MoveAlt,
     Op::GetTableAlt,
@@ -382,6 +417,17 @@ pub fn is_arith_super(op: Op) -> bool {
             | Op::SubAddK
             | Op::SubSubK
             | Op::AddSubK
+            | Op::MulAddKAlt
+            | Op::MulSubKAlt
+            | Op::MulSubRKAlt
+            | Op::AddModKAlt
+            | Op::MulModKAlt
+            | Op::ModAddKAlt
+            | Op::ModModKAlt
+            | Op::AddAddKAlt
+            | Op::SubAddKAlt
+            | Op::SubSubKAlt
+            | Op::AddSubKAlt
     )
 }
 
@@ -423,7 +469,7 @@ mod tests {
     #[test]
     fn opcode_names_round_trip_and_ids_are_one_based() {
         assert_eq!(NAMES.len(), ALL.len());
-        assert_eq!(ALL.len(), 109);
+        assert_eq!(ALL.len(), 120);
         for (index, op) in ALL.iter().enumerate() {
             assert_eq!(*op as usize, index + 1);
             assert_eq!(name(*op), NAMES[index]);

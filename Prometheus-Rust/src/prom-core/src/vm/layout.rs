@@ -178,6 +178,6 @@ mod tests {
         // a different seed assigns different opcode ids
         let c = Layout::new(&mut Rng::new(9876));
         assert_ne!(a.ids, c.ids);
-        assert_eq!(ALL.len(), 109);
+        assert_eq!(ALL.len(), 120);
     }
 }
