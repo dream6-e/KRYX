@@ -60,7 +60,19 @@ impl Packer {
         let encrypted_sb = Self::xor_stream_with_keys(&compressed_sb, &keys);
         let b85_sb = Self::base85_encode_mixed(&encrypted_sb);
 
-        let compressed_main = Self::encode_stream(input);
+        let lz4_main = Self::encode_stream(input);
+        let compressed_main = if lz4_main.len() + 5 >= input.len() {
+            let mut w = Vec::with_capacity(input.len() + 5);
+            w.push(0u8);
+            w.extend_from_slice(&(input.len() as u32).to_le_bytes());
+            w.extend_from_slice(input);
+            w
+        } else {
+            let mut w = Vec::with_capacity(lz4_main.len() + 1);
+            w.push(1u8);
+            w.extend_from_slice(&lz4_main);
+            w
+        };
         let encrypted_main = Self::xor_stream_with_keys(&compressed_main, &keys);
         let b85_main = Self::base85_encode_mixed(&encrypted_main);
 
@@ -81,20 +93,61 @@ impl Packer {
         // + offset u16le + matchlen ext; sequence ends with literals only.
         // min match 4 (2B offset beats 4 literal bytes); literals buffered into runs
         // so incompressible data pays ~1 token byte per run instead of per-byte flags.
+        // Parsing is lazy (1-step) with a deeper chain for small inputs (sandbox).
         let len = input.len();
         if len == 0 {
             return Vec::new();
         }
         const HASH_BITS: u32 = 16;
-        const MAX_CHAIN: usize = 64;
         const MIN_MATCH: usize = 4;
-        const MAX_OFFSET: usize = 65535;
+        let max_chain: usize = if len <= 16384 { 256 } else { 64 };
         let mut head: Vec<i32> = vec![-1; 1 << HASH_BITS];
         let mut prev: Vec<i32> = vec![-1; len];
         let hash_at = |i: usize| -> usize {
             let v = u32::from_le_bytes([input[i], input[i + 1], input[i + 2], input[i + 3]]);
             (v.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
         };
+        fn find_best(
+            input: &[u8],
+            head: &[i32],
+            prev: &[i32],
+            i: usize,
+            max_chain: usize,
+        ) -> (usize, usize) {
+            const HASH_BITS: u32 = 16;
+            let hash = |p: usize| -> usize {
+                let v = u32::from_le_bytes([input[p], input[p + 1], input[p + 2], input[p + 3]]);
+                (v.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
+            };
+            let mut best_len = 0usize;
+            let mut best_off = 0usize;
+            let max_span = input.len() - i;
+            let mut cand = head[hash(i)];
+            let mut chain = 0usize;
+            while cand >= 0 && chain < max_chain {
+                let c = cand as usize;
+                let off = i - c;
+                if off > 65535 {
+                    break;
+                }
+                if input[c + best_len] == input[i + best_len] {
+                    let mut l = 0usize;
+                    while l < max_span && input[c + l] == input[i + l] {
+                        l += 1;
+                    }
+                    if l > best_len {
+                        best_len = l;
+                        best_off = off;
+                        if l >= max_span {
+                            break;
+                        }
+                    }
+                }
+                cand = prev[c];
+                chain += 1;
+            }
+            (best_len, best_off)
+        }
         fn push_ext(output: &mut Vec<u8>, mut rem: usize) {
             while rem >= 255 {
                 output.push(255);
@@ -106,41 +159,25 @@ impl Packer {
         let mut anchor = 0usize;
         let mut i = 0usize;
         while i + MIN_MATCH <= len {
-            let mut best_len = 0usize;
-            let mut best_off = 0usize;
-            {
-                let max_span = len - i;
-                let mut cand = head[hash_at(i)];
-                let mut chain = 0usize;
-                while cand >= 0 && chain < MAX_CHAIN {
-                    let c = cand as usize;
-                    let off = i - c;
-                    if off > MAX_OFFSET {
-                        break;
-                    }
-                    if input[c + best_len] == input[i + best_len] {
-                        let mut l = 0usize;
-                        while l < max_span && input[c + l] == input[i + l] {
-                            l += 1;
-                        }
-                        if l > best_len {
-                            best_len = l;
-                            best_off = off;
-                            if l >= max_span {
-                                break;
-                            }
-                        }
-                    }
-                    cand = prev[c];
-                    chain += 1;
-                }
-            }
+            let (best_len, best_off) = find_best(input, &head, &prev, i, max_chain);
             {
                 let h = hash_at(i);
                 prev[i] = head[h];
                 head[h] = i as i32;
             }
             if best_len >= MIN_MATCH {
+                // lazy evaluation: a longer match starting at i+1 wins over emitting here
+                let mut deferred = false;
+                if i + 1 + MIN_MATCH <= len {
+                    let (nlen, _) = find_best(input, &head, &prev, i + 1, max_chain);
+                    if nlen > best_len {
+                        deferred = true;
+                    }
+                }
+                if deferred {
+                    i += 1;
+                    continue;
+                }
                 let litlen = i - anchor;
                 let ml_code = best_len - MIN_MATCH;
                 let mut token = (std::cmp::min(litlen, 15) << 4) as u8;
@@ -246,6 +283,7 @@ impl Packer {
 
         let m_bxor = rng.name();
         let m_next = rng.name();
+        let m_fast = rng.name();
         let m_init_map = rng.name();
         let m_init_handlers = rng.name();
         let m_run = rng.name();
@@ -571,6 +609,93 @@ impl Packer {
             cf_wrap::wrap_stmt(&format!("return q:{m_next}(s);"), rng)
         ));
         sb.push_str("        end,\n");
+        // ---------- m_fast (direct-buffer Base85+XOR drain + LZ4/stored decode) ----------
+        sb.push_str(&format!(r#"        {m_fast} = function(q, s)
+            local db = s.db; local n_ = s.len; local kb = s.kbuf;
+            local raw = buffer.create(n_ + 8);
+            local rp = 0; local kk = 0; local i = 1;
+            while i <= n_ do
+                local e = n_ - i + 1;
+                if e >= 5 then
+                    local v = (buffer.readu8(db,i-1)-33) + (buffer.readu8(db,i)-33)*85 + (buffer.readu8(db,i+1)-33)*7225 + (buffer.readu8(db,i+2)-33)*614125 + (buffer.readu8(db,i+3)-33)*52200625;
+                    local b0 = v % 256; local b1 = s.floor(v/256) % 256; local b2 = s.floor(v/65536) % 256; local b3 = s.floor(v/16777216);
+                    buffer.writeu8(raw, rp, bit32.bxor(b3, buffer.readu8(kb,kk))); kk = (kk+1) % 16; rp = rp + 1;
+                    buffer.writeu8(raw, rp, bit32.bxor(b2, buffer.readu8(kb,kk))); kk = (kk+1) % 16; rp = rp + 1;
+                    buffer.writeu8(raw, rp, bit32.bxor(b1, buffer.readu8(kb,kk))); kk = (kk+1) % 16; rp = rp + 1;
+                    buffer.writeu8(raw, rp, bit32.bxor(b0, buffer.readu8(kb,kk))); kk = (kk+1) % 16; rp = rp + 1;
+                    i = i + 5;
+                elseif e >= 4 then
+                    local v = (buffer.readu8(db,i-1)-33) + (buffer.readu8(db,i)-33)*85 + (buffer.readu8(db,i+1)-33)*7225 + (buffer.readu8(db,i+2)-33)*614125;
+                    local b0 = v % 256; local b1 = s.floor(v/256) % 256; local b2 = s.floor(v/65536) % 256;
+                    buffer.writeu8(raw, rp, bit32.bxor(b2, buffer.readu8(kb,kk))); kk = (kk+1) % 16; rp = rp + 1;
+                    buffer.writeu8(raw, rp, bit32.bxor(b1, buffer.readu8(kb,kk))); kk = (kk+1) % 16; rp = rp + 1;
+                    buffer.writeu8(raw, rp, bit32.bxor(b0, buffer.readu8(kb,kk))); kk = (kk+1) % 16; rp = rp + 1;
+                    i = i + 4;
+                elseif e >= 3 then
+                    local v = (buffer.readu8(db,i-1)-33) + (buffer.readu8(db,i)-33)*85 + (buffer.readu8(db,i+1)-33)*7225;
+                    local b0 = v % 256; local b1 = s.floor(v/256) % 256;
+                    buffer.writeu8(raw, rp, bit32.bxor(b1, buffer.readu8(kb,kk))); kk = (kk+1) % 16; rp = rp + 1;
+                    buffer.writeu8(raw, rp, bit32.bxor(b0, buffer.readu8(kb,kk))); kk = (kk+1) % 16; rp = rp + 1;
+                    i = i + 3;
+                elseif e >= 2 then
+                    local v = (buffer.readu8(db,i-1)-33) + (buffer.readu8(db,i)-33)*85;
+                    buffer.writeu8(raw, rp, bit32.bxor(v, buffer.readu8(kb,kk))); kk = (kk+1) % 16; rp = rp + 1;
+                    i = i + 2;
+                else
+                    i = i + 1;
+                end;
+            end;
+            local mode = buffer.readu8(raw, 0);
+            if mode == 0 then
+                local olen = buffer.readu8(raw,1) + buffer.readu8(raw,2)*256 + buffer.readu8(raw,3)*65536 + buffer.readu8(raw,4)*16777216;
+                local out = buffer.create(olen);
+                buffer.copy(out, 0, raw, 5, olen);
+                s.r_vals[1] = buffer.tostring(out);
+                return;
+            end;
+            local ipos = 1; local outlen = 0;
+            while ipos < rp do
+                local tok = buffer.readu8(raw, ipos); ipos = ipos + 1;
+                local ll = s.floor(tok/16); local ml = (tok % 16) + 4;
+                if ll == 15 then
+                    local e2 = buffer.readu8(raw, ipos); ipos = ipos + 1; ll = ll + e2;
+                    while e2 == 255 do e2 = buffer.readu8(raw, ipos); ipos = ipos + 1; ll = ll + e2; end;
+                end;
+                outlen = outlen + ll; ipos = ipos + ll;
+                if ipos >= rp then break end;
+                ipos = ipos + 2;
+                if (tok % 16) == 15 then
+                    local e3 = buffer.readu8(raw, ipos); ipos = ipos + 1; ml = ml + e3;
+                    while e3 == 255 do e3 = buffer.readu8(raw, ipos); ipos = ipos + 1; ml = ml + e3; end;
+                end;
+                outlen = outlen + ml;
+            end;
+            local out = buffer.create(outlen);
+            ipos = 1; local opos = 0;
+            while ipos < rp do
+                local tok = buffer.readu8(raw, ipos); ipos = ipos + 1;
+                local ll = s.floor(tok/16); local ml = (tok % 16) + 4;
+                if ll == 15 then
+                    local e2 = buffer.readu8(raw, ipos); ipos = ipos + 1; ll = ll + e2;
+                    while e2 == 255 do e2 = buffer.readu8(raw, ipos); ipos = ipos + 1; ll = ll + e2; end;
+                end;
+                buffer.copy(out, opos, raw, ipos, ll); ipos = ipos + ll; opos = opos + ll;
+                if ipos >= rp then break end;
+                local off = buffer.readu8(raw, ipos) + buffer.readu8(raw, ipos+1)*256; ipos = ipos + 2;
+                if (tok % 16) == 15 then
+                    local e3 = buffer.readu8(raw, ipos); ipos = ipos + 1; ml = ml + e3;
+                    while e3 == 255 do e3 = buffer.readu8(raw, ipos); ipos = ipos + 1; ml = ml + e3; end;
+                end;
+                if off >= ml then
+                    buffer.copy(out, opos, out, opos-off, ml);
+                else
+                    for j = 0, ml-1 do buffer.writeu8(out, opos+j, buffer.readu8(out, opos-off+j)); end;
+                end;
+                opos = opos + ml;
+            end;
+            s.r_vals[1] = buffer.tostring(out);
+        end,
+"#));
         // ---------- m_init_map ----------
         sb.push_str(&format!(
             "        {m_init_map} = function(q, s, parts, i, kparts, kstr)\n"
@@ -718,7 +843,7 @@ impl Packer {
                 rng
             )
         ));
-        sb.push_str(&format!("                    return q:{m_run}(s);\n"));
+        sb.push_str(&format!("                    {} return s.r_vals[1];\n", cf_wrap::wrap_stmt(&format!("q:{m_fast}(s)"), rng)));
         sb.push_str("                end\n");
         sb.push_str("                local env_maker = false;\n");
         sb.push_str(&format!(
