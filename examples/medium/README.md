@@ -6,10 +6,10 @@
 | 文件 | 说明 | 大小 |
 |---|---|---|
 | `input.lua` | 原始脚本（来自上游 `Prometheus-Rust/out/script.lua`） | 246 B |
-| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 53,266 B（21,653% 源体积） |
-| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 54,369 B |
-| `script.packed.lua` | `--preset Packed --seed 42 --Lua51` 产物（Medium + 整包压缩） | **25,345 B**（-52%） |
-| `script.packed.luau` | `--preset Packed --seed 42 --LuaU ` 产物（同上，Luau 目标） | **25,935 B**（-52%） |
+| `script.medium.lua` | `--preset Medium --seed 42 --Lua51` 产物 | 52,843 B（21,481% 源体积） |
+| `script.medium.luau` | `--preset Medium --seed 42 --LuaU ` 产物 | 54,721 B |
+| `script.packed.lua` | `--preset Packed --seed 42 --Lua51` 产物（Medium + 整包压缩） | **25,155 B**（-52%） |
+| `script.packed.luau` | `--preset Packed --seed 42 --LuaU ` 产物（同上，Luau 目标） | **25,950 B**（-53%） |
 
 ## 复现命令
 
@@ -33,15 +33,15 @@ $BIN --preset Packed --seed 42 --nocolors --LuaU \
 同一条命令、同样的输入路径和 seed，输出逐字节一致：
 
 ```
-59c2163a25b8a6bb38386b746d6309b7dde2a7692be1924a65152927fbb26f10  script.medium.lua
-8732a6939d9ca83c9a1561be478e030798212d2c9e757aa461dd83c2b7f57e68  script.medium.luau
-b6aac488f86b70a72a53910fc92a790c922a678042754c81168f11e2fe5ef775  script.packed.lua
-156fc92c3a1ccaeaf303bc4db423a7e34e77dbd3d1cae5ede1489d8ef5fffc50  script.packed.luau
+d0ee15d7b7ecce647e7c389ca23806d05501f55dca5f309b441631853d7ee31f  script.medium.lua
+d71ad52e75a60c16ca8202a5be62a063d8ac5dff0046081781ad779ebc16236c  script.medium.luau
+d944fdadddf2d0ba076ad0d1e80cf1957643f845616f1d9510cb5a89e5cf7687  script.packed.lua
+c6469bd3ff34b92a44efb6eb1c45f5b769f6747f611a2c3ac2540bf16d2e451b  script.packed.luau
 ```
 
 > AST 生成的空表字面量会按 seed 以约 50% 概率输出为 `({})`，否则保留 `{}`；Packed 外层解码器是固定模板，不适用此变体。相同 seed 仍可逐字节复现。
 
-> AST 状态机的决策树参数和循环状态、VM 字节码调度器的 opcode 状态都固定使用 `_`，不会被短名重命名；例如 Medium 的 VM 调度阈值树里可见 `if _<=538983 then`、`if _<=304931 then` 这类判定开头。Packed 会压缩整份代码，因此内部标识符不会明文显示。
+> AST 状态机的决策树参数和循环状态、VM 字节码调度器的 opcode 状态都固定使用 `_`，不会被短名重命名；例如 Medium 的 VM 调度阈值树里可见 `if _<=571847 then`、`if _<=306136 then` 这类判定开头。Packed 会压缩整份代码，因此内部标识符不会明文显示。
 
 > 产物第一行是固定的品牌头 `-- obfuscated by Prometheus0x5b`（已把上游的 LeakD 水印改成 Prometheus0x5b，见 `ENVIRONMENT.md` 第 7 节）。
 
@@ -91,19 +91,19 @@ Generating Code ...
 ```lua
 -- 共享初始化助手：逐机模式分派（1/2 = 两种 Fisher-Yates + Lehmer LCG，3 = keyed 置换计数），
 -- successor 边写到编码键 store[base+stride*(rank+1)+off]
-local f={Jk=function(f,S,j,K,p,U,P,a,k,c) ... if p==1 then ... elseif p==2 then ... else ... end; ... end}
+local s={Of=function(s,F,o,V,a,g,y,v,B,x) ... if a==1 then ... elseif a==2 then ... else ... end; ... end}
 
 -- 每台状态机在文件头部留一次初始化调用，算法模式与参数逐机随机：
-f:Jk(6,1658751729,264,1,48271,0X7FFFfFff,0,0x2,1);
-f:Jk(12,0x22740a01,0X22,0X2,0X41A7,0x7FfFFFff,0,3,0x1);
-f:Jk(0X5,0X4f06a862,366,0x3,46,0x1,53,3,2);
+s:Of(0x3,384739700,113,0X1,39373,0X7fFFFfFF,0,4,2);
+s:Of(12,0X15eC779,0x2e,2,16807,2147483647,0,1,0x3);
+s:Of(3,0x6cfdd25E,0,0X3,13,19,0x1D,1,1);
 
 -- 叶子尾部：由状态参数与本机 stride/off 现场算出下一状态键，不写逐叶字面量
-return l[533+0X4*_], ...
+return C[530+0X2*_], ...
 
 -- 作用域本层 nil 用量超过 3 个才在开头声明单字母 nil 变量（全产物仅 5 处），
 -- 其余块保留字面量 nil——声明本身比省下的字节多
-local b=(nil);if fb[C]==b and not fO[C]then S[5]=(((S)[5]or 0))+1 end
+local c=nil;if Qx[K]==c and not QW[K]then F[5]=((F[5]or 0))+1 end
 ```
 
 > 控制流使用**返回值式状态机**：语句被分成分支，分支执行后返回下一状态以及需要跨分支保留的局部量；
@@ -115,7 +115,7 @@ local b=(nil);if fb[C]==b and not fO[C]then S[5]=(((S)[5]or 0))+1 end
 > 只有被分支引用且未被闭包捕获的局部量才在线程间传递。另外，作用域本层的 `nil` 用量超过 3 个时，才在块首声明一个单字母变量 `local <字母>=nil` 并把本层引用换成它（全产物仅 5 处）；用量不超过 3 个的块保留字面量 `nil`，因为声明的字节数超过引用省下的字节数。被多处共享的 nil 节点统一引用 chunk 头部的单字母变量。
 
 > 变量名现在是 **1–2 个随机大小写字母**（`L`、`f`、`J`、`D`…），不会再出现 `b6`、`D6` 这种带数字的名字；
-> 不同作用域之间会复用同名变量（同一份产物里 484 处 `local` 只用了 61 个不同名字）。
+> 不同作用域之间会复用同名变量（同一份产物里 481 处 `local` 只用了 62 个不同名字）。
 
 > 最外层包装（第 11 项）：`local <k>=newproxy() return (({[<k>]=function(...) 代码 end,
 > a=function(t) return function(env) setfenv(t[<k>], setmetatable(env,{__index=_G}))
@@ -164,11 +164,11 @@ chunkname 是 `Prometheus0x5b`）中间，整份产物就是"一个被压缩过�
 
 | 产物 | Medium | Packed |
 |---|---:|---:|
-| 本目录样例（Lua51） | 53,266 B | **25,345 B（-52%）** |
-| 本目录样例（Luau） | 54,369 B | **25,935 B（-52%）** |
+| 本目录样例（Lua51） | 52,843 B | **25,155 B（-52%）** |
+| 本目录样例（Luau） | 54,721 B | **25,950 B（-53%）** |
 | 12.6 KB 大样例 | 177,434 B | **115,955 B（-35%）** |
 
-启动（整份执行，lua5.1，20 次运行取中位数，本次刷新后重测）：本样例 **约 7.2 ms（Medium）→ 约 38.9 ms（Packed）**；
+启动（整份执行，lua5.1，20 次运行取中位数，本次刷新后重测）：本样例 **约 7.3 ms（Medium）→ 约 38.5 ms（Packed）**；
 12.6 KB 大样例的 61.5 → 221.0 ms 是上一版测量值（样例本体不在仓库里，这一轮没重测）。
 返回值式状态机每个分支多一次函数调用、还要把局部量快照当返回值传一遍，本样例比旧版式慢约 35%。
 纯 Lua 解压是逐 bit 的，这部分开销和 `ENVIRONMENT.md` 第 13 节的字节码解码是两笔独立成本。
@@ -189,10 +189,10 @@ chunkname 是 `Prometheus0x5b`）中间，整份产物就是"一个被压缩过�
 | 预设 | `input.lua` 产物（Lua51） | 说明 |
 |---|---:|---|
 | `Minify` | 323 B | 只压行/改名 |
-| `Cff` / `Vmify` | 23,628 B | 控制流平坦化 / 虚拟机化（含指令流加密与 seed 驱动的指令变异） |
-| `Weak` | 28,445 B | 基础混淆 |
-| **`Medium`** | **53,266 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
-| `Strong` | 53,710 B | 最强 |
-| `Packed` | **25,345 B** | Medium + 整包 LZMA/Ascii85 压缩（跑起来先解压再执行） |
+| `Cff` / `Vmify` | 23,664 B | 控制流平坦化 / 虚拟机化（含指令流加密与 seed 驱动的指令变异） |
+| `Weak` | 28,094 B | 基础混淆 |
+| **`Medium`** | **52,843 B** | 上面这份，全套叠加（不含 Strong 的极限参数） |
+| `Strong` | 53,214 B | 最强 |
+| `Packed` | **25,155 B** | Medium + 整包 LZMA/Ascii85 压缩（跑起来先解压再执行） |
 
 > VM 指令流以「打包 + 64 位非线性链式掩码 + 换表 base64」形式输出，运行时由 `unseal()` 解回指令数组；本次更新还加入 seed 驱动的指令布局变体和 VM 控制流变异。这个样例只有 15 条指令，解码器和调度器等固定开销占比偏高，高熵密文也不易被 Packed 的 LZMA 再压缩。12.6 KB 输入的历史尺寸（Medium 373,543 → 177,466 B，−52%）来自上一版测量，本次没有重新生成/测量该大样例，不代表当前版本数据。细节见 `ENVIRONMENT.md` 第 13 节。
