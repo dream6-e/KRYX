@@ -35,6 +35,12 @@ pub struct Layout {
     pub count_key: i64,
     /// Radix above every opcode ID; also used to fold line numbers into opcodes.
     pub line_base: i64,
+    /// Affine mask for threshold literals in the dispatch tree:
+    /// enc(x) = (mask_mul * x + mask_add) % line_base, inverted by mask_inv.
+    /// Generated per build so the mask table contents are seed-dependent.
+    pub mask_mul: i64,
+    pub mask_add: i64,
+    pub mask_inv: i64,
     // keyed digit alphabet for the packed code text
     pub alpha: String,
 }
@@ -84,15 +90,58 @@ impl Layout {
         // counted tuples also contain positive array indices, keep metadata negative
         let count_key = -rng.range(1024, 16777215);
         let line_base = ids.values().copied().max().expect("VM opcode IDs") + 1;
+        let mask_mul = loop {
+            let a = rng.range(1, line_base);
+            if a > 1 && gcd(a, line_base) == 1 {
+                break a;
+            }
+        };
+        let mask_add = rng.range(0, line_base);
+        let mask_inv = modinv(mask_mul, line_base);
         Layout {
             ids,
             columns,
             fields,
             count_key,
             line_base,
+            mask_mul,
+            mask_add,
+            mask_inv,
             alpha,
         }
     }
+
+    /// Mask an opcode threshold id for storage in the runtime mask table.
+    pub fn mask_enc(&self, id: i64) -> i64 {
+        (self.mask_mul * id + self.mask_add) % self.line_base
+    }
+}
+
+fn gcd(mut a: i64, mut b: i64) -> i64 {
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
+    }
+    a.abs()
+}
+
+fn modinv(a: i64, m: i64) -> i64 {
+    // extended Euclid; a and m are below 1e6 so i128 intermediates are ample
+    let (mut old_r, mut r) = (a, m);
+    let (mut old_s, mut s) = (1i128, 0i128);
+    while r != 0 {
+        let q = old_r / r;
+        let t = r;
+        r = old_r - q * r;
+        old_r = t;
+        let t2 = s;
+        s = old_s - q as i128 * s;
+        old_s = t2;
+    }
+    debug_assert_eq!(old_r, 1);
+    let inv = old_s % m as i128;
+    (if inv < 0 { inv + m as i128 } else { inv }) as i64
 }
 
 #[cfg(test)]
