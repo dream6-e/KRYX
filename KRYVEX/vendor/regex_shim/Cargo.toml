@@ -1,0 +1,8 @@
+[package]
+name = "regex"
+version = "1.12.4"
+edition = "2021"
+
+[lib]
+name = "regex"
+path = "src/lib.rs"

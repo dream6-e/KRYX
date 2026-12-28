@@ -1,0 +1,7 @@
+# cargo 构建产物与本地 cargo home（由根目录 deploy-kryvex-env.sh 生成）
+target/
+.cargo-home/
+
+# 混淆器运行中间产物（在当前工作目录生成）
+process/
+obfuscated.lua
