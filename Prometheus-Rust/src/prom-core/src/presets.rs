@@ -34,7 +34,7 @@ fn base(steps: Vec<StepSpec>) -> Config {
 }
 
 pub fn names() -> Vec<&'static str> {
-    vec!["Cff", "Medium", "Minify", "Packed", "Strong", "Vmify", "Weak"]
+    vec!["Cff", "Medium", "MediumLite", "Minify", "Packed", "Strong", "Vmify", "Weak"]
 }
 
 pub fn get(name: &str) -> Option<Config> {
@@ -75,6 +75,29 @@ pub fn get(name: &str) -> Option<Config> {
             with(sp("Cff"), "ExcludeVm", ConfVal::Bool(true)),
             sp("NumbersToExpressions"),
             // the wrapper is the outermost layer, like the reference presets
+            sp("WrapInFunction"),
+        ]),
+        "MediumLite" => base(vec![
+            sp("Vmify"),
+            with(sp("AntiTamper"), "UseDebug", ConfVal::Bool(false)),
+            with(
+                with(
+                    with(
+                        with(
+                            with(sp("ConstantArray"), "Threshold", ConfVal::Num(1.0)),
+                            "StringsOnly",
+                            ConfVal::Bool(true),
+                        ),
+                        "Shuffle",
+                        ConfVal::Bool(true),
+                    ),
+                    "Rotate",
+                    ConfVal::Bool(true),
+                ),
+                "LocalWrapperThreshold",
+                ConfVal::Num(0.0),
+            ),
+            with(sp("Cff"), "ExcludeVm", ConfVal::Bool(true)),
             sp("WrapInFunction"),
         ]),
         "Packed" => base(vec![
