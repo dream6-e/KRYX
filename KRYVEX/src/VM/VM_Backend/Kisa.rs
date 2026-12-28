@@ -105,15 +105,20 @@ pub fn write_section(
         }
     }
 
-    fn rotl(v: u32, r: u32) -> u32 { v.rotate_left(r) }
-    fn desc(v: u32, mode: u32, mask: u32, rot: u32) -> u32 {
+    fn enc_n(v: u32, mode: u32, mask_n: u32, rot: u32, nbits: u32) -> u32 {
+        let m = (1u32 << nbits) - 1;
         match mode {
-            0 => v ^ mask,
-            1 => v.wrapping_add(mask),
-            2 => rotl(v, rot) ^ mask,
-            _ => (!v) ^ mask,
+            0 => (v ^ mask_n) & m,
+            1 => v.wrapping_add(mask_n) & m,
+            2 => {
+                let r = rot % nbits;
+                let x = if r == 0 { v } else { ((v << r) | (v >> (nbits - r))) & m };
+                x ^ mask_n
+            }
+            _ => (!v & m) ^ mask_n,
         }
     }
+    fn zigzag(v: i32) -> u32 { ((v << 1) ^ (v >> 31)) as u32 }
 
     let group_code: HashMap<usize, u32> = active_groups.into_iter().collect();
     w.extend_from_slice(&inst_count.to_le_bytes());
@@ -124,9 +129,18 @@ pub fn write_section(
         let packed = (mode << 28) | (group_code[&g] * 256) | (sub as u32 + 1);
         // 先把逻辑 A 描述值经 M_proto 映射，再应用四种描述编码。
         let ma = ((a as u32 * mmul + madd as u32) & 0xFF) as u32;
-        let fields = [packed, desc(ma, mode, mask_a, rots[0]), desc(b, mode, mask_b, rots[1]), desc(c, mode, mask_c, rots[2])];
+        let zb = zigzag(b as i32);
+        let zc = zigzag(c as i32);
+        assert!(zb < (1 << 24) && zc < (1 << 24), "operand exceeds 24-bit zigzag width");
+        let fields: [(u32, usize); 4] = [
+            (packed, 4),
+            (enc_n(ma, mode, mask_a & 0xFF, rots[0], 8), 1),
+            (enc_n(zb, mode, mask_b & 0xFF_FFFF, rots[1], 24), 3),
+            (enc_n(zc, mode, mask_c & 0xFF_FFFF, rots[2], 24), 3),
+        ];
         for &logical in &order {
-            w.extend_from_slice(&fields[(logical - 1) as usize].to_le_bytes());
+            let (val, nbytes) = fields[(logical - 1) as usize];
+            w.extend_from_slice(&val.to_le_bytes()[..nbytes]);
         }
     }
 }
@@ -139,7 +153,7 @@ pub fn lua_instruction_body(fn_c: &str, p_var: &str, pos_var: &str, read_u32_fn:
     };
     let template = r#"__C__[1]={}; __C__[2]={}; __C__[3]={}; __C__[4]={};
 local cnt_=__R32__(); local hlen_=__R32__();
-local start_=__POS__; local nbytes_=hlen_+cnt_*16;
+local start_=__POS__; local nbytes_=hlen_+cnt_*11;
 __COPY__
 local ru32_=buffer.readu32; local ru8_=buffer.readu8;
 local ord_={ru8_(bb_,0),ru8_(bb_,1),ru8_(bb_,2),ru8_(bb_,3)};
@@ -153,25 +167,32 @@ for g_=1,gc_ do
  D_[code_]=arr_;
 end
 local op_t_=__C__[1]; local a_t_=__C__[2]; local b_t_=__C__[3]; local c_t_=__C__[4];
-local o1_,o2_,o3_,o4_;
-for s_=1,4 do local k_=ord_[s_]; local z_=(s_-1)*4; if k_==1 then o1_=z_ elseif k_==2 then o2_=z_ elseif k_==3 then o3_=z_ else o4_=z_ end end
+local m8_=ma_%256; local m24b_=mb_%16777216; local m24c_=mc_%16777216;
 local off_=hlen_;
 for i_=1,cnt_ do
- local p_=ru32_(bb_,off_+o1_); local mode_=math.floor(p_/268435456); local q_=p_%268435456;
- local va_=ru32_(bb_,off_+o2_); local vb_=ru32_(bb_,off_+o3_); local vc_=ru32_(bb_,off_+o4_); local a_,b_,c_;
- if mode_==0 then
-  a_=bit32.bxor(va_,ma_); b_=bit32.bxor(vb_,mb_); c_=bit32.bxor(vc_,mc_);
- elseif mode_==1 then
-  a_=(va_-ma_)%4294967296; b_=(vb_-mb_)%4294967296; c_=(vc_-mc_)%4294967296;
- elseif mode_==2 then
-  local ra_=bit32.bxor(va_,ma_); local rb_=bit32.bxor(vb_,mb_); local rc_=bit32.bxor(vc_,mc_);
-  a_=bit32.bor(bit32.lshift(ra_,32-rta_),bit32.rshift(ra_,rta_)); b_=bit32.bor(bit32.lshift(rb_,32-rtb_),bit32.rshift(rb_,rtb_)); c_=bit32.bor(bit32.lshift(rc_,32-rtc_),bit32.rshift(rc_,rtc_));
- else
-  a_=bit32.bnot(bit32.bxor(va_,ma_))%4294967296; b_=bit32.bnot(bit32.bxor(vb_,mb_))%4294967296; c_=bit32.bnot(bit32.bxor(vc_,mc_))%4294967296;
+ local p_,sa_,sb_,sc_;
+ for slot_=1,4 do
+  local lg_=ord_[slot_];
+  if lg_==1 then p_=ru32_(bb_,off_); off_=off_+4;
+  elseif lg_==2 then sa_=ru8_(bb_,off_); off_=off_+1;
+  elseif lg_==3 then sb_=ru8_(bb_,off_)+ru8_(bb_,off_+1)*256+ru8_(bb_,off_+2)*65536; off_=off_+3;
+  else sc_=ru8_(bb_,off_)+ru8_(bb_,off_+1)*256+ru8_(bb_,off_+2)*65536; off_=off_+3; end
  end
- off_=off_+16;
+ local mode_=math.floor(p_/268435456); local q_=p_%268435456; local a_,b_,c_;
+ if mode_==0 then
+  a_=bit32.bxor(sa_,m8_); b_=bit32.bxor(sb_,m24b_); c_=bit32.bxor(sc_,m24c_);
+ elseif mode_==1 then
+  a_=(sa_-m8_)%256; b_=(sb_-m24b_)%16777216; c_=(sc_-m24c_)%16777216;
+ elseif mode_==2 then
+  local rra_=rta_%8; local xa_=bit32.bxor(sa_,m8_); if rra_==0 then a_=xa_ else a_=(bit32.rshift(xa_,rra_)+bit32.lshift(xa_,8-rra_))%256 end;
+  local rrb_=rtb_%24; local xb_=bit32.bxor(sb_,m24b_); if rrb_==0 then b_=xb_ else b_=(bit32.rshift(xb_,rrb_)+bit32.lshift(xb_,24-rrb_))%16777216 end;
+  local rrc_=rtc_%24; local xc_=bit32.bxor(sc_,m24c_); if rrc_==0 then c_=xc_ else c_=(bit32.rshift(xc_,rrc_)+bit32.lshift(xc_,24-rrc_))%16777216 end;
+ else
+  a_=255-bit32.bxor(sa_,m8_); b_=16777215-bit32.bxor(sb_,m24b_); c_=16777215-bit32.bxor(sc_,m24c_);
+ end
  a_=((a_-madd_)%256)*minv_%256;
- if b_>=2147483648 then b_=b_-4294967296 end; if c_>=2147483648 then c_=c_-4294967296 end;
+ if b_%2==1 then b_=-(b_+1)/2 else b_=b_/2 end
+ if c_%2==1 then c_=-(c_+1)/2 else c_=c_/2 end;
  op_t_[i_]=D_[math.floor(q_/256)][q_%256]; a_t_[i_]=a_; b_t_[i_]=b_; c_t_[i_]=c_;
 end;"#;
     template
@@ -193,7 +214,7 @@ mod tests {
         let mut out = Vec::new();
         write_section(&mut out, &mut rng, 2, &records);
         let hlen = u32::from_le_bytes([out[4], out[5], out[6], out[7]]) as usize;
-        assert_eq!(out.len(), 8 + hlen + 2 * 16);
+        assert_eq!(out.len(), 8 + hlen + 2 * 11);
         for &field in &out[8..12] { assert!((1..=4).contains(&field)); }
     }
 }
