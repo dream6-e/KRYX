@@ -2,7 +2,6 @@
 use rand::{Rng, SeedableRng, random, rngs::StdRng};
 use std::time::SystemTime;
 
-use crate::VM::Control_Flow::Control_flow::ControlFlowBuilder;
 use crate::VM::VM_Backend::Generator::GenRng;
 use crate::VM::VM_Backend::Sandbox::generate_sandbox;
 use crate::VM::cf_wrap;
@@ -268,7 +267,6 @@ impl Packer {
         let m_bxor = rng.name();
         let m_next = rng.name();
         let m_init_map = rng.name();
-        let m_init_insts = rng.name();
         let m_init_handlers = rng.name();
         let m_run = rng.name();
         let m_main = rng.name();
@@ -291,7 +289,6 @@ impl Packer {
         // 与内建库同名字段，产物中会出现语义变量（map/idx/len/...），因此在模板层
         // 先把这些内部字段名全部替换为随机名；词法扫描在 format! 之后统一做整词替换。
         let f_data = rng.name();
-        let f_pc = rng.name();
         let f_idx = rng.name();
         let f_kidx = rng.name();
         let f_buf = rng.name();
@@ -306,8 +303,6 @@ impl Packer {
         let f_k = rng.name();
         let f_memo = rng.name();
         let f_len = rng.name();
-        let f_insts = rng.name();
-        let f_tamper = rng.name();
         let f_handlers = rng.name();
         let f_r_flg = rng.name();
         let f_r_vals = rng.name();
@@ -324,104 +319,25 @@ impl Packer {
         let f_db = rng.name();
         let f_kbuf = rng.name();
 
-        let op_state0 = rng.range(100, 200);
-        let op_state1 = rng.range(201, 300);
-        let op_state2 = rng.range(301, 400);
-        let op_state3 = rng.range(401, 500);
-        let op_state4 = rng.range(501, 600);
-        let op_state5 = rng.range(601, 700);
-        let op_state6 = rng.range(701, 800);
-        let op_state7 = rng.range(801, 900);
-        let op_state8 = rng.range(901, 1000);
-        let op_state9 = rng.range(1001, 1100);
-
-        let mut pcs: Vec<usize> = (1..=10).collect();
-        for i in (1..10).rev() {
-            let j = rng.range(0, i + 1);
-            pcs.swap(i, j);
-        }
-        let pc_state0 = pcs[0];
-        let pc_state1 = pcs[1];
-        let pc_state2 = pcs[2];
-        let pc_state3 = pcs[3];
-        let pc_state4 = pcs[4];
-        let pc_state5 = pcs[5];
-        let pc_state6 = pcs[6];
-        let pc_state7 = pcs[7];
-        let pc_state8 = pcs[8];
-        let pc_state9 = pcs[9];
-
-        let tamper_val = rng.range(10, 50);
-
-        let mut insts_init = Vec::new();
-        for (pc, op) in [
-            (pc_state0, op_state0),
-            (pc_state1, op_state1),
-            (pc_state2, op_state2),
-            (pc_state3, op_state3),
-            (pc_state4, op_state4),
-            (pc_state5, op_state5),
-            (pc_state6, op_state6),
-            (pc_state7, op_state7),
-            (pc_state8, op_state8),
-            (pc_state9, op_state9),
-        ] {
-            insts_init.push(cf_wrap::wrap_stmt(
-                &format!("s.insts[{}]={{{}}};", pc, op),
-                rng,
-            ));
-        }
-
-        let n_insts = insts_init.len();
-        let mut insts_states: Vec<usize> = (1..=n_insts + 1).collect();
-        for i in (1..insts_states.len()).rev() {
-            let j = rng.range(0, i + 1);
-            insts_states.swap(i, j);
-        }
-
-        let mut init_insts_loop = String::new();
-        init_insts_loop.push_str(&format!(
-            "st={};while {} do ",
-            insts_states[0],
-            cf_wrap::const_true(rng)
-        ));
-        for (i, inst) in insts_init.iter().enumerate() {
-            let curr_st = insts_states[i];
-            let next_st = insts_states[i + 1];
-            // 每个状态分支用独立的 if...end，避免 elseif 链中间插入 st=Y; 语句导致语法错误
-            init_insts_loop.push_str(&format!(
-                "if st=={} then {}st={}; end;",
-                curr_st, inst, next_st
-            ));
-        }
-        init_insts_loop.push_str("break; end;");
 
         // 每个 handler 的所有功能语句都被包进随机控制流（cf_wrap）
+        // 蹦床式状态机：handler 直接返回下一状态号（1..10），0 表示结束（回传 s.r_vals[1]）。
         let mut handlers_init = Vec::new();
         handlers_init.push(format!(
-            "s.handlers[{}+{}] = function(inst) {} end;",
-            op_state0,
-            tamper_val,
+            "s.handlers[1] = function(inst) {} return 2; end;",
             cf_wrap::wrap_all(
                 &[
                     "s.bc = 8;".into(),
                     "s.res = {};".into(),
-                    format!("s.pc = {};", pc_state1),
                 ],
                 rng
             )
         ));
+        handlers_init.push(
+            "s.handlers[2] = function(inst) if s.bc > 7 then return 3; else return 4; end end;".into(),
+        );
         handlers_init.push(format!(
-            "s.handlers[{}+{}] = function(inst) if s.bc > 7 then {} else {} end end;",
-            op_state1,
-            tamper_val,
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state2)], rng),
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state3)], rng)
-        ));
-        handlers_init.push(format!(
-            "s.handlers[{}+{}] = function(inst) {} if not s.f then {} return end; {} {} end;",
-            op_state2,
-            tamper_val,
+            "s.handlers[3] = function(inst) {} if not s.f then {} return 0; end; {} return 4; end;",
             cf_wrap::wrap_all(&[format!("s.f = q:{}(s);", m_next)], rng),
             cf_wrap::wrap_all(
                 &[
@@ -432,19 +348,12 @@ impl Packer {
                 rng
             ),
             cf_wrap::wrap_all(&["s.bc = 0;".into()], rng),
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state3)], rng)
         ));
+        handlers_init.push(
+            "s.handlers[4] = function(inst) if (s.f % 2) == 1 then return 5; else return 6; end end;".into(),
+        );
         handlers_init.push(format!(
-            "s.handlers[{}+{}] = function(inst) if (s.f % 2) == 1 then {} else {} end end;",
-            op_state3,
-            tamper_val,
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state4)], rng),
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state5)], rng)
-        ));
-        handlers_init.push(format!(
-            "s.handlers[{}+{}] = function(inst) {} if not s.u then {} return end; {} {} end;",
-            op_state4,
-            tamper_val,
+            "s.handlers[5] = function(inst) {} if not s.u then {} return 0; end; {} return 10; end;",
             cf_wrap::wrap_all(&[format!("s.u = q:{}(s);", m_next)], rng),
             cf_wrap::wrap_all(
                 &[
@@ -455,12 +364,9 @@ impl Packer {
                 rng
             ),
             cf_wrap::wrap_all(&["s.res[#s.res+1] = s.char(s.u);".into()], rng),
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state9)], rng)
         ));
         handlers_init.push(format!(
-            "s.handlers[{}+{}] = function(inst) {} if not s.p1 then {} return end; {} end;",
-            op_state5,
-            tamper_val,
+            "s.handlers[6] = function(inst) {} if not s.p1 then {} return 0; end; return 7; end;",
             cf_wrap::wrap_all(&[format!("s.p1 = q:{}(s);", m_next)], rng),
             cf_wrap::wrap_all(
                 &[
@@ -470,12 +376,9 @@ impl Packer {
                 ],
                 rng
             ),
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state6)], rng)
         ));
         handlers_init.push(format!(
-            "s.handlers[{}+{}] = function(inst) {} if not s.p2 then {} return end; {} end;",
-            op_state6,
-            tamper_val,
+            "s.handlers[7] = function(inst) {} if not s.p2 then {} return 0; end; return 8; end;",
             cf_wrap::wrap_all(&[format!("s.p2 = q:{}(s);", m_next)], rng),
             cf_wrap::wrap_all(
                 &[
@@ -485,12 +388,9 @@ impl Packer {
                 ],
                 rng
             ),
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state7)], rng)
         ));
         handlers_init.push(format!(
-            "s.handlers[{}+{}] = function(inst) {} if not s.w then {} return end; {} end;",
-            op_state7,
-            tamper_val,
+            "s.handlers[8] = function(inst) {} if not s.w then {} return 0; end; return 9; end;",
             cf_wrap::wrap_all(&[format!("s.w = q:{}(s);", m_next)], rng),
             cf_wrap::wrap_all(
                 &[
@@ -500,25 +400,19 @@ impl Packer {
                 ],
                 rng
             ),
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state8)], rng)
         ));
         handlers_init.push(format!(
-            "s.handlers[{}+{}] = function(inst, iter) {} {} while {} do if iter >= s.w + 3 then break end; {} {} end; {} end;",
-            op_state8, tamper_val,
+            "s.handlers[9] = function(inst, iter) {} {} while {} do if iter >= s.w + 3 then break end; {} {} end; return 10; end;",
             cf_wrap::wrap_all(&["s.ptr = #s.res - (s.p1 * 256 + s.p2) + 1;".into()], rng),
             cf_wrap::wrap_all(&["iter = 0;".into()], rng),
             cf_wrap::const_true(rng),
             cf_wrap::wrap_all(&["s.res[#s.res+1] = s.res[s.ptr + iter];".into()], rng),
             cf_wrap::wrap_all(&["iter = iter + 1;".into()], rng),
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state9)], rng)
         ));
         handlers_init.push(format!(
-            "s.handlers[{}+{}] = function(inst) {} {} {} end;",
-            op_state9,
-            tamper_val,
+            "s.handlers[10] = function(inst) {} {} return 2; end;",
             cf_wrap::wrap_all(&["s.f = s.floor(s.f / 2);".into()], rng),
-            cf_wrap::wrap_all(&["s.bc = s.bc + 1;".into()], rng),
-            cf_wrap::wrap_all(&[format!("s.pc = {};", pc_state1)], rng)
+            cf_wrap::wrap_all(&["s.bc = s.bc + 1;".into()], rng)
         ));
 
         let n_handlers = handlers_init.len();
@@ -545,19 +439,8 @@ impl Packer {
         }
         init_handlers_loop.push_str("break; end;");
 
-        let router_code = ControlFlowBuilder::build_fast_router(
-            "s.pc",
-            "s.insts",
-            "inst",
-            "s.handlers",
-            "s.r_flg",
-            "s.r_vals",
-            "s.r_len",
-            "s.tamper",
-            "s.tail_flg",
-            &format!("s.{}", f_unpack),
-            rng,
-        );
+        // 蹦床驱动：整数状态在 handlers 数组间跳转，handler 返回下一状态号（0=结束）。
+        let router_code = "local st__ = 1; while st__ > 0 do st__ = s.handlers[st__](0); end; return s.r_vals[1];".to_string();
 
         let num_key_parts = rng.range(3, 7);
         let mut key_boundaries = Vec::new();
@@ -791,8 +674,7 @@ impl Packer {
             cf_wrap::wrap_stmt("s.kbuf = buffer.fromstring(kstr);", rng)
         ));
         sb.push_str("        end,\n");
-        // ---------- m_init_insts / m_init_handlers ----------
-        sb.push_str(&format!("        {m_init_insts} = function(q, s, st)\n            {init_insts_loop}        end,\n"));
+        // ---------- m_init_handlers ----------
         sb.push_str(&format!("        {m_init_handlers} = function(q, s, st)\n            {init_handlers_loop}        end,\n"));
         // ---------- m_run ----------
         sb.push_str(&format!(
@@ -808,10 +690,6 @@ impl Packer {
         sb.push_str(&format!(
             "                {}\n",
             cf_wrap::wrap_stmt(&format!("q:{m_init_map}(s);"), rng)
-        ));
-        sb.push_str(&format!(
-            "                {}\n",
-            cf_wrap::wrap_stmt(&format!("q:{m_init_insts}(s);"), rng)
         ));
         sb.push_str(&format!(
             "                {}\n",
@@ -880,7 +758,7 @@ impl Packer {
             "                    {}\n",
             cf_wrap::wrap_stmt("s.buf = {}; s.res = {};", rng)
         ));
-        sb.push_str(&format!("                    {}\n", cf_wrap::wrap_stmt(&format!("s.pc = {pc_state0}; s.bc = 0; s.f = 0; s.p1 = 0; s.p2 = 0; s.w = 0; s.u = 0; s.ptr = 0;"), rng)));
+        sb.push_str(&format!("                    {}\n", cf_wrap::wrap_stmt("s.bc = 0; s.f = 0; s.p1 = 0; s.p2 = 0; s.w = 0; s.u = 0; s.ptr = 0;", rng)));
         sb.push_str(&format!(
             "                    {}\n",
             cf_wrap::wrap_stmt(
@@ -899,7 +777,7 @@ impl Packer {
             )
         ));
         sb.push_str("                return env_maker();\n            end)({\n");
-        sb.push_str(&format!("                data = data, pc = {pc_state0}, insts = {{}}, tamper = {tamper_val}, handlers = {{}},\n"));
+        sb.push_str(&format!("                data = data, handlers = {{}},\n"));
         sb.push_str("                r_flg = false, r_vals = {}, r_len = 0, tail_flg = false,\n");
         sb.push_str(
             "                idx = 1, len = #data, k = {}, kidx = 0, buf = {}, memo = {},\n",
@@ -913,7 +791,6 @@ impl Packer {
         let script = sb;
         let post_pairs: Vec<(&str, &str)> = vec![
             ("data", f_data.as_str()),
-            ("pc", f_pc.as_str()),
             ("idx", f_idx.as_str()),
             ("kidx", f_kidx.as_str()),
             ("buf", f_buf.as_str()),
@@ -928,8 +805,6 @@ impl Packer {
             ("k", f_k.as_str()),
             ("memo", f_memo.as_str()),
             ("len", f_len.as_str()),
-            ("insts", f_insts.as_str()),
-            ("tamper", f_tamper.as_str()),
             ("handlers", f_handlers.as_str()),
             ("r_flg", f_r_flg.as_str()),
             ("r_vals", f_r_vals.as_str()),
