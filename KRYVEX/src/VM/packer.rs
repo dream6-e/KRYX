@@ -89,72 +89,78 @@ impl Packer {
             return Vec::new();
         }
 
-        let mut costs = vec![u32::MAX; len + 1];
-        let mut links = vec![Step::Raw; len + 1];
-        costs[0] = 0;
+        // 贪心哈希链 LZ77（替代旧最优解析 DP）：4 字节哈希定位候选链，
+        // 每步取链内最长匹配（span 上限 258，stride 上限 65535），
+        // token 格式（header 位打包 + stride 高低字节 + span-3）与旧编码完全一致。
+        const HASH_BITS: u32 = 16;
+        const MAX_CHAIN: usize = 64;
+        const MAX_SPAN: usize = 258;
+        let mut head: Vec<i32> = vec![-1; 1 << HASH_BITS];
+        let mut prev: Vec<i32> = vec![-1; len];
+        let hash_at = |i: usize| -> usize {
+            let v = u32::from_le_bytes([input[i], input[i + 1], input[i + 2], input[i + 3]]);
+            (v.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
+        };
 
-        for i in 0..len {
-            if costs[i] == u32::MAX {
-                continue;
-            }
-
-            let cost_raw = costs[i] + 9;
-            if cost_raw < costs[i + 1] {
-                costs[i + 1] = cost_raw;
-                links[i + 1] = Step::Raw;
-            }
-
-            let max_search = if i > 65535 { i - 65535 } else { 0 };
-            let max_span = std::cmp::min(258, len - i);
-
-            let mut optimal_strides = vec![0u16; max_span + 1];
-            let mut peak_span = 0;
-
-            for start in max_search..i {
-                if peak_span < max_span && input[start + peak_span] == input[i + peak_span] {
-                    let mut current_span = 0;
-                    while current_span < max_span
-                        && input[start + current_span] == input[i + current_span]
-                    {
-                        current_span += 1;
+        let mut route = Vec::with_capacity(len);
+        let mut i = 0usize;
+        while i < len {
+            let mut best_len = 0usize;
+            let mut best_stride = 0u16;
+            if i + 3 < len {
+                let max_span = std::cmp::min(MAX_SPAN, len - i);
+                let mut cand = head[hash_at(i)];
+                let mut chain = 0usize;
+                while cand >= 0 && chain < MAX_CHAIN {
+                    let c = cand as usize;
+                    let stride = i - c;
+                    if stride > 65535 {
+                        break;
                     }
-                    if current_span > peak_span {
-                        for l in (peak_span + 1)..=current_span {
-                            optimal_strides[l] = (i - start) as u16;
+                    if input[c] == input[i] && input[c + best_len] == input[i + best_len] {
+                        let mut l = 0usize;
+                        while l < max_span && input[c + l] == input[i + l] {
+                            l += 1;
                         }
-                        peak_span = current_span;
+                        if l > best_len {
+                            best_len = l;
+                            best_stride = stride as u16;
+                            if l >= max_span {
+                                break;
+                            }
+                        }
                     }
+                    cand = prev[c];
+                    chain += 1;
                 }
             }
-
-            for span_l in 3..=peak_span {
-                let cost_link = costs[i] + 25;
-                let next_pos = i + span_l;
-                if cost_link < costs[next_pos] {
-                    costs[next_pos] = cost_link;
-                    links[next_pos] = Step::Link {
-                        stride: optimal_strides[span_l],
-                        span: span_l as u16,
-                    };
+            if best_len >= 3 {
+                route.push(Step::Link {
+                    stride: best_stride,
+                    span: best_len as u16,
+                });
+                let end = i + best_len;
+                let mut p = i;
+                while p < end {
+                    if p + 3 < len {
+                        let h = hash_at(p);
+                        prev[p] = head[h];
+                        head[h] = p as i32;
+                    }
+                    p += 1;
                 }
+                i = end;
+            } else {
+                route.push(Step::Raw);
+                if i + 3 < len {
+                    let h = hash_at(i);
+                    prev[i] = head[h];
+                    head[h] = i as i32;
+                }
+                i += 1;
             }
         }
 
-        let mut route = Vec::new();
-        let mut cursor = len;
-        while cursor > 0 {
-            match links[cursor] {
-                Step::Raw => {
-                    route.push(Step::Raw);
-                    cursor -= 1;
-                }
-                Step::Link { stride, span } => {
-                    route.push(Step::Link { stride, span });
-                    cursor -= span as usize;
-                }
-            }
-        }
-        route.reverse();
 
         let mut output = Vec::new();
         let mut route_head = 0;
@@ -315,6 +321,8 @@ impl Packer {
         let f_concat = rng.name();
         let f_remove = rng.name();
         let f_reverse = rng.name();
+        let f_db = rng.name();
+        let f_kbuf = rng.name();
 
         let op_state0 = rng.range(100, 200);
         let op_state1 = rng.range(201, 300);
@@ -605,36 +613,8 @@ impl Packer {
         ));
         sb.push_str(&format!(
             "            {}\n",
-            cf_wrap::wrap_stmt("k_bxor = a_ * 256 + b_;", rng)
+            cf_wrap::wrap_stmt("c_ = bit32.bxor(a_, b_);", rng)
         ));
-        sb.push_str("            _ = s.memo[k_bxor];\n            if _ then return _ end;\n");
-        sb.push_str(&format!(
-            "            {}\n",
-            cf_wrap::wrap_stmt("ra, rb, p, c_ = a_, b_, 1, 0;", rng)
-        ));
-        sb.push_str(&format!(
-            "            while {} do\n",
-            cf_wrap::const_true(rng)
-        ));
-        sb.push_str("                if ra > 0 or rb > 0 then\n");
-        sb.push_str(&format!(
-            "                    {}\n",
-            cf_wrap::wrap_stmt("rra, rrb = ra % 2, rb % 2;", rng)
-        ));
-        sb.push_str("                    if rra ~= rrb then\n");
-        sb.push_str(&format!(
-            "                        {}\n",
-            cf_wrap::wrap_stmt("c_ = c_ + p;", rng)
-        ));
-        sb.push_str("                    end\n");
-        sb.push_str(&format!(
-            "                    {}\n",
-            cf_wrap::wrap_stmt(
-                "ra, rb, p = s.floor((ra - rra) / 2), s.floor((rb - rrb) / 2), p * 2;",
-                rng
-            )
-        ));
-        sb.push_str("                else break end;\n            end;\n");
         sb.push_str("            local function hg(dr, ...) repeat return c_ or nil until dr end;local df=hg(true)\n");
         sb.push_str("            return df;\n        end,\n");
         // ---------- m_next ----------
@@ -647,7 +627,7 @@ impl Packer {
         ));
         sb.push_str(&format!(
             "    {}\n",
-            cf_wrap::wrap_stmt("i, d_, b_, k = s.idx, s.data, s.buf, s.kidx;", rng)
+            cf_wrap::wrap_stmt("i, d_, b_, k = s.idx, s.db, s.buf, s.kidx;", rng)
         ));
         sb.push_str("    if #b_ > 0 then\n");
         sb.push_str(&format!(
@@ -656,7 +636,7 @@ impl Packer {
         ));
         sb.push_str(&format!(
             "        {}\n",
-            cf_wrap::wrap_stmt(&format!("c_ = q:{m_bxor}(s, r, s.k[k + 1]);"), rng)
+            cf_wrap::wrap_stmt(&format!("c_ = q:{m_bxor}(s, r, buffer.readu8(s.kbuf, k));"), rng)
         ));
         sb.push_str(&format!(
             "        {}\n",
@@ -669,7 +649,7 @@ impl Packer {
             cf_wrap::wrap_stmt("e = s.len - i + 1;", rng)
         ));
         sb.push_str("    if e >= 5 then\n");
-        sb.push_str(&format!("        {}\n", cf_wrap::wrap_stmt("v = (B(d_, i)-33) + (B(d_, i+1)-33)*85 + (B(d_, i+2)-33)*7225 + (B(d_, i+3)-33)*614125 + (B(d_, i+4)-33)*52200625;", rng)));
+        sb.push_str(&format!("        {}\n", cf_wrap::wrap_stmt("v = (buffer.readu8(d_, i-1)-33) + (buffer.readu8(d_, i)-33)*85 + (buffer.readu8(d_, i+1)-33)*7225 + (buffer.readu8(d_, i+2)-33)*614125 + (buffer.readu8(d_, i+3)-33)*52200625;", rng)));
         sb.push_str(&format!(
             "        {}\n",
             cf_wrap::wrap_stmt(
@@ -690,7 +670,7 @@ impl Packer {
             cf_wrap::wrap_stmt("i = i + 5;", rng)
         ));
         sb.push_str("    elseif e >= 4 then\n");
-        sb.push_str(&format!("        {}\n", cf_wrap::wrap_stmt("v = (B(d_, i)-33) + (B(d_, i+1)-33)*85 + (B(d_, i+2)-33)*7225 + (B(d_, i+3)-33)*614125;", rng)));
+        sb.push_str(&format!("        {}\n", cf_wrap::wrap_stmt("v = (buffer.readu8(d_, i-1)-33) + (buffer.readu8(d_, i)-33)*85 + (buffer.readu8(d_, i+1)-33)*7225 + (buffer.readu8(d_, i+2)-33)*614125;", rng)));
         sb.push_str(&format!(
             "        {}\n",
             cf_wrap::wrap_stmt("y, x = v % 256, F(v / 256) % 256;", rng)
@@ -711,7 +691,7 @@ impl Packer {
         sb.push_str(&format!(
             "        {}\n",
             cf_wrap::wrap_stmt(
-                "v = (B(d_, i)-33) + (B(d_, i+1)-33)*85 + (B(d_, i+2)-33)*7225;",
+                "v = (buffer.readu8(d_, i-1)-33) + (buffer.readu8(d_, i)-33)*85 + (buffer.readu8(d_, i+1)-33)*7225;",
                 rng
             )
         ));
@@ -734,7 +714,7 @@ impl Packer {
         sb.push_str("    elseif e >= 2 then\n");
         sb.push_str(&format!(
             "        {}\n",
-            cf_wrap::wrap_stmt("v = (B(d_, i)-33) + (B(d_, i+1)-33)*85;", rng)
+            cf_wrap::wrap_stmt("v = (buffer.readu8(d_, i-1)-33) + (buffer.readu8(d_, i)-33)*85;", rng)
         ));
         sb.push_str(&format!(
             "        {}\n",
@@ -805,7 +785,12 @@ impl Packer {
             "                {}\n",
             cf_wrap::wrap_stmt("i = i + 1;", rng)
         ));
-        sb.push_str("            end\n        end,\n");
+        sb.push_str("            end\n");
+        sb.push_str(&format!(
+            "            {}\n",
+            cf_wrap::wrap_stmt("s.kbuf = buffer.fromstring(kstr);", rng)
+        ));
+        sb.push_str("        end,\n");
         // ---------- m_init_insts / m_init_handlers ----------
         sb.push_str(&format!("        {m_init_insts} = function(q, s, st)\n            {init_insts_loop}        end,\n"));
         sb.push_str(&format!("        {m_init_handlers} = function(q, s, st)\n            {init_handlers_loop}        end,\n"));
@@ -847,6 +832,10 @@ impl Packer {
             "                {}\n",
             cf_wrap::wrap_stmt("s.len = #s.data;", rng)
         ));
+        sb.push_str(&format!(
+            "                {}\n",
+            cf_wrap::wrap_stmt("s.db = buffer.fromstring(s.data);", rng)
+        ));
         sb.push_str("                local sb_expr = false;\n");
         sb.push_str(&format!(
             "                {}\n",
@@ -878,6 +867,10 @@ impl Packer {
         sb.push_str(&format!(
             "                    {}\n",
             cf_wrap::wrap_stmt("s.len = #s.data;", rng)
+        ));
+        sb.push_str(&format!(
+            "                    {}\n",
+            cf_wrap::wrap_stmt("s.db = buffer.fromstring(s.data);", rng)
         ));
         sb.push_str(&format!(
             "                    {}\n",
@@ -950,6 +943,8 @@ impl Packer {
             ("concat", f_concat.as_str()),
             ("remove", f_remove.as_str()),
             ("reverse", f_reverse.as_str()),
+            ("db", f_db.as_str()),
+            ("kbuf", f_kbuf.as_str()),
         ];
         let script = Self::rename_lua_idents(&script, &post_pairs);
         // 2) 常量局部变量注入（消毒之后插入，字面量保留）

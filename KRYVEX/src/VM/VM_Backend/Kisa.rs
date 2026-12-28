@@ -133,7 +133,7 @@ pub fn write_section(
 
 pub fn lua_instruction_body(fn_c: &str, p_var: &str, pos_var: &str, read_u32_fn: &str, external: bool) -> String {
     let copy_code = if external {
-        format!("local bb_=buffer.create(nbytes_);for j_=0,nbytes_-1 do buffer.writeu8(bb_,j_,buffer.readu8({p_var},start_+j_)) end; {pos_var}=start_+nbytes_;")
+        format!("local bb_=buffer.create(nbytes_);buffer.copy(bb_,0,{p_var},start_,nbytes_); {pos_var}=start_+nbytes_;")
     } else {
         format!("local bb_=buffer.fromstring(string.sub({p_var},start_,start_+nbytes_-1)); {pos_var}=start_+nbytes_;")
     };
