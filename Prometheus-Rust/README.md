@@ -39,10 +39,10 @@ The folder contains a prebuilt release binary and the source of the obfuscator.
 
 ```bash
 # Obfuscate a script with the Strong preset
-leakD-rs.exe --preset Strong --seed 42 --out out.lua input.lua
+kryx.exe --preset Strong --seed 42 --out out.lua input.lua
 
 # Medium preset
-leakD-rs.exe --preset Medium --out out.lua input.lua
+kryx.exe --preset Medium --out out.lua input.lua
 ```
 
 Run the output with `lua51` or `luau`:
@@ -57,11 +57,11 @@ luau out.lua
 ```bash
 cd src
 cargo build --release
-# binary: src/target/release/leakD-rs.exe
+# binary: src/target/release/kryx.exe
 ```
 
 `src/` holds the obfuscator only: `prom-core` (library) and `prom-cli`
-(`leakD-rs` binary). It contains no tests or benches.
+(`kryx` binary). It contains no tests or benches.
 
 ---
 
@@ -69,7 +69,7 @@ cargo build --release
 
 ```
 obfuscateur/
-├── leakD-rs.exe          prebuilt release binary
+├── kryx.exe          prebuilt release binary
 ├── README.md
 ├── assets/
 │   ├── logo.png
@@ -132,7 +132,7 @@ prints `deobf baby ez `.
 
 ## Benchmark
 
-Obfuscation time, Rust (`leakD-rs.exe`) against the Lua reference
+Obfuscation time, Rust (`kryx.exe`) against the Lua reference
 (`Prometheus/cli.lua`), measured on the `Medium` and `Strong` presets only.
 Median wall clock over 5 runs per file and preset.
 

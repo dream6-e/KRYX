@@ -45,7 +45,7 @@ mod tests {
 
     #[test]
     fn every_group_is_five_chars() {
-        let s = encode(b"Prometheus0x5b!");
+        let s = encode(b"KRYX-KRYX-KRYX!");
         assert_eq!(s.len(), 20);
         assert!(s.bytes().all(|b| (33..=117).contains(&b)));
     }

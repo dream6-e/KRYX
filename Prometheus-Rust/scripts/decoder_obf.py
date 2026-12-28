@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Rewrite the bytecode decoder of a Prometheus0x5b artifact into dirty code.
+"""Rewrite the bytecode decoder of a KRYX artifact into dirty code.
 
-The obfuscator itself is not touched: this script runs leakD-rs, keeps the
+The obfuscator itself is not touched: this script runs kryx, keeps the
 whole artifact (runtime, encrypted blobs, call site) and replaces only the
 decoder segment (alphabet string .. before ``return((function(``) with a
 hand-mangled but semantically identical decoder.
@@ -26,7 +26,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-BIN = os.path.join(REPO, "Prometheus-Rust", "src", "target", "release", "leakD-rs")
+BIN = os.path.join(REPO, "Prometheus-Rust", "src", "target", "release", "kryx")
 TOOLCHAIN = os.path.join(REPO, "环境", "toolchains", "bin")
 
 

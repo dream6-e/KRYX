@@ -286,63 +286,63 @@ fn install_coordinate_shim(
     wrap_pcall: bool,
     source_lines: u32,
 ) -> Option<()> {
-    let names = ["__Prometheus0x5b_line_map", "__Prometheus0x5b_debug", "__Prometheus0x5b_error"];
+    let names = ["__KRYX_line_map", "__KRYX_debug", "__KRYX_error"];
     if names.iter().any(|n| ast.syms.iter().any(|s| s.name == *n)) {
         return None;
     }
-    let code = r##"local __Prometheus0x5b_line_map = {__MAP__}
-local __Prometheus0x5b_native_debug = debug
-local __Prometheus0x5b_native_error = error
-local __Prometheus0x5b_native_info = __Prometheus0x5b_native_debug and __Prometheus0x5b_native_debug.info
-local __Prometheus0x5b_native_traceback = __Prometheus0x5b_native_debug and __Prometheus0x5b_native_debug.traceback
-local function __Prometheus0x5b_line(l)
-    local v = __Prometheus0x5b_line_map[l]
+    let code = r##"local __KRYX_line_map = {__MAP__}
+local __KRYX_native_debug = debug
+local __KRYX_native_error = error
+local __KRYX_native_info = __KRYX_native_debug and __KRYX_native_debug.info
+local __KRYX_native_traceback = __KRYX_native_debug and __KRYX_native_debug.traceback
+local function __KRYX_line(l)
+    local v = __KRYX_line_map[l]
     if v then return v end
     return l
 end
-local function __Prometheus0x5b_trace(s)
+local function __KRYX_trace(s)
     s = s:gsub(":(%d+):", function(n)
-        local v = __Prometheus0x5b_line_map[tonumber(n)]
+        local v = __KRYX_line_map[tonumber(n)]
         if v then return ":" .. v .. ":" end
         return ":" .. n .. ":"
     end)
     return (s:gsub(":(%d+) ", function(n)
-        local v = __Prometheus0x5b_line_map[tonumber(n)]
+        local v = __KRYX_line_map[tonumber(n)]
         if v then return ":" .. v .. " " end
         return ":" .. n .. " "
     end))
 end
-local function __Prometheus0x5b_info(...)
+local function __KRYX_info(...)
     local a = {n = select("#", ...), ...}
     local first = a[1]
     if type(first) == "number" then
         if first == 0 then
             local o = a[2]
-            if type(o) ~= "string" then return __Prometheus0x5b_native_info(...) end
+            if type(o) ~= "string" then return __KRYX_native_info(...) end
             local r = {}
             for i = 1, #o do
                 local c = o:sub(i, i)
                 if c == "n" then r[i] = "info"
                 elseif c == "s" then r[i] = "[C]"
                 elseif c == "l" then r[i] = -1
-                elseif c == "f" then r[i] = __Prometheus0x5b_info
+                elseif c == "f" then r[i] = __KRYX_info
                 elseif c == "a" then r[i] = 0
                 else r[i] = nil end
             end
             return unpack(r, 1, #o)
         end
         if first < 0 then
-            return __Prometheus0x5b_native_info(unpack(a, 1, a.n))
+            return __KRYX_native_info(unpack(a, 1, a.n))
         end
         a[1] = first + 1
     end
-    local r = {n = select("#", __Prometheus0x5b_native_info(unpack(a, 1, a.n))), __Prometheus0x5b_native_info(unpack(a, 1, a.n))}
+    local r = {n = select("#", __KRYX_native_info(unpack(a, 1, a.n))), __KRYX_native_info(unpack(a, 1, a.n))}
     local o = nil
     if type(a[2]) == "string" then o = a[2] elseif type(a[3]) == "string" then o = a[3] end
     if o then
         for i = 1, #o do
             if o:sub(i, i) == "l" and type(r[i]) == "number" then
-                r[i] = __Prometheus0x5b_line(r[i])
+                r[i] = __KRYX_line(r[i])
             end
         end
         local n = #o
@@ -351,67 +351,67 @@ local function __Prometheus0x5b_info(...)
     end
     return unpack(r, 1, r.n)
 end
-local function __Prometheus0x5b_traceback(...)
+local function __KRYX_traceback(...)
     local a = {n = select("#", ...), ...}
     local result
     if type(a[1]) == "thread" then
-        result = __Prometheus0x5b_native_traceback(unpack(a, 1, a.n))
+        result = __KRYX_native_traceback(unpack(a, 1, a.n))
     else
         local msg = a[1]
         local level = a[2]
         if level == nil then level = 2 else level = level + 1 end
-        result = __Prometheus0x5b_native_traceback(msg, level)
+        result = __KRYX_native_traceback(msg, level)
     end
-    return __Prometheus0x5b_trace(result)
+    return __KRYX_trace(result)
 end
-local __Prometheus0x5b_debug = __Prometheus0x5b_native_debug and setmetatable({info = __Prometheus0x5b_info, traceback = __Prometheus0x5b_traceback}, {__index = __Prometheus0x5b_native_debug}) or __Prometheus0x5b_native_debug
-local __Prometheus0x5b_native_pcall = pcall
-local __Prometheus0x5b_pack = function(...) return {n = select("#", ...), ...} end
-local function __Prometheus0x5b_trace_runtime(s)
+local __KRYX_debug = __KRYX_native_debug and setmetatable({info = __KRYX_info, traceback = __KRYX_traceback}, {__index = __KRYX_native_debug}) or __KRYX_native_debug
+local __KRYX_native_pcall = pcall
+local __KRYX_pack = function(...) return {n = select("#", ...), ...} end
+local function __KRYX_trace_runtime(s)
     return (s:gsub(":(%d+):", function(n)
         local k = tonumber(n)
-        local v = __Prometheus0x5b_line_map[k]
+        local v = __KRYX_line_map[k]
         if v and k > __LIMIT__ then return ":" .. v .. ":" end
         return ":" .. n .. ":"
     end))
 end
-local function __Prometheus0x5b_pcall(f, ...)
-    local r = __Prometheus0x5b_pack(__Prometheus0x5b_native_pcall(f, ...))
+local function __KRYX_pcall(f, ...)
+    local r = __KRYX_pack(__KRYX_native_pcall(f, ...))
     if not r[1] and type(r[2]) == "string" then
-        r[2] = __Prometheus0x5b_trace_runtime(r[2])
+        r[2] = __KRYX_trace_runtime(r[2])
     end
     return unpack(r, 1, r.n)
 end
-local __Prometheus0x5b_native_assert = assert
-local function __Prometheus0x5b_assert(c, ...)
+local __KRYX_native_assert = assert
+local function __KRYX_assert(c, ...)
     if not c then
         local n = select("#", ...)
         local m = n > 0 and ... or "assertion failed!"
-        if type(m) == "string" and __Prometheus0x5b_native_info then
-            local ln = __Prometheus0x5b_native_info(2, "l")
-            local src = __Prometheus0x5b_native_info(2, "s")
+        if type(m) == "string" and __KRYX_native_info then
+            local ln = __KRYX_native_info(2, "l")
+            local src = __KRYX_native_info(2, "s")
             if type(ln) == "number" and type(src) == "string" then
-                return __Prometheus0x5b_native_error(src .. ":" .. __Prometheus0x5b_line(ln) .. ": " .. m, 0)
+                return __KRYX_native_error(src .. ":" .. __KRYX_line(ln) .. ": " .. m, 0)
             end
         end
-        return __Prometheus0x5b_native_error(m, 0)
+        return __KRYX_native_error(m, 0)
     end
-    return __Prometheus0x5b_native_assert(c, ...)
+    return __KRYX_native_assert(c, ...)
 end
-local function __Prometheus0x5b_error(m, l)
-    if type(m) == "string" and l ~= 0 and __Prometheus0x5b_native_info then
+local function __KRYX_error(m, l)
+    if type(m) == "string" and l ~= 0 and __KRYX_native_info then
         local lv = (l or 1) + 1
-        local ln = __Prometheus0x5b_native_info(lv, "l")
-        local src = __Prometheus0x5b_native_info(lv, "s")
+        local ln = __KRYX_native_info(lv, "l")
+        local src = __KRYX_native_info(lv, "s")
         if src == "[C]" or src == nil then
-            return __Prometheus0x5b_native_error(m, 0)
+            return __KRYX_native_error(m, 0)
         end
         if type(ln) == "number" and type(src) == "string" then
-            m = src .. ":" .. __Prometheus0x5b_line(ln) .. ": " .. m
+            m = src .. ":" .. __KRYX_line(ln) .. ": " .. m
         end
-        return __Prometheus0x5b_native_error(m, 0)
+        return __KRYX_native_error(m, 0)
     end
-    return __Prometheus0x5b_native_error(m, l)
+    return __KRYX_native_error(m, l)
 end
 "##;
     let code = code.replace("__LIMIT__", &source_lines.to_string());
@@ -428,18 +428,18 @@ end
             Kind::LocalDecl { syms, .. } => {
                 for s in syms {
                     match ast.sym_name(s) {
-                        "__Prometheus0x5b_debug" => debug_sym = Some(s),
-                        "__Prometheus0x5b_error" => error_sym = Some(s),
-                        "__Prometheus0x5b_pcall" => pcall_sym = Some(s),
-                        "__Prometheus0x5b_assert" => assert_sym = Some(s),
+                        "__KRYX_debug" => debug_sym = Some(s),
+                        "__KRYX_error" => error_sym = Some(s),
+                        "__KRYX_pcall" => pcall_sym = Some(s),
+                        "__KRYX_assert" => assert_sym = Some(s),
                         _ => {}
                     }
                 }
             }
             Kind::LocalFuncDecl { sym, .. } => match ast.sym_name(sym) {
-                "__Prometheus0x5b_error" => error_sym = Some(sym),
-                "__Prometheus0x5b_pcall" => pcall_sym = Some(sym),
-                "__Prometheus0x5b_assert" => assert_sym = Some(sym),
+                "__KRYX_error" => error_sym = Some(sym),
+                "__KRYX_pcall" => pcall_sym = Some(sym),
+                "__KRYX_assert" => assert_sym = Some(sym),
                 _ => {}
             },
             _ => {}
@@ -714,7 +714,7 @@ impl Pipeline {
                 if !entries.is_empty() {
                     out.push_str(
                         "
---!prom-line-map ",
+--!kryx-line-map ",
                     );
                     out.push_str(&entries.join(","));
                 }

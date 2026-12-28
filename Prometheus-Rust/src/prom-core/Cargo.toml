@@ -3,7 +3,7 @@ name = "prom-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Rust port of the LeakD Lua obfuscator"
+description = "Rust port of the KRYX Lua obfuscator"
 
 [dependencies]
 rand = { workspace = true }

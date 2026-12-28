@@ -12,7 +12,7 @@ PROJ=$(cd "$HERE/.." && pwd)
 # shellcheck source=/dev/null
 source "$HERE/env.sh"
 
-BIN="$PROJ/src/target/release/leakD-rs"
+BIN="$PROJ/src/target/release/kryx"
 PRESETS=${PRESETS:-"Minify Weak Cff Vmify Medium Strong"}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT

@@ -3,7 +3,7 @@
 本仓库里已经完成两件事：
 
 1. 把 <https://github.com/prostone4/Prometheus-Rust> 的**全部内容**复制进 `Prometheus-Rust/`
-   （源码 `src/`、示例 `out/`、素材 `assets/`、预编译 Windows 程序 `leakD-rs.exe`、README）。
+   （源码 `src/`、示例 `out/`、素材 `assets/`、预编译 Windows 程序 `kryx.exe`、README）。
 2. 用仓库自带 `环境.zip` 里的 Lua 5.1 / Luau 运行时 + 通过 npm 安装的 Rust 1.88.0，
    把这份 Rust 源码**在本沙箱里编译成功并跑通**（6 个预设 × 2 个目标 × 4 个测试脚本，48/48 通过）。
 
@@ -29,7 +29,7 @@ KRYX/
 │   ├── src/                               # cargo workspace: prom-core + prom-cli
 │   │   ├── Cargo.toml                     # 仅在文件末尾追加了 [patch.crates-io]
 │   │   ├── Cargo.lock / Cargo.lock.upstream
-│   │   └── target/release/leakD-rs        # ← 编译产物（已 gitignore）
+│   │   └── target/release/kryx        # ← 编译产物（已 gitignore）
 │   ├── vendor/                            # 离线依赖（见 vendor/README.md）
 │   ├── tests/fixtures/                    # primes / closures / matrix / state_machine
 │   ├── scripts/env.sh                     # source 它即可拿到工具链
@@ -37,8 +37,8 @@ KRYX/
 └── ENVIRONMENT.md                         # 本文件
 ```
 
-> 说明：`leakD-rs.exe` 是 Windows PE 程序（`MZ` 开头），在 Linux 沙箱里无法直接运行，
-> 所以这里是从源码重新编译出 Linux 版 `src/target/release/leakD-rs`。
+> 说明：`kryx.exe` 是 Windows PE 程序（`MZ` 开头），在 Linux 沙箱里无法直接运行，
+> 所以这里是从源码重新编译出 Linux 版 `src/target/release/kryx`。
 
 ---
 
@@ -48,7 +48,7 @@ KRYX/
 source Prometheus-Rust/scripts/env.sh      # 把 rustc/cargo/lua5.1/luau 加进 PATH
 
 # 混淆（和上游 CLI 完全一致）
-Prometheus-Rust/src/target/release/leakD-rs \
+Prometheus-Rust/src/target/release/kryx \
     --preset Strong --seed 42 --Lua51 \
     --out out.lua input.lua
 
@@ -157,29 +157,29 @@ passed=48 failed=0
 
 ---
 
-## 7. 水印 / 品牌名改写（LeakD → Prometheus0x5b）
+## 7. 水印 / 品牌名改写（LeakD → KRYX）
 
-上游 Prom-Rust 产物里带 LeakD 的品牌串，本仓库已全部改名为 **Prometheus0x5b**（只改字符串，混淆逻辑一行未动）：
+上游 Prom-Rust 产物里带 LeakD 的品牌串，本仓库已全部改名为 **KRYX**（只改字符串，混淆逻辑一行未动）：
 
 | 位置 | 改前 | 改后 |
 |---|---|---|
-| 输出文件头（每个产物必带，`prom-cli/src/main.rs`） | `-- obfuscated by PrometheusRust leakd.fr` | `-- obfuscated by Prometheus0x5b` |
-| `Watermark` 默认文案（`steps/watermark.rs`、`watermark_check.rs`） | `This Script is Part of the LeakD Obfuscator by levno-710` | `This Script is Part of the Prometheus0x5b Obfuscator` |
-| 运行时符号前缀（VM / 行号 shim，`pipeline.rs`、`vm/runtime.rs`、`lex.rs`、`ast.rs`、`bind.rs`） | `__leakD_*` | `__Prometheus0x5b_*` |
-| source map 虚拟源（`ast.rs`） | `leakD-internal://<标签>/<n>` | `Prometheus0x5b-internal://<标签>/<n>` |
-| CLI 日志前缀 / 版本接口（`prom-cli/src/main.rs`） | `LEAKD:` / `LEAKD_LUA_VERSION` | `PROMETHEUS0X5B:` / `PROMETHEUS0X5B_LUA_VERSION` |
-| CLI 标题与用法 | `LeakD Lua CLI` / `leakD-lua` | `Prometheus0x5b CLI` / `Prometheus0x5b` |
+| 输出文件头（每个产物必带，`prom-cli/src/main.rs`） | `-- obfuscated by PrometheusRust leakd.fr` | `-- obfuscated by KRYX` |
+| `Watermark` 默认文案（`steps/watermark.rs`、`watermark_check.rs`） | `This Script is Part of the LeakD Obfuscator by levno-710` | `This Script is Part of the KRYX Obfuscator` |
+| 运行时符号前缀（VM / 行号 shim，`pipeline.rs`、`vm/runtime.rs`、`lex.rs`、`ast.rs`、`bind.rs`） | `__leakD_*` | `__KRYX_*` |
+| source map 虚拟源（`ast.rs`） | `leakD-internal://<标签>/<n>` | `KRYX-internal://<标签>/<n>` |
+| CLI 日志前缀 / 版本接口（`prom-cli/src/main.rs`） | `LEAKD:` / `LEAKD_LUA_VERSION` | `KRYX:` / `KRYX_LUA_VERSION` |
+| CLI 标题与用法 | `LeakD Lua CLI` / `leakD-lua` | `KRYX CLI` / `KRYX` |
 
 改后实测：
 
 ```console
-$ leakD-rs --preset Strong --seed 42 --Lua51 --out out.lua examples/medium/input.lua
-PROMETHEUS0X5B: Applying Obfuscation Pipeline to examples/medium/input.lua ...
+$ kryx --preset Strong --seed 42 --Lua51 --out out.lua examples/medium/input.lua
+KRYX: Applying Obfuscation Pipeline to examples/medium/input.lua ...
 $ head -1 out.lua
--- obfuscated by Prometheus0x5b
-$ grep -o "__Prometheus0x5b_[A-Za-z_]*" out.lua | sort -u
-__Prometheus0x5b_line_state
-__Prometheus0x5b_map_error
+-- obfuscated by KRYX
+$ grep -o "__KRYX_[A-Za-z_]*" out.lua | sort -u
+__KRYX_line_state
+__KRYX_map_error
 $ lua5.1 out.lua
 deobf baby ez
 ```
@@ -189,7 +189,7 @@ deobf baby ez
 
 没有改动、仍然保留的东西：
 
-* **二进制/包名**：`prom-cli` 构建出的可执行文件依旧叫 `leakD-rs`，`cargo` 包名 `prom-core` / `prom-cli` 不变
+* **二进制/包名**：`prom-cli` 构建出的可执行文件依旧叫 `kryx`，`cargo` 包名 `prom-core` / `prom-cli` 不变
   （改了会连带影响 `scripts/*.sh` 和文档里的路径）。需要的话可以一并改名。
 * **源码里的历史注释**（如 `ported from src/leakD/tokenizer.lua`）：只是出处说明，不会出现在产物里。
 * **上游样例** `Prometheus-Rust/out/script.strong.luau`：那是上游仓库自带的旧产物，保留原样以便对照。
@@ -312,7 +312,7 @@ pcall(f)                           H(f)                          -- H = pcall
 | 位置 | 问题 | 处理 |
 |---|---|---|
 | `steps/anti_tamper.rs` 的反篡改模板 | `l1, l2 = l2, l1` 里的 `l1`/`l2` 从没声明，是**全局变量**，不会被重命名（所以产物里能看到 `l1`/`l2`） | 模板里补 `local l1, l2;`，现在会跟着重命名成单字母 |
-| `vm/runtime.rs` | `__Prometheus0x5b_map_error` 引用了**在它后面才声明的** `local chunkSource`，所以实际引用的是全局 `nil`（错误提示里拼字符串会炸），名字也不会被重命名 | 把 `local chunkSource = …` 提到 `map_error` 之前：现在是正常的局部变量/upvalue，会被重命名成单字母，错误路径也顺带修好了 |
+| `vm/runtime.rs` | `__KRYX_map_error` 引用了**在它后面才声明的** `local chunkSource`，所以实际引用的是全局 `nil`（错误提示里拼字符串会炸），名字也不会被重命名 | 把 `local chunkSource = …` 提到 `map_error` 之前：现在是正常的局部变量/upvalue，会被重命名成单字母，错误路径也顺带修好了 |
 
 **全局名遮蔽保护**：短名字更容易和脚本里用到的全局变量撞名（`p`、`v`、`i` 之类），
 所以重命名时会把整棵树里出现的 `Kind::Global` / `AssignGlobal` 名字收集起来当禁名表，
@@ -332,7 +332,7 @@ pcall(f)                           H(f)                          -- H = pcall
 | Medium | 79,069 B | 77,714 B |
 | Strong | 99,698 B | 104,686 B |
 
-产物里现在**没有任何带数字的标识符**（除了有意保留的水印名 `__Prometheus0x5b_*`），
+产物里现在**没有任何带数字的标识符**（除了有意保留的水印名 `__KRYX_*`），
 剩下长度 >2 的标识符只有 Lua 关键字、标准库全局名和 `s:sub` / `table.concat` 这种字段名。
 `Prometheus-Rust/scripts/verify.sh` 仍然 **48/48 通过**（Lua 5.1 + Luau），同 seed 仍逐字节可复现。
 
@@ -647,15 +647,15 @@ LZMA 压缩 + Ascii85 编码，外面套一个纯 Lua loader，运行期解压�
 ### 15.1 结构
 
 ```
--- obfuscated by Prometheus0x5b
-return xpcall(function(...)local U,D,y,f,a,A,E,X,x,m,Q,c,I,L=...;<单行：base85 解码器 + LZMA 解码器 + 载荷>;...;return z(...) end,function(_) return "0x5b   :"..tostring(_) end);
+-- obfuscated by KRYX
+return xpcall(function(...)local U,D,y,f,a,A,E,X,x,m,Q,c,I,L=...;<单行：base85 解码器 + LZMA 解码器 + 载荷>;...;return z(...) end,function(_) return "KRYX:"..tostring(_) end);
 ```
 
 整份产物只有两行：一行品牌注释，其余全部在第二行的**单个表达式**里 —— 这是模仿
 Luraph 版式做的：Ascii85 载荷不是 `local A=[[…]]` 这样的独立变量，而是直接当
 `H(c([==[…]==]))` 的实参内联在解码器表达式中间；解码器里表是 0 基的、
 概率表用 `{[0]=1024,...}` 初始化、语句全用 `;` 分隔、没有换行和缩进。
-外层套 `xpcall`，错误处理函数把任何运行期错误前缀成 `"0x5b   :"..tostring(err)`。
+外层套 `xpcall`，错误处理函数把任何运行期错误前缀成 `"KRYX:"..tostring(err)`。
 
 > **这套外壳的两个副作用**（换形态时接受了）：
 > 1. Lua 5.1 的 `xpcall(f, msgh)` **不转发实参**（Luau 会转发），所以里面的 `function(...)`
@@ -760,7 +760,7 @@ Luraph 版式做的：Ascii85 载荷不是 `local A=[[…]]` 这样的独立变�
 ### 15.6 用法
 
 ```bash
-leakD-rs --preset Packed --seed 42 --nocolors --Lua51 --out out.lua in.lua
+kryx --preset Packed --seed 42 --nocolors --Lua51 --out out.lua in.lua
 ```
 
 `Pack` 是**终结阶段**：它不碰 AST，而是在 pipeline 解票（重命名 + 反解析）之后，
@@ -808,7 +808,7 @@ leakD-rs --preset Packed --seed 42 --nocolors --Lua51 --out out.lua in.lua
 | `vm/layout.rs` | `meta`/`alpha` 字段、`count_key` 负值 | 新增 `line_base`（`ALL.len()+1`）与对应断言 |
 | `vm/data.rs` | **V2 指令流加密**（7 字段定宽打包、`groups` 分组、`ALPHA` 换表 base64、`lines` 表） | captures/params 改扁平表（正数 = 局部、负数 = upvalue） |
 | `vm/emit.rs` | `data::rebuild(&layout)` | `collect_weights` / `opcode_weights`、`runtime::build(..., &weights)` |
-| `vm/runtime.rs` | `__Prometheus0x5b_line_state` / `__Prometheus0x5b_map_error` 改名、`chunkSource` 提前到模板顶部 | 数组式栈帧、惰性 `env`、按权重分派 |
+| `vm/runtime.rs` | `__KRYX_line_state` / `__KRYX_map_error` 改名、`chunkSource` 提前到模板顶部 | 数组式栈帧、惰性 `env`、按权重分派 |
 | `steps/mod.rs` | `Pack` 步骤注册 | Cff 分派生成简化 |
 | `presets.rs` | 全部自定义预设与参数 | `Strong` 的 `EncryptStrings` 打开 `HoistVmStrings` |
 

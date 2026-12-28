@@ -59,7 +59,7 @@ mod tests {
         let samples: Vec<Vec<u8>> = vec![
             b"".to_vec(),
             b"a".to_vec(),
-            b"Prometheus0x5b".to_vec(),
+            b"KRYX".to_vec(),
             b"local x = 1\nreturn x\n".to_vec(),
             (0..255u8).cycle().take(4096).collect(),
             {
@@ -107,7 +107,7 @@ mod tests {
     fn loader_is_filled_in() {
         let out = render("abcde");
         assert!(out.starts_with("return xpcall(function(...)"));
-        assert!(out.contains("Prometheus0x5b"));
+        assert!(out.contains("KRYX"));
         assert_eq!(payload_of(&out), "abcde");
         let _ = base85::encode(b"x");
     }

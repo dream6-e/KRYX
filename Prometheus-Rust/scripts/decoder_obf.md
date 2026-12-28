@@ -15,7 +15,7 @@
 
 ## 2. 做法（六类变换，语义零改动）
 
-`decoder_obf.py` 先用 `leakD-rs --preset Vmify` 生成明文产物，
+`decoder_obf.py` 先用 `kryx --preset Vmify` 生成明文产物，
 然后用正则抽出 `__ALPHA__ / meta / code / children / iline / 槽位表 / 重建入口名`，
 把 `local <字母表>="…"` 到 `return((function(` 之间的**整段解码器**换成手写的脏版本：
 

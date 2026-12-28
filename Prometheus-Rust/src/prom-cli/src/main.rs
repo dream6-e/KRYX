@@ -1,4 +1,4 @@
-// leakD-rs cli. mirrors src/cli.lua
+// kryx cli. mirrors src/cli.lua
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -9,7 +9,7 @@ use prom_core::Error;
 
 const INSTALL_URL: &str =
     "https://raw.githubusercontent.com/prometheus-lua/Prometheus/master/install.sh";
-const NAME: &str = "PROMETHEUS0X5B";
+const NAME: &str = "KRYX";
 
 struct Colors {
     enabled: bool,
@@ -39,8 +39,8 @@ fn die(c: &Colors, msg: &str) -> ! {
 }
 
 fn help() {
-    println!("Prometheus0x5b CLI");
-    println!("Usage: Prometheus0x5b [command] [options] <input.lua>");
+    println!("KRYX CLI");
+    println!("Usage: KRYX [command] [options] <input.lua>");
     println!();
     println!("Commands:");
     println!("  update                 Install latest release via installer script");
@@ -63,14 +63,14 @@ fn help() {
 }
 
 fn version() -> String {
-    std::env::var("PROMETHEUS0X5B_LUA_VERSION")
+    std::env::var("KRYX_LUA_VERSION")
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "dev".into())
 }
 
 fn run_update() {
-    println!("Updating Prometheus0x5b using official installer");
+    println!("Updating KRYX using official installer");
     let cmd = format!("curl -fsSL '{}' | sh", INSTALL_URL);
     // on windows the installer is still a shell script; use git bash when present
     let (prog, flag) = if cfg!(windows) {
@@ -142,7 +142,7 @@ fn trace_cmd(args: &[String], _colors: &Colors) -> Result<(), Error> {
     if args.first().map(|s| s.as_str()) == Some("--help")
         || args.first().map(|s| s.as_str()) == Some("-h")
     {
-        println!("Usage: Prometheus0x5b trace --map <file.map> <traceback.txt|->");
+        println!("Usage: KRYX trace --map <file.map> <traceback.txt|->");
         println!("Read a traceback from a file or standard input and rewrite generated locations.");
         return Ok(());
     }
@@ -426,8 +426,8 @@ fn run(args: &[String], colors: &mut Colors) -> Result<(), Error> {
         None
     };
     log_info(colors, &format!("Writing output to \"{}\"", out_file));
-    // Prometheus0x5b watermark on every obfuscated output
-    let header = b"-- obfuscated by Prometheus0x5b\n";
+    // KRYX watermark on every obfuscated output
+    let header = b"-- obfuscated by KRYX\n";
     let out = if out.starts_with(header) {
         out
     } else {

@@ -15,7 +15,7 @@ impl Watermark {
         let d = [
             Setting::string(
                 "Content",
-                "This Script is Part of the Prometheus0x5b Obfuscator",
+                "This Script is Part of the KRYX Obfuscator",
             ),
             Setting::string("CustomVariable", "_WATERMARK"),
         ];

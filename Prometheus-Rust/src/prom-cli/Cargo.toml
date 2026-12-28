@@ -3,10 +3,10 @@ name = "prom-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "LeakD Lua obfuscator CLI"
+description = "KRYX Lua obfuscator CLI"
 
 [[bin]]
-name = "leakD-rs"
+name = "kryx"
 path = "src/main.rs"
 
 [dependencies]

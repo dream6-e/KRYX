@@ -47,7 +47,7 @@ fn corpus() -> Vec<Vec<u8>> {
         b"ab".to_vec(),
         b"aaa".to_vec(),
         vec![0u8; 4096],
-        b"Prometheus0x5b".to_vec(),
+        b"KRYX".to_vec(),
     ];
     let mut rnd = Lcg(0x5b5b_5b5b);
     // pseudo random noise

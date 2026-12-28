@@ -15,7 +15,7 @@
 ```bash
 source Prometheus-Rust/scripts/env.sh
 
-Prometheus-Rust/src/target/release/leakD-rs \
+Prometheus-Rust/src/target/release/kryx \
     --preset Strong --seed 42 --Lua51 --out out.lua input.lua
 
 lua5.1 out.lua      # 或者 luau out.luau（--LuaU 目标）

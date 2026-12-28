@@ -102,7 +102,7 @@ fn usage(ast: &Ast) -> Usage {
         match &ast.node(n).kind {
             Kind::Global { name } => {
                 if is_identifier(name)
-                    && !name.starts_with("__Prometheus0x5b")
+                    && !name.starts_with("__KRYX")
                     && name != "_ENV"
                 {
                     read.insert(name.clone());
@@ -167,7 +167,7 @@ fn short_pool(rng: &mut Rng) -> Vec<String> {
 /// Names that a generated alias must not take:
 ///
 /// * any identifier already in the tree (locals are still
-///   `__Prometheus0x5b_local_N` at this point, but template code does have
+///   `__KRYX_local_N` at this point, but template code does have
 ///   fixed names),
 /// * every global the chunk reads, writes or reaches into `_G` with -- an alias
 ///   that shadows one of those would capture it,
