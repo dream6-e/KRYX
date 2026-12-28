@@ -16,7 +16,7 @@ pub struct LocalVar {
 
 #[derive(Debug, Clone)]
 pub struct Proto {
-    pub code: Vec<u32>,
+    pub code: Vec<u64>,
     pub constants: Vec<Val>,
     pub protos: Vec<ProtoRef>,
     pub line_info: Vec<u32>,

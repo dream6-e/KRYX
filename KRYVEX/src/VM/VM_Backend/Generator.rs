@@ -1034,7 +1034,7 @@ fn rewrite_chunk(
         global_ctx.setglobalstr_op,
     ];
 
-    const BITRK: u32 = 128;
+    const BITRK: u32 = 256;
     let mut referenced_elsewhere: HashSet<usize> = HashSet::new();
     for (op, _a, b, c) in &raw_insts {
         if global_ops.contains(op) {

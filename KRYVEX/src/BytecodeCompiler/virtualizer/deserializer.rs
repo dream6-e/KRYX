@@ -18,7 +18,7 @@ pub struct InstructionLayout {
     pub pos_b: u32,
     pub pos_c: u32,
     pub pos_bx: u32,
-    pub xor_key: u32,
+    pub xor_key: u64,
     pub max_sbx: i32,
     pub op_encode_map: [u8; 90],
     pub op_decode_map: [Opcode; 90],
@@ -29,7 +29,7 @@ impl InstructionLayout {
         let mut rng = StdRng::seed_from_u64(seed);
         let size_op = rng.random_range(7..=8);
         let size_a = 8;
-        let size_bx = 32 - size_op - size_a;
+        let size_bx = 18;
         let size_b = size_bx / 2;
         let size_c = size_bx - size_b;
         let mut blocks = vec![0, 1, 2];
@@ -53,7 +53,7 @@ impl InstructionLayout {
         } else {
             (pos_bx + size_c, pos_bx)
         };
-        let xor_key = rng.random::<u32>();
+        let xor_key = rng.random::<u64>();
         let max_sbx = ((1 << (size_bx - 1)) - 1) as i32;
         let mut op_encode_map = [0u8; 90];
         for i in 0..90 {
@@ -217,6 +217,15 @@ impl Deserializer {
         self.read_u32() as i32
     }
 
+    fn read_u64(&mut self) -> u64 {
+        let b = self.read_bytes(8);
+        if self.big_endian {
+            u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+        } else {
+            u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+        }
+    }
+
     fn read_size_t(&mut self) -> usize {
         if self.size_size_t == 8 {
             let b = self.read_bytes(8);
@@ -377,7 +386,7 @@ impl Deserializer {
         let mut insts = Vec::with_capacity(count as usize);
         let layout = self.layout.expect("Layout not initialized");
         for _ in 0..count {
-            let data = self.read_u32();
+            let data = self.read_u64();
             let val = data ^ layout.xor_key;
             let op_val = ((val >> layout.pos_op) & ((1 << layout.size_op) - 1)) as u8;
             let opcode_decoded = layout.decode_opcode(op_val).expect("Unknown Opcode");

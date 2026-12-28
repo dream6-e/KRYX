@@ -20,7 +20,7 @@ pub struct InstructionLayout {
     pub pos_b: u32,
     pub pos_c: u32,
     pub pos_bx: u32,
-    pub xor_key: u32,
+    pub xor_key: u64,
     pub max_sbx: i32,
     pub op_encode_map: [u8; 90],
     pub op_decode_map: [OpCode; 90],
@@ -31,7 +31,7 @@ impl InstructionLayout {
         let mut rng = StdRng::seed_from_u64(seed);
         let size_op = rng.random_range(7..=8);
         let size_a = 8;
-        let size_bx = 32 - size_op - size_a;
+        let size_bx = 18;
         let size_b = size_bx / 2;
         let size_c = size_bx - size_b;
         let mut blocks = vec![0, 1, 2];
@@ -55,7 +55,7 @@ impl InstructionLayout {
         } else {
             (pos_bx + size_c, pos_bx)
         };
-        let xor_key = rng.random::<u32>();
+        let xor_key = rng.random::<u64>();
         let max_sbx = ((1 << (size_bx - 1)) - 1) as i32;
         let mut op_encode_map = [0u8; 90];
         for i in 0..90 {
@@ -105,14 +105,14 @@ thread_local! {
     pub static ACTIVE_LAYOUT: Cell<InstructionLayout> = Cell::new(InstructionLayout::from_seed(get_global_seed()));
 }
 
-pub const MAXARG_BX: u32 = 65535;
-pub const MAXARG_SBX: i32 = 32767;
+pub const MAXARG_BX: u32 = 262143;
+pub const MAXARG_SBX: i32 = 131071;
 pub const MAXARG_A: u32 = 255;
-pub const MAXARG_B: u32 = 255;
-pub const MAXARG_C: u32 = 255;
-pub const MAXSTACK: u32 = 127;
-pub const BITRK: u32 = 128;
-pub const MAXINDEXRK: u32 = 127;
+pub const MAXARG_B: u32 = 511;
+pub const MAXARG_C: u32 = 511;
+pub const MAXSTACK: u32 = 250;
+pub const BITRK: u32 = 256;
+pub const MAXINDEXRK: u32 = 255;
 pub const NO_REG: u32 = MAXARG_A;
 pub const NO_JUMP: i32 = -1;
 pub const LFIELDS_PER_FLUSH: u32 = 50;
@@ -596,22 +596,22 @@ impl fmt::Display for OpCode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Instruction(u32);
+pub struct Instruction(u64);
 
 impl Instruction {
     #[must_use]
     pub fn abc(op: OpCode, a: u32, b: u32, c: u32) -> Self {
         ACTIVE_LAYOUT.with(|layout_cell| {
             let layout = layout_cell.get();
-            let mask_op = (1 << layout.size_op) - 1;
-            let mask_a = (1 << layout.size_a) - 1;
-            let mask_b = (1 << layout.size_b) - 1;
-            let mask_c = (1 << layout.size_c) - 1;
-            let encoded_op = layout.encode_opcode(op) as u32;
+            let mask_op = (1u64 << layout.size_op) - 1;
+            let mask_a = (1u64 << layout.size_a) - 1;
+            let mask_b = (1u64 << layout.size_b) - 1;
+            let mask_c = (1u64 << layout.size_c) - 1;
+            let encoded_op = layout.encode_opcode(op) as u64;
             let val = ((encoded_op & mask_op) << layout.pos_op)
-                | ((a & mask_a) << layout.pos_a)
-                | ((b & mask_b) << layout.pos_b)
-                | ((c & mask_c) << layout.pos_c);
+                | ((a as u64 & mask_a) << layout.pos_a)
+                | ((b as u64 & mask_b) << layout.pos_b)
+                | ((c as u64 & mask_c) << layout.pos_c);
             Self(val ^ layout.xor_key)
         })
     }
@@ -620,13 +620,13 @@ impl Instruction {
     pub fn a_bx(op: OpCode, a: u32, bx: u32) -> Self {
         ACTIVE_LAYOUT.with(|layout_cell| {
             let layout = layout_cell.get();
-            let mask_op = (1 << layout.size_op) - 1;
-            let mask_a = (1 << layout.size_a) - 1;
-            let mask_bx = (1 << layout.size_bx) - 1;
-            let encoded_op = layout.encode_opcode(op) as u32;
+            let mask_op = (1u64 << layout.size_op) - 1;
+            let mask_a = (1u64 << layout.size_a) - 1;
+            let mask_bx = (1u64 << layout.size_bx) - 1;
+            let encoded_op = layout.encode_opcode(op) as u64;
             let val = ((encoded_op & mask_op) << layout.pos_op)
-                | ((a & mask_a) << layout.pos_a)
-                | ((bx & mask_bx) << layout.pos_bx);
+                | ((a as u64 & mask_a) << layout.pos_a)
+                | ((bx as u64 & mask_bx) << layout.pos_bx);
             Self(val ^ layout.xor_key)
         })
     }
@@ -641,12 +641,12 @@ impl Instruction {
     }
 
     #[must_use]
-    pub const fn raw(self) -> u32 {
+    pub const fn raw(self) -> u64 {
         self.0
     }
 
     #[must_use]
-    pub const fn from_raw(raw: u32) -> Self {
+    pub const fn from_raw(raw: u64) -> Self {
         Self(raw)
     }
 
@@ -655,7 +655,7 @@ impl Instruction {
         ACTIVE_LAYOUT.with(|layout_cell| {
             let layout = layout_cell.get();
             let val = self.0 ^ layout.xor_key;
-            let op = (val >> layout.pos_op) & ((1 << layout.size_op) - 1);
+            let op = (val >> layout.pos_op) & ((1u64 << layout.size_op) - 1);
             layout.decode_opcode(op as u8).unwrap_or(OpCode::Move)
         })
     }
@@ -665,7 +665,7 @@ impl Instruction {
         ACTIVE_LAYOUT.with(|layout_cell| {
             let layout = layout_cell.get();
             let val = self.0 ^ layout.xor_key;
-            (val >> layout.pos_a) & ((1 << layout.size_a) - 1)
+            ((val >> layout.pos_a) & ((1u64 << layout.size_a) - 1)) as u32
         })
     }
 
@@ -674,7 +674,7 @@ impl Instruction {
         ACTIVE_LAYOUT.with(|layout_cell| {
             let layout = layout_cell.get();
             let val = self.0 ^ layout.xor_key;
-            (val >> layout.pos_b) & ((1 << layout.size_b) - 1)
+            ((val >> layout.pos_b) & ((1u64 << layout.size_b) - 1)) as u32
         })
     }
 
@@ -683,7 +683,7 @@ impl Instruction {
         ACTIVE_LAYOUT.with(|layout_cell| {
             let layout = layout_cell.get();
             let val = self.0 ^ layout.xor_key;
-            (val >> layout.pos_c) & ((1 << layout.size_c) - 1)
+            ((val >> layout.pos_c) & ((1u64 << layout.size_c) - 1)) as u32
         })
     }
 
@@ -692,7 +692,7 @@ impl Instruction {
         ACTIVE_LAYOUT.with(|layout_cell| {
             let layout = layout_cell.get();
             let val = self.0 ^ layout.xor_key;
-            (val >> layout.pos_bx) & ((1 << layout.size_bx) - 1)
+            ((val >> layout.pos_bx) & ((1u64 << layout.size_bx) - 1)) as u32
         })
     }
 
@@ -708,8 +708,8 @@ impl Instruction {
         ACTIVE_LAYOUT.with(|layout_cell| {
             let layout = layout_cell.get();
             let mut val = self.0 ^ layout.xor_key;
-            let mask = (1 << layout.size_a) - 1;
-            val = (val & !(mask << layout.pos_a)) | ((a & mask) << layout.pos_a);
+            let mask = (1u64 << layout.size_a) - 1;
+            val = (val & !(mask << layout.pos_a)) | ((a as u64 & mask) << layout.pos_a);
             self.0 = val ^ layout.xor_key;
         });
     }
@@ -718,8 +718,8 @@ impl Instruction {
         ACTIVE_LAYOUT.with(|layout_cell| {
             let layout = layout_cell.get();
             let mut val = self.0 ^ layout.xor_key;
-            let mask = (1 << layout.size_b) - 1;
-            val = (val & !(mask << layout.pos_b)) | ((b & mask) << layout.pos_b);
+            let mask = (1u64 << layout.size_b) - 1;
+            val = (val & !(mask << layout.pos_b)) | ((b as u64 & mask) << layout.pos_b);
             self.0 = val ^ layout.xor_key;
         });
     }
@@ -728,8 +728,8 @@ impl Instruction {
         ACTIVE_LAYOUT.with(|layout_cell| {
             let layout = layout_cell.get();
             let mut val = self.0 ^ layout.xor_key;
-            let mask = (1 << layout.size_c) - 1;
-            val = (val & !(mask << layout.pos_c)) | ((c & mask) << layout.pos_c);
+            let mask = (1u64 << layout.size_c) - 1;
+            val = (val & !(mask << layout.pos_c)) | ((c as u64 & mask) << layout.pos_c);
             self.0 = val ^ layout.xor_key;
         });
     }
@@ -739,8 +739,8 @@ impl Instruction {
             let layout = layout_cell.get();
             let encoded = (sbx + layout.max_sbx) as u32;
             let mut val = self.0 ^ layout.xor_key;
-            let mask = (1 << layout.size_bx) - 1;
-            val = (val & !(mask << layout.pos_bx)) | ((encoded & mask) << layout.pos_bx);
+            let mask = (1u64 << layout.size_bx) - 1;
+            val = (val & !(mask << layout.pos_bx)) | ((encoded as u64 & mask) << layout.pos_bx);
             self.0 = val ^ layout.xor_key;
         });
     }

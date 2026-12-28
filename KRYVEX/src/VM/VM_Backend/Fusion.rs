@@ -134,7 +134,7 @@ fn clean_step(op: u8, off: usize, style: usize, stk: &str, a_arr: &str, b_arr: &
             let b_expr = op_index(b_arr, p, off);
             let c_expr = op_index(c_arr, p, off);
             let bn = format!("b{}_", off); let cn = format!("c{}_", off); let xn = format!("x{}_", off); let yn = format!("y{}_", off);
-            let pre = format!("local {},{}={},{ };local {},{};if {}>127 then {}={}[{}-127] else {}={}[{}] end;if {}>127 then {}={}[{}-127] else {}={}[{}] end;", bn, cn, b_expr, c_expr, xn, yn, bn, xn, consts, bn, xn, stk, bn, cn, yn, consts, cn, yn, stk, cn);
+            let pre = format!("local {},{}={},{ };local {},{};if {}>255 then {}={}[{}-255] else {}={}[{}] end;if {}>255 then {}={}[{}-255] else {}={}[{}] end;", bn, cn, b_expr, c_expr, xn, yn, bn, xn, consts, bn, xn, stk, bn, cn, yn, consts, cn, yn, stk, cn);
             let assign = if style == 1 { format!("{}=({} {} {})", ra, xn, symbol, yn) } else { format!("{}={} {} {}", ra, xn, symbol, yn) };
             format!("{};{}", pre, assign)
         }

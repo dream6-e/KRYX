@@ -108,7 +108,7 @@ impl<'a> OpcodeBuilder<'a> {
         let s = &self.cfg.stk;
 
         self.pre_statements.push_str(&format!(
-            "if {}>127 then {}={}[{}-127] else {}={}[{}] end; ",
+            "if {}>255 then {}={}[{}-255] else {}={}[{}] end; ",
             val, rk_var, c, val, rk_var, s, val
         ));
 

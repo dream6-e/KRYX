@@ -4,7 +4,7 @@ use crate::BytecodeCompiler::virtualizer::vopcode::VOpcode;
 
 #[derive(Debug, Clone)]
 pub struct Instruction {
-    pub data: u32,
+    pub data: u64,
     pub opcode: Opcode,
     pub a: u8,
     pub b: i32,

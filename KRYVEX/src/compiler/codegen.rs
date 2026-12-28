@@ -1228,7 +1228,7 @@ impl Compiler {
             self.emit_abc(OpCode::SetList, base, b, c, line);
         } else {
             self.emit_abc(OpCode::SetList, base, b, 0, line);
-            self.emit(Instruction::from_raw(c), line);
+            self.emit(Instruction::from_raw(c as u64), line);
         }
         self.fs_mut().free_reg = (base + 1) as u8;
     }
