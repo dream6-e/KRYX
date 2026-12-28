@@ -968,29 +968,29 @@ for _, bf in pairs(buffer) do
     local pok, pr = pcall(bf, "\1")
     if pok and pr ~= nil then bfs_ = bf end
     local pok2, pr2 = pcall(bf, 1)
-    if pok2 and pr2 ~= nil then bcr_ = bf end
+    if pok2 and pr2 ~= nil and bf ~= bfs_ then bcr_ = bf end
+    if bfs_ and bcr_ then break end
 end
-local pb200_ = bfs_("\200\1")
-local pb3_ = bfs_("\65\66\67")
+local ps_ = "\200\1"
+local pb_ = bfs_(ps_)
+local writers_ = {}
 for _, bf in pairs(buffer) do
-    if bf ~= bfs_ then
-        local pok, pr = pcall(bf, pb200_, 0)
-        if pok and pr == 200 then bru_ = bf end
-    end
-    local pok3, pr3 = pcall(bf, pb3_)
-    if pok3 and pr3 ~= nil and pcall(function() return pr3 + 0 end) then bln_ = bf end
-    if pok3 and pr3 ~= nil and not pcall(function() return pr3 + 0 end) then bts_ = bf end
-end
-for _, bf in pairs(buffer) do
-    if bf ~= bfs_ then
-        local ta_ = bfs_("\0\0\0\0")
-        local pok, pr = pcall(bf, ta_, 3, 200)
-        if pok and pr == nil then
-            local tb_ = bfs_("\0\0\0\0")
-            local pok2, pr2 = pcall(bf, tb_, 0, 200)
-            if pok2 and pr2 == nil and bru_(tb_, 1) == 0 then bw8_ = bf end
+    if bf ~= bfs_ and bf ~= bcr_ then
+        local pok, pr = pcall(bf, pb_, 0)
+        if pok then
+            if pr == 200 then bru_ = bf
+            elseif pr == #ps_ then bln_ = bf
+            elseif pr == ps_ then bts_ = bf
+            end
         end
+        local pok2, pr2 = pcall(bf, bfs_("\0\0\0\0"), 0, 70000)
+        if pok2 and pr2 == nil then writers_[#writers_ + 1] = bf end
     end
+end
+for _, bf in writers_ do
+    local tb_ = bfs_("\0\0\0\0")
+    local pok, pr = pcall(bf, tb_, 0, 70000)
+    if pok and pr == nil and bru_(tb_, 0) == 112 and bru_(tb_, 1) == 0 and bru_(tb_, 2) == 0 then bw8_ = bf; break end
 end"#);
             }
             rng.shuffle(&mut lines);

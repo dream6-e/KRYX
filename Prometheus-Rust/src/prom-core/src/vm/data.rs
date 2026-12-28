@@ -170,7 +170,7 @@ pub fn rebuild(layout: &Layout, version: LuaVersion) -> String {
         owned = REBUILD_TEMPLATE
             .replace(
                 "local text = P[__CODE__]",
-                "local text = P[__CODE__]\n    local bufFs, bufRu\n    for _, bf in pairs(buffer) do\n        local pok, pr = pcall(bf, \"\\1\")\n        if pok and pr ~= nil then bufFs = bf end\n    end\n    local probe200 = bufFs(\"\\200\\1\")\n    for _, bf in pairs(buffer) do\n        if bf ~= bufFs then\n            local pok, pr = pcall(bf, probe200, 0)\n            if pok and pr == 200 then bufRu = bf end\n        end\n    end\n    local textbuf = bufFs(text)",
+                "local text = P[__CODE__]\n    local bufFs, bufRu\n    for _, bf in pairs(buffer) do\n        local pok, pr = pcall(bf, \"\\1\")\n        if pok and pr ~= nil then bufFs = bf; break end\n    end\n    local probe200 = bufFs(\"\\200\\1\")\n    for _, bf in pairs(buffer) do\n        if bf ~= bufFs then\n            local pok, pr = pcall(bf, probe200, 0)\n            if pok and pr == 200 then bufRu = bf; break end\n        end\n    end\n    local textbuf = bufFs(text)",
             )
             .replace("BYT[string.byte(text, pos)]", "BYT[bufRu(textbuf, pos - 1)]");
         &owned
