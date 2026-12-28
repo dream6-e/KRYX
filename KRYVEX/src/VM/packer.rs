@@ -42,12 +42,6 @@ impl SimpleRng {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Step {
-    Raw,
-    Link { stride: u16, span: u16 },
-}
-
 pub struct Packer;
 
 impl Packer {
@@ -83,47 +77,55 @@ impl Packer {
     }
 
     fn encode_stream(input: &[u8]) -> Vec<u8> {
+        // LZ4 block format: token(litlen<<4 | matchcode) + litlen ext + literals
+        // + offset u16le + matchlen ext; sequence ends with literals only.
+        // min match 4 (2B offset beats 4 literal bytes); literals buffered into runs
+        // so incompressible data pays ~1 token byte per run instead of per-byte flags.
         let len = input.len();
         if len == 0 {
             return Vec::new();
         }
-
-        // 贪心哈希链 LZ77（替代旧最优解析 DP）：4 字节哈希定位候选链，
-        // 每步取链内最长匹配（span 上限 258，stride 上限 65535），
-        // token 格式（header 位打包 + stride 高低字节 + span-3）与旧编码完全一致。
         const HASH_BITS: u32 = 16;
         const MAX_CHAIN: usize = 64;
-        const MAX_SPAN: usize = 258;
+        const MIN_MATCH: usize = 4;
+        const MAX_OFFSET: usize = 65535;
         let mut head: Vec<i32> = vec![-1; 1 << HASH_BITS];
         let mut prev: Vec<i32> = vec![-1; len];
         let hash_at = |i: usize| -> usize {
             let v = u32::from_le_bytes([input[i], input[i + 1], input[i + 2], input[i + 3]]);
             (v.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
         };
-
-        let mut route = Vec::with_capacity(len);
+        fn push_ext(output: &mut Vec<u8>, mut rem: usize) {
+            while rem >= 255 {
+                output.push(255);
+                rem -= 255;
+            }
+            output.push(rem as u8);
+        }
+        let mut output: Vec<u8> = Vec::with_capacity(len + len / 16 + 16);
+        let mut anchor = 0usize;
         let mut i = 0usize;
-        while i < len {
+        while i + MIN_MATCH <= len {
             let mut best_len = 0usize;
-            let mut best_stride = 0u16;
-            if i + 3 < len {
-                let max_span = std::cmp::min(MAX_SPAN, len - i);
+            let mut best_off = 0usize;
+            {
+                let max_span = len - i;
                 let mut cand = head[hash_at(i)];
                 let mut chain = 0usize;
                 while cand >= 0 && chain < MAX_CHAIN {
                     let c = cand as usize;
-                    let stride = i - c;
-                    if stride > 65535 {
+                    let off = i - c;
+                    if off > MAX_OFFSET {
                         break;
                     }
-                    if input[c] == input[i] && input[c + best_len] == input[i + best_len] {
+                    if input[c + best_len] == input[i + best_len] {
                         let mut l = 0usize;
                         while l < max_span && input[c + l] == input[i + l] {
                             l += 1;
                         }
                         if l > best_len {
                             best_len = l;
-                            best_stride = stride as u16;
+                            best_off = off;
                             if l >= max_span {
                                 break;
                             }
@@ -133,71 +135,49 @@ impl Packer {
                     chain += 1;
                 }
             }
-            if best_len >= 3 {
-                route.push(Step::Link {
-                    stride: best_stride,
-                    span: best_len as u16,
-                });
+            {
+                let h = hash_at(i);
+                prev[i] = head[h];
+                head[h] = i as i32;
+            }
+            if best_len >= MIN_MATCH {
+                let litlen = i - anchor;
+                let ml_code = best_len - MIN_MATCH;
+                let mut token = (std::cmp::min(litlen, 15) << 4) as u8;
+                if ml_code < 15 {
+                    token |= ml_code as u8;
+                }
+                output.push(token);
+                if litlen >= 15 {
+                    push_ext(&mut output, litlen - 15);
+                }
+                output.extend_from_slice(&input[anchor..i]);
+                output.extend_from_slice(&(best_off as u16).to_le_bytes());
+                if ml_code >= 15 {
+                    push_ext(&mut output, ml_code - 15);
+                }
                 let end = i + best_len;
-                let mut p = i;
-                while p < end {
-                    if p + 3 < len {
-                        let h = hash_at(p);
-                        prev[p] = head[h];
-                        head[h] = p as i32;
-                    }
-                    p += 1;
+                let mut pp = i + 1;
+                while pp < end && pp + 3 < len {
+                    let h = hash_at(pp);
+                    prev[pp] = head[h];
+                    head[h] = pp as i32;
+                    pp += 1;
                 }
                 i = end;
+                anchor = i;
             } else {
-                route.push(Step::Raw);
-                if i + 3 < len {
-                    let h = hash_at(i);
-                    prev[i] = head[h];
-                    head[h] = i as i32;
-                }
                 i += 1;
             }
         }
-
-
-        let mut output = Vec::new();
-        let mut route_head = 0;
-        let route_len = route.len();
-        let mut read_head = 0;
-
-        while route_head < route_len {
-            let mut header = 0u8;
-            let mut payload_part = Vec::new();
-
-            for bit in 0..8 {
-                if route_head >= route_len {
-                    break;
-                }
-
-                match route[route_head] {
-                    Step::Raw => {
-                        header |= 1 << bit;
-                        payload_part.push(input[read_head]);
-                        read_head += 1;
-                    }
-                    Step::Link { stride, span } => {
-                        let b1 = (stride >> 8) as u8;
-                        let b2 = (stride & 0xFF) as u8;
-                        let b3 = (span - 3) as u8;
-                        payload_part.push(b1);
-                        payload_part.push(b2);
-                        payload_part.push(b3);
-                        read_head += span as usize;
-                    }
-                }
-                route_head += 1;
+        let litlen = len - anchor;
+        if litlen > 0 || output.is_empty() {
+            output.push((std::cmp::min(litlen, 15) << 4) as u8);
+            if litlen >= 15 {
+                push_ext(&mut output, litlen - 15);
             }
-
-            output.push(header);
-            output.extend_from_slice(&payload_part);
+            output.extend_from_slice(&input[anchor..]);
         }
-
         output
     }
 
@@ -323,96 +303,68 @@ impl Packer {
         // 每个 handler 的所有功能语句都被包进随机控制流（cf_wrap）
         // 蹦床式状态机：handler 直接返回下一状态号（1..10），0 表示结束（回传 s.r_vals[1]）。
         let mut handlers_init = Vec::new();
+        let finish_wrap = |rng: &mut GenRng| {
+            cf_wrap::wrap_all(
+                &[
+                    "s.r_flg = true;".into(),
+                    "s.r_vals = {s.concat(s.res)};".into(),
+                    "s.r_len = 1;".into(),
+                ],
+                rng,
+            )
+        };
         handlers_init.push(format!(
             "s.handlers[1] = function(inst) {} return 2; end;",
-            cf_wrap::wrap_all(
-                &[
-                    "s.bc = 8;".into(),
-                    "s.res = {};".into(),
-                ],
-                rng
-            )
+            cf_wrap::wrap_all(&["s.res = {};".into()], rng)
         ));
-        handlers_init.push(
-            "s.handlers[2] = function(inst) if s.bc > 7 then return 3; else return 4; end end;".into(),
-        );
         handlers_init.push(format!(
-            "s.handlers[3] = function(inst) {} if not s.f then {} return 0; end; {} return 4; end;",
-            cf_wrap::wrap_all(&[format!("s.f = q:{}(s);", m_next)], rng),
-            cf_wrap::wrap_all(
-                &[
-                    "s.r_flg = true;".into(),
-                    "s.r_vals = {s.concat(s.res)};".into(),
-                    "s.r_len = 1;".into(),
-                ],
-                rng
-            ),
-            cf_wrap::wrap_all(&["s.bc = 0;".into()], rng),
+            "s.handlers[2] = function(inst) {} if not s.tk then {} return 0; end; {} if s.ll == 15 then return 11; end; return 4; end;",
+            cf_wrap::wrap_all(&[format!("s.tk = q:{}(s);", m_next)], rng),
+            finish_wrap(rng),
+            cf_wrap::wrap_all(&["s.ll = s.floor(s.tk / 16);".into()], rng),
         ));
-        handlers_init.push(
-            "s.handlers[4] = function(inst) if (s.f % 2) == 1 then return 5; else return 6; end end;".into(),
-        );
         handlers_init.push(format!(
-            "s.handlers[5] = function(inst) {} if not s.u then {} return 0; end; {} return 10; end;",
+            "s.handlers[11] = function(inst) {} if not s.e then {} return 0; end; {} if s.e == 255 then return 11; end; return 4; end;",
+            cf_wrap::wrap_all(&[format!("s.e = q:{}(s);", m_next)], rng),
+            finish_wrap(rng),
+            cf_wrap::wrap_all(&["s.ll = s.ll + s.e;".into()], rng),
+        ));
+        handlers_init.push(format!(
+            "s.handlers[4] = function(inst) if s.ll > 0 then {} if not s.u then {} return 0; end; {} return 4; end; return 5; end;",
             cf_wrap::wrap_all(&[format!("s.u = q:{}(s);", m_next)], rng),
+            finish_wrap(rng),
             cf_wrap::wrap_all(
                 &[
-                    "s.r_flg = true;".into(),
-                    "s.r_vals = {s.concat(s.res)};".into(),
-                    "s.r_len = 1;".into(),
-                ],
-                rng
-            ),
-            cf_wrap::wrap_all(&["s.res[#s.res+1] = s.char(s.u);".into()], rng),
-        ));
-        handlers_init.push(format!(
-            "s.handlers[6] = function(inst) {} if not s.p1 then {} return 0; end; return 7; end;",
-            cf_wrap::wrap_all(&[format!("s.p1 = q:{}(s);", m_next)], rng),
-            cf_wrap::wrap_all(
-                &[
-                    "s.r_flg = true;".into(),
-                    "s.r_vals = {s.concat(s.res)};".into(),
-                    "s.r_len = 1;".into(),
+                    "s.res[#s.res+1] = s.char(s.u);".into(),
+                    "s.ll = s.ll - 1;".into(),
                 ],
                 rng
             ),
         ));
         handlers_init.push(format!(
-            "s.handlers[7] = function(inst) {} if not s.p2 then {} return 0; end; return 8; end;",
-            cf_wrap::wrap_all(&[format!("s.p2 = q:{}(s);", m_next)], rng),
-            cf_wrap::wrap_all(
-                &[
-                    "s.r_flg = true;".into(),
-                    "s.r_vals = {s.concat(s.res)};".into(),
-                    "s.r_len = 1;".into(),
-                ],
-                rng
-            ),
+            "s.handlers[5] = function(inst) {} if not s.ol then {} return 0; end; return 6; end;",
+            cf_wrap::wrap_all(&[format!("s.ol = q:{}(s);", m_next)], rng),
+            finish_wrap(rng),
         ));
         handlers_init.push(format!(
-            "s.handlers[8] = function(inst) {} if not s.w then {} return 0; end; return 9; end;",
-            cf_wrap::wrap_all(&[format!("s.w = q:{}(s);", m_next)], rng),
-            cf_wrap::wrap_all(
-                &[
-                    "s.r_flg = true;".into(),
-                    "s.r_vals = {s.concat(s.res)};".into(),
-                    "s.r_len = 1;".into(),
-                ],
-                rng
-            ),
+            "s.handlers[6] = function(inst) {} if not s.oh then {} return 0; end; {} if (s.tk % 16) == 15 then return 12; end; return 9; end;",
+            cf_wrap::wrap_all(&[format!("s.oh = q:{}(s);", m_next)], rng),
+            finish_wrap(rng),
+            cf_wrap::wrap_all(&["s.ml = (s.tk % 16) + 4;".into()], rng),
         ));
         handlers_init.push(format!(
-            "s.handlers[9] = function(inst, iter) {} {} while {} do if iter >= s.w + 3 then break end; {} {} end; return 10; end;",
-            cf_wrap::wrap_all(&["s.ptr = #s.res - (s.p1 * 256 + s.p2) + 1;".into()], rng),
+            "s.handlers[12] = function(inst) {} if not s.e then {} return 0; end; {} if s.e == 255 then return 12; end; return 9; end;",
+            cf_wrap::wrap_all(&[format!("s.e = q:{}(s);", m_next)], rng),
+            finish_wrap(rng),
+            cf_wrap::wrap_all(&["s.ml = s.ml + s.e;".into()], rng),
+        ));
+        handlers_init.push(format!(
+            "s.handlers[9] = function(inst, iter) {} {} while {} do if iter >= s.ml then break end; {} {} end; return 2; end;",
+            cf_wrap::wrap_all(&["s.ptr = #s.res - (s.oh * 256 + s.ol) + 1;".into()], rng),
             cf_wrap::wrap_all(&["iter = 0;".into()], rng),
             cf_wrap::const_true(rng),
             cf_wrap::wrap_all(&["s.res[#s.res+1] = s.res[s.ptr + iter];".into()], rng),
             cf_wrap::wrap_all(&["iter = iter + 1;".into()], rng),
-        ));
-        handlers_init.push(format!(
-            "s.handlers[10] = function(inst) {} {} return 2; end;",
-            cf_wrap::wrap_all(&["s.f = s.floor(s.f / 2);".into()], rng),
-            cf_wrap::wrap_all(&["s.bc = s.bc + 1;".into()], rng)
         ));
 
         let n_handlers = handlers_init.len();
