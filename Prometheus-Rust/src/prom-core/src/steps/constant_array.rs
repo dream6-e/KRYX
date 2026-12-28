@@ -716,6 +716,102 @@ for i = 1, #arr do
 end
 "#;
 
+const MIXED_BODY_LUAU: &str = r#"
+for i = 1, #arr do
+	local data = arr[i];
+	if type(data) == "string" then
+		local first = sub(data, 1, 1)
+		if first == "@P0@" then
+			local buf = bfs_(sub(data, 2))
+			local length = bln_(buf)
+			local dst = bcr_(length)
+			local opos = 0
+			local index = 1
+			local value = 0
+			local count = 0
+			while index <= length do
+				local byte_ = bru_(buf, index - 1)
+				local code = lookup64[strchar(byte_)]
+				if code then
+					value = value + code * (64 ^ (3 - count))
+					count = count + 1
+					if count == 4 then
+						count = 0
+						bw8_(dst, opos, floor(value / 65536))
+						bw8_(dst, opos + 1, floor(value % 65536 / 256))
+						bw8_(dst, opos + 2, value % 256)
+						opos = opos + 3
+						value = 0
+					end
+				elseif byte_ == 61 then
+					bw8_(dst, opos, floor(value / 65536))
+					opos = opos + 1
+					if index >= length or bru_(buf, index) ~= 61 then
+						bw8_(dst, opos, floor(value % 65536 / 256))
+						opos = opos + 1
+					end
+					break
+				end
+				index = index + 1
+			end
+			arr[i] = sub(bts_(dst), 1, opos)
+		elseif first == "@P1@" then
+			local buf = bfs_(sub(data, 2))
+			local length = bln_(buf)
+			local dst = bcr_(length)
+			local opos = 0
+			local idx = 1
+			while idx <= length do
+				local remain = length - idx + 1
+				local count = remain >= 5 and 5 or remain
+				local value = 0
+				local valid = count > 1
+				for j = 0, 4 do
+					local code
+					if j < count then
+						code = lookup85[strchar(bru_(buf, idx + j - 1))]
+						if not code then
+							valid = false
+							break
+						end
+					else
+						code = 84
+					end
+					value = value * 85 + code
+				end
+				if valid then
+					local b1 = floor(value / 16777216) % 256
+					local b2 = floor(value / 65536) % 256
+					local b3 = floor(value / 256) % 256
+					local b4 = value % 256
+					if count == 5 then
+						bw8_(dst, opos, b1)
+						bw8_(dst, opos + 1, b2)
+						bw8_(dst, opos + 2, b3)
+						bw8_(dst, opos + 3, b4)
+						opos = opos + 4
+					elseif count == 4 then
+						bw8_(dst, opos, b1)
+						bw8_(dst, opos + 1, b2)
+						bw8_(dst, opos + 2, b3)
+						opos = opos + 3
+					elseif count == 3 then
+						bw8_(dst, opos, b1)
+						bw8_(dst, opos + 1, b2)
+						opos = opos + 2
+					elseif count == 2 then
+						bw8_(dst, opos, b1)
+						opos = opos + 1
+					end
+				end
+				idx = idx + count
+			end
+			arr[i] = sub(bts_(dst), 1, opos)
+		end
+	end
+end
+"#;
+
 pub struct ConstantArray {
     threshold: f64,
     strings_only: bool,
@@ -864,6 +960,39 @@ impl Step for ConstantArray {
                     "local arr = ARR;",
                 ],
             };
+            // LuaU + mixed: 解码体走 buffer (buf_ 经 _G 取, 不直接写全局 buffer 名)
+            let luau_mixed = self.encoding == "mixed" && ctx.cfg.lua_version == LuaVersion::LuaU;
+            if luau_mixed {
+                lines.push(r#"local bfs_, bru_, bw8_, bln_, bcr_, bts_
+for _, bf in pairs(buffer) do
+    local pok, pr = pcall(bf, "\1")
+    if pok and pr ~= nil then bfs_ = bf end
+    local pok2, pr2 = pcall(bf, 1)
+    if pok2 and pr2 ~= nil then bcr_ = bf end
+end
+local pb200_ = bfs_("\200\1")
+local pb3_ = bfs_("\65\66\67")
+for _, bf in pairs(buffer) do
+    if bf ~= bfs_ then
+        local pok, pr = pcall(bf, pb200_, 0)
+        if pok and pr == 200 then bru_ = bf end
+    end
+    local pok3, pr3 = pcall(bf, pb3_)
+    if pok3 and pr3 ~= nil and pcall(function() return pr3 + 0 end) then bln_ = bf end
+    if pok3 and pr3 ~= nil and not pcall(function() return pr3 + 0 end) then bts_ = bf end
+end
+for _, bf in pairs(buffer) do
+    if bf ~= bfs_ then
+        local ta_ = bfs_("\0\0\0\0")
+        local pok, pr = pcall(bf, ta_, 3, 200)
+        if pok and pr == nil then
+            local tb_ = bfs_("\0\0\0\0")
+            local pok2, pr2 = pcall(bf, tb_, 0, 200)
+            if pok2 and pr2 == nil and bru_(tb_, 1) == 0 then bw8_ = bf end
+        end
+    end
+end"#);
+            }
             rng.shuffle(&mut lines);
             let mut code = b"do\n".to_vec();
             code.extend_from_slice(lines.join("\n").as_bytes());
@@ -881,7 +1010,7 @@ impl Step for ConstantArray {
                 _ => {
                     let t64 = create_lookup(ast, &b64, span, rng);
                     let t85 = create_lookup(ast, &b85, span, rng);
-                    let mut mixed = MIXED_BODY.as_bytes().to_vec();
+                    let mut mixed = if luau_mixed { MIXED_BODY_LUAU.as_bytes().to_vec() } else { MIXED_BODY.as_bytes().to_vec() };
                     mixed = replace_token(mixed, b"@P0@", &[prefix_0]);
                     mixed = replace_token(mixed, b"@P1@", &[prefix_1]);
                     code.extend_from_slice(&mixed);
