@@ -27,6 +27,10 @@ impl Rng {
         Rng::new(0)
     }
 
+    pub fn next_u64(&mut self) -> u64 {
+        self.inner.next_u64()
+    }
+
     // math.random()
     pub fn f(&mut self) -> f64 {
         (self.inner.next_u64() >> 11) as f64 / (1u64 << 53) as f64

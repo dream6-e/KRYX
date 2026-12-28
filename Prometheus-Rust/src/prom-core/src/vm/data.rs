@@ -13,19 +13,21 @@ use super::{Arg, KConst, Op, Proto};
 // rebuild() below so the same source works for every layout.
 const REBUILD_TEMPLATE: &str = r#"local ALPHA = "__ALPHA__"
 local BYT = {}
-local SUMA = 0
 for i = 1, 64 do
     local c = ALPHA:byte(i)
     BYT[c] = i - 1
-    SUMA = SUMA + c
 end
 local COLS = { __COL_A__, __COL_B__, __COL_C__, __COL_D__ }
 local OPCOL = __COL_OP__
 local function mix32(s)
     return (s * 1664525 + 1013904223) % 4294967296
 end
-local function derive(len, ins, noise)
-    local s = (SUMA * 2654435761 % 4294967296 + len * 40503 + ins * 97 + noise) % 4294967296
+local function derive_p(len, ins, noise, nonce)
+    local lo = nonce % 4294967296
+    local hi = (nonce - lo) / 4294967296
+    local s = (noise % 4294967296 + len * 40503 + ins * 97) % 4294967296
+    s = mix32((s + lo) % 4294967296)
+    s = mix32((s + hi) % 4294967296)
     local k = {}
     for i = 1, 7 do
         s = mix32(s)
@@ -41,26 +43,17 @@ local function derive(len, ins, noise)
         k[7],
     }
 end
-local function measure(P, acc)
+local function unseal(P, nonces, noise)
     local meta = P[__META__]
     if not meta then return end
-    acc[1] = acc[1] + #P[__CODE__]
-    acc[2] = acc[2] + meta[1]
-    local ch = P[__CHILDREN__]
-    if ch then
-        for i = 1, #ch do measure(ch[i], acc) end
-    end
-end
-local function unseal(P, idx, K)
-    local meta = P[__META__]
-    if not meta then return idx end
+    local K = derive_p(meta[2] * meta[1], meta[1], noise, nonces[P[__BOOT_KEY__]])
     local text = P[__CODE__]
     local n = meta[1]
     local radices, biases, ranges, lists, lines, groups =
         meta[3], meta[4], meta[5], meta[6], meta[7], meta[8]
     local A, B, C, D, E = K[1], K[2], K[3], K[4], K[5]
-    local a = (K[6] + idx * 7919) % 4294967296
-    local b = (K[7] + idx * 104729) % 4294967296
+    local a = K[6]
+    local b = K[7]
     local code, pos = {}, 1
     local opc, cols = {}, {}
     code[OPCOL] = opc
@@ -147,10 +140,9 @@ local function unseal(P, idx, K)
     local ch = P[__CHILDREN__]
     if ch then
         for i = 1, #ch do
-            idx = unseal(ch[i], idx + 1, K)
+            unseal(ch[i], nonces, noise)
         end
     end
-    return idx
 end
 local function rebuild(shards, count, root)
     local tables = {}
@@ -166,9 +158,7 @@ local function rebuild(shards, count, root)
         shards[i] = nil
     end
     local top = tables[root]
-    local acc = { 0, 0 }
-    measure(top[1], acc)
-    unseal(top[1], 1, derive(acc[1], acc[2], top[2]))
+    unseal(top[1], top[3], top[2])
     return top
 end
 "#;
@@ -177,6 +167,7 @@ pub fn rebuild(layout: &Layout) -> String {
     REBUILD_TEMPLATE
         .replace("__ALPHA__", &crate::lex::escape(layout.alpha.as_bytes()))
         .replace("__META__", &layout.fields.meta.to_string())
+        .replace("__BOOT_KEY__", &BOOT_KEY.to_string())
         .replace("__CODE__", &layout.fields.code.to_string())
         .replace("__LINE_BASE__", &layout.line_base.to_string())
         .replace("__CHILDREN__", &layout.fields.children.to_string())
@@ -241,6 +232,13 @@ fn list_table(tables: &mut Vec<Table>, regs: &[i64]) -> usize {
 // bit state. the update squares a 26 bit slice, which makes the mask non linear
 // in the position, and each mask only exposes 24 of the 64 state bits.
 
+/// Reserved key on each stored prototype table holding its 1-based index
+/// into the root nonce array. 0 cannot collide with field keys (>= 1024)
+/// or with the positional keys used by every other stored table.
+const BOOT_KEY: i64 = 0;
+/// Domain tag folded into per-prototype nonce derivation ("ENC1").
+const ENC_DOMAIN: u64 = 0x454e_4331;
+
 const STATE: i64 = 4294967296; // 2^32
 const LANE: i64 = 16777216; // 2^24
 const SQUARE: i64 = 67108864; // 2^26
@@ -273,6 +271,10 @@ struct Plan {
     values: Vec<i64>,
     text: String,
     children: Vec<Plan>,
+    // per-prototype encryption nonce and its 1-based slot in the root
+    // nonce array; both assigned by assign_nonces before encryption
+    nonce: i64,
+    desc_idx: i64,
 }
 
 fn field_bits(radix: i64) -> f64 {
@@ -421,6 +423,8 @@ fn plan_proto(proto: &Proto, layout: &Layout) -> Plan {
         lines,
         values,
         text: String::new(),
+        nonce: 0,
+        desc_idx: 0,
         children: proto
             .children
             .iter()
@@ -429,24 +433,24 @@ fn plan_proto(proto: &Proto, layout: &Layout) -> Plan {
     }
 }
 
-// total ciphertext characters and total instructions, walked in the same order
-// the runtime visits prototypes
-fn plan_totals(plan: &Plan) -> (i64, i64) {
-    let mut chars = (plan.width * plan.n) as i64;
-    let mut ins = plan.n as i64;
-    for child in &plan.children {
-        let (c, i) = plan_totals(child);
-        chars += c;
-        ins += i;
+/// Derive one prototype's encryption key from the build-wide noise and
+/// that prototype's own nonce. Mirrored exactly by `derive_p` in
+/// REBUILD_TEMPLATE; keep the two implementations in lock-step (the
+/// golden vectors in the tests pin the contract). All intermediates
+/// stay below 2^53 so Lua doubles represent them exactly: the nonce is
+/// split into low/high 32-bit halves rather than multiplied whole.
+pub fn derive_key_p(len: i64, ins: i64, noise: i64, nonce: i64) -> [i64; 7] {
+    fn mix(s: i64) -> i64 {
+        (s * 1664525 + 1013904223) % STATE
     }
-    (chars, ins)
-}
-
-pub fn derive_key(len: i64, ins: i64, noise: i64, alpha_sum: i64) -> [i64; 7] {
-    let mut s = (alpha_sum * 2654435761 % STATE + len * 40503 + ins * 97 + noise) % STATE;
+    let lo = nonce % STATE;
+    let hi = (nonce - lo) / STATE;
+    let mut s = (noise % STATE + len * 40503 + ins * 97) % STATE;
+    s = mix((s + lo) % STATE);
+    s = mix((s + hi) % STATE);
     let mut k = [0i64; 7];
     for slot in k.iter_mut() {
-        s = (s * 1664525 + 1013904223) % STATE;
+        s = mix(s);
         *slot = s;
     }
     [
@@ -460,11 +464,41 @@ pub fn derive_key(len: i64, ins: i64, noise: i64, alpha_sum: i64) -> [i64; 7] {
     ]
 }
 
-fn encrypt_plan(plan: &mut Plan, key: &[i64; 7], counter: &mut i64, alpha: &[u8]) {
-    let idx = *counter;
-    *counter += 1;
-    let mut a = (key[5] + idx * 7919) % STATE;
-    let mut b = (key[6] + idx * 104729) % STATE;
+/// SplitMix64-style spawn: one prototype's nonce from the build master
+/// and its structural uid. Distinct uids give uncorrelated nonces, so
+/// one prototype's key schedule says nothing about its siblings'.
+fn spawn_nonce(master: u64, uid: u64) -> i64 {
+    let mut x = master ^ uid.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ ENC_DOMAIN;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    // 53 bits: exactly representable as a Lua number.
+    (x >> 11) as i64
+}
+
+/// Assign each plan its nonce and 1-based slot in the root nonce array,
+/// in preorder (parent before children, children in order). The slot
+/// is stored on the prototype table itself (BOOT_KEY), so the Lua side
+/// needs no traversal-order assumption to find a prototype's nonce.
+fn assign_nonces(plan: &mut Plan, master: u64, uid: &mut u64, nonces: &mut Vec<i64>) {
+    plan.nonce = spawn_nonce(master, *uid);
+    *uid += 1;
+    plan.desc_idx = nonces.len() as i64 + 1;
+    nonces.push(plan.nonce);
+    for child in &mut plan.children {
+        assign_nonces(child, master, uid, nonces);
+    }
+}
+
+fn encrypt_plan(plan: &mut Plan, noise: i64, alpha: &[u8]) {
+    let key = derive_key_p(
+        (plan.width * plan.n) as i64,
+        plan.n as i64,
+        noise,
+        plan.nonce,
+    );
+    let mut a = key[5];
+    let mut b = key[6];
     let mut text = String::with_capacity(plan.width * plan.n);
     let mut cursor = 0usize;
     for pc in 1..=plan.n as i64 {
@@ -501,7 +535,7 @@ fn encrypt_plan(plan: &mut Plan, key: &[i64; 7], counter: &mut i64, alpha: &[u8]
     plan.text = text;
     plan.values = Vec::new();
     for child in &mut plan.children {
-        encrypt_plan(child, key, counter, alpha);
+        encrypt_plan(child, noise, alpha);
     }
 }
 
@@ -618,6 +652,7 @@ fn emit_proto(tables: &mut Vec<Table>, proto: &Proto, plan: &Plan, layout: &Layo
     };
 
     let mut table = Table::default();
+    table.entries.insert(BOOT_KEY, num_val(plan.desc_idx));
     table.entries.insert(
         layout.fields.code,
         Val::Scalar(KConst::Str(plan.text.clone().into_bytes())),
@@ -726,18 +761,20 @@ pub fn literal(value: &KConst) -> String {
 // returns (data table source, table count, root id)
 pub fn encode(proto: &Proto, layout: &Layout, rng: &mut Rng) -> (String, i64, i64) {
     let mut image = plan_proto(proto, layout);
-    let (chars, ins) = plan_totals(&image);
+    let master = rng.next_u64();
     let noise = rng.range(1, 16777215);
-    let alpha_sum: i64 = layout.alpha.as_bytes().iter().map(|b| *b as i64).sum();
-    let key = derive_key(chars, ins, noise, alpha_sum);
-    let mut counter = 1i64;
-    encrypt_plan(&mut image, &key, &mut counter, layout.alpha.as_bytes());
+    let mut nonces: Vec<i64> = Vec::new();
+    let mut uid = 0u64;
+    assign_nonces(&mut image, master, &mut uid, &mut nonces);
+    encrypt_plan(&mut image, noise, layout.alpha.as_bytes());
 
     let mut tables: Vec<Table> = Vec::new();
     let proto_index = emit_proto(&mut tables, proto, &image, layout);
     let mut root_table = Table::default();
     root_table.entries.insert(1, Val::Ref(proto_index));
     root_table.entries.insert(2, num_val(noise));
+    let nonce_index = num_table(&mut tables, &nonces);
+    root_table.entries.insert(3, Val::Ref(nonce_index));
     let root = push_table(&mut tables, root_table);
 
     let mut order: Vec<usize> = Vec::new();
@@ -809,6 +846,62 @@ mod tests {
         let top = Parser::parse_fragment(&mut ast, source.as_bytes(), sid, LuaVersion::Lua51)
             .expect("data literal parses");
         assert!(matches!(ast.node(top).kind, crate::ast::Kind::Top { .. }));
+    }
+
+    #[test]
+    fn derive_key_p_matches_golden_vectors() {
+        assert_eq!(
+            derive_key_p(12345, 678, 9012345, 123456789012345),
+            [395689, 174627, 35110, 400539, 840, 2294826503, 3509603258]
+        );
+        assert_eq!(
+            derive_key_p(100, 3, 42, 7),
+            [322547, 75524, 34451, 46509, 61, 2032207992, 1614033271]
+        );
+    }
+
+    #[test]
+    fn derive_key_p_is_nonce_sensitive() {
+        let a = derive_key_p(100, 3, 42, 7);
+        assert_ne!(a, derive_key_p(100, 3, 42, 8));
+        // the high half of the nonce must matter too, not just the low 32 bits
+        assert_ne!(a, derive_key_p(100, 3, 42, 7 + 4294967296));
+    }
+
+    #[test]
+    fn spawn_nonce_is_distinct_and_lua_exact() {
+        let master = 0x1234_5678_9abc_def0;
+        let mut seen = std::collections::HashSet::new();
+        for uid in 0..64u64 {
+            let nonce = spawn_nonce(master, uid);
+            assert!((0..(1i64 << 53)).contains(&nonce));
+            assert!(seen.insert(nonce), "nonce collision at uid {uid}");
+        }
+        assert_eq!(spawn_nonce(master, 3), spawn_nonce(master, 3));
+    }
+
+    #[test]
+    fn assign_nonces_gives_each_prototype_its_own_slot() {
+        let child = Proto {
+            code: vec![Ins::new(Op::Return0, vec![])],
+            ..Default::default()
+        };
+        let proto = Proto {
+            code: vec![Ins::new(Op::Return0, vec![])],
+            children: vec![child],
+            ..Default::default()
+        };
+        let layout = Layout::new(&mut Rng::new(11));
+        let mut plan = plan_proto(&proto, &layout);
+        let mut nonces = Vec::new();
+        let mut uid = 0u64;
+        assign_nonces(&mut plan, 0xdead_beef, &mut uid, &mut nonces);
+        assert_eq!(nonces.len(), 2);
+        assert_ne!(nonces[0], nonces[1]);
+        assert_eq!(plan.desc_idx, 1);
+        assert_eq!(plan.nonce, nonces[0]);
+        assert_eq!(plan.children[0].desc_idx, 2);
+        assert_eq!(plan.children[0].nonce, nonces[1]);
     }
 
     #[test]
