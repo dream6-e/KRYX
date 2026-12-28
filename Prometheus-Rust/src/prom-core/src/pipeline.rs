@@ -750,14 +750,20 @@ impl Pipeline {
 }
 
 /// Replace literal `nil` loads with a per-scope local: each block whose own
-/// statements mention nil gets `local <letter> = nil` at its head (letter is
-/// always a single character, chosen deterministically to avoid globals and
-/// single-letter declarations already in the block), and own-level nils in
-/// that block become references to it. Nested blocks get their own local.
-/// Marked keep_name + nil_local so renaming never lengthens the name and no
-/// other local in an affected scope reuses the letter.
+/// statements use nil more than NIL_LOCAL_MIN_USES times gets
+/// `local <letter> = nil` at its head (letter is always a single character,
+/// chosen deterministically to avoid globals and single-letter declarations
+/// already in the block), and own-level nils in that block become references
+/// to it. Blocks using nil at most that many times keep the literal `nil`:
+/// the declaration would cost more bytes than the references save. Nested
+/// blocks are judged independently on their own-level uses. Marked
+/// keep_name + nil_local so renaming never lengthens the name and no other
+/// local in an affected scope reuses the letter.
 fn localize_nils(ast: &mut Ast) {
     use std::collections::HashSet;
+    // A block localizes its nils only when its own-level nil uses exceed
+    // this count; at or below it the literals stay as they are.
+    const NIL_LOCAL_MIN_USES: usize = 3;
     // The in-process AST is a DAG: earlier steps share nodes between scopes.
     // A Nil node mounted under two blocks can only be replaced in place once;
     // shared nils therefore reference one chunk-level local (declared at the
@@ -842,6 +848,20 @@ fn localize_nils(ast: &mut Ast) {
         "q".to_string()
     }
 
+    fn count_own_nils(ast: &Ast, node: crate::ast::NodeId, count: &mut usize) {
+        match ast.kind(node) {
+            Kind::Nil => *count += 1,
+            Kind::Block { .. } => {}
+            _ => {
+                let mut ch = Vec::new();
+                ast.children(node, &mut ch);
+                for c in ch {
+                    count_own_nils(ast, c, count);
+                }
+            }
+        }
+    }
+
     fn replace_own_nils(
         ast: &mut Ast,
         node: crate::ast::NodeId,
@@ -917,8 +937,18 @@ fn localize_nils(ast: &mut Ast) {
             Kind::Block { stmts } => stmts,
             _ => return,
         };
+        // Judge this block on its own-level nil uses before nested blocks
+        // are rewritten (shared DAG nodes could otherwise already be
+        // mutated to Var when counted here).
+        let mut own_nils = 0usize;
+        for &s in &stmts {
+            count_own_nils(ast, s, &mut own_nils);
+        }
         for &s in &stmts {
             process_nested(ast, s, globals, shared_nils, top_block, chunk_sym);
+        }
+        if own_nils <= NIL_LOCAL_MIN_USES {
+            return;
         }
         let mut nil_sym: Option<crate::ast::SymId> = None;
         for &s in &stmts {
