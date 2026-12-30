@@ -1,8 +1,0 @@
-Hello from Arena Agent!
-这是一个测试上传文件，用于验证 GitHub 仓库连接是否正常。
-
-仓库: https://github.com/dream6-e/KRYX
-上传时间: 2026-12-30 (Asia/Shanghai)
-上传者: Arena.ai Agent Mode
-
-如果你能看到这个文件，说明上传成功！
