@@ -7,8 +7,8 @@
 | 文件 | 说明 | 体积 |
 |---|---|---|
 | `print.lua` | 混淆前的明文输入 | 557 B |
-| `print.obfuscated.lua` | **default 模式**混淆产物 | 88,506 B（159×） |
-| `print.obfuscated.MB.lua` | **MB 模式**混淆产物 | 50,665 B（91×） |
+| `print.obfuscated.lua` | **default 模式**混淆产物 | 88,630 B（159×） |
+| `print.obfuscated.MB.lua` | **MB 模式**混淆产物 | 51,014 B（92×） |
 | `README.md` | 本说明 | — |
 
 ## 生成方式
@@ -24,95 +24,92 @@ kryvex-simple print.lua MB       # → obfuscated.lua（MB 模式）
 
 1. **等价性能优化**（不改变判定结果）：`map_string` 反向计数索引、`dump.rs` 常量池下标索引、两处正则改 `LazyLock`。
 2. **文件拆分**：`Generator.rs` 拆出 `Generator/chacha_layer.rs`，`Generator/impl_generator.rs` 拆出
-   `Generator/impl_generator/build_internal.rs`，并做了纯空白断行（原先 2.6 万 / 3.4 万字符的单行已消除）。
-3. **payload 不再直接赋值**，改为随机下标的嵌套表 + 恒真/恒假条件写入：
+   `Generator/impl_generator/build_internal.rs`，并做了纯空白断行。
+3. **payload 不再直接赋值**，改为随机下标的嵌套表 + 恒真/恒假条件写入（`KT[VP][VL] = ([=[KRYVEX…]=])`），
+   详见上一版说明；只影响 default 模式。
 
-   ```lua
-   -- 旧
-   local KT = ([=[KRYVEX…]=])
+4. **cf_wrap 的直通控制流变量：只留 `_` 一种，在同一条控制流里重复使用。**
 
-   -- 新
-   local VP,VL = <随机数字1>, <随机数字2>
-   local KT = {[VP]={[VL]=nil}}
-   if <恒真条件> or <恒假条件> then
-       KT[VP][VL] = ([=[KRYVEX…]=])
-   end
-   ```
-
-   后续两处使用相应改为 `KT[VP][VL]`。随机数字本身由项目的数值混淆器生成，所以键与条件在产物里
-   都表现为解码调用；`if` 的第一个分支恒真、第二个恒假，`or` 短路后必定执行赋值。
-   只影响 default 模式（MB 模式的 payload 走随附二进制，文本层没有这个字面量）。
-
-4. **cf_wrap 生成不被重命名的特殊控制流变量 `_`**（本版新增）。
-
-   `src/VM/cf_wrap.rs` 暴露一张直通名单，压缩器按名字原样输出，不参与改名：
+   `src/VM/cf_wrap.rs` 只暴露一个名字，压缩器按名字原样输出、不参与改名：
 
    ```rust
-   pub const CF_KEEP: [&str; 3] = ["_", "__", "___"];
+   pub const CF_KEEP: [&str; 1] = ["_"];
    ```
 
-   - 解码器入口由 `local _;` 扩为 `local _, __;`（`src/VM/packer.rs` 的三处 marker 同步改掉）；
-     数值 `for` 的循环变量从 `__` 让位改成 `___`，避免遮蔽刮擦变量 `__`。
-   - 每条 wrapper 前缀统一赋值 `_,__=<随机1>,<随机2>;`，两个值都在生成期确定，
-     所以判断真假依旧精确可推算（wrapper 执行 BODY 恰好一次的铁律不变）。
-   - 原子判断新增 `_`/`__` 组合形态：`(_+__)>=20`、`(_-__)<500`、`(_%13+__)>4000`、
-     `(5*_-__)>8000`、`(__*3+_)<=90000`，以及 `not _` / `not(__)`；原子选择权重从
-     60% 提到 80% 偏向 `_` 家族。死分支新增 `do __ = N; return __ end` 形态。
-   - 压缩器侧：`ScopeResolver::decl_name` 这张只写不读的表正式启用，`live_vars` 分配短名之前
-     先查 CF_KEEP 命中即直通；`_`/`__`/`___` 同时进参数避让表与 `emitted_names` 占位表。
-     短名分配器只用字母，永不产出下划线名，所以不会与别的变量抢名字。
+   - 解码器入口仍是 `local _;`（上一版临时加的 `__, ___` 已撤掉，`src/VM/packer.rs` 的三处 marker 同步回退）。
+   - 每条 wrapper 前缀 `_=V;`（V 本次随机），值在生成期确定 → 真假照旧精确推算，
+     "wrapper 执行 BODY 恰好一次"的铁律不变。**因为前缀与改动前同长，产物体积基本不变。**
+   - 原子判断从 5 种扩到 8 种，其中 4 种**让 `_` 在同一条判断里出现两次**：
+     `_ op b`、`(_±k) op b`、`_%m op r`、`(m*_) op b`、
+     `(_+k) op (_-j)`、`(_*m) op (_+k)`、`_%m op _%m2`、`(_*2-_) op b`。
+   - 死分支形态 `do _ = N; return _ + _ end`；数值 `for` 的循环变量回到 `__`
+     （它不是直通名，会被正常改名，只要不叫 `_` 就不会遮蔽 upvalue）。
+   - 原子选择权重 80% 偏向 `_`；压缩器侧沿用本版接线的 `ScopeResolver::decl_name`
+     直通分支（此前这张表只写不读），`_` 同时进参数避让表与 `emitted_names` 占位表。
 
-   产物里直接可见（下面 5 行都是从本分支这份 `print.obfuscated.lua` 原样截出来的）：
+   本分支这份 `print.obfuscated.lua` 里的原文片段：
 
    ```lua
-   local _,__;
-   _,__=72669,50297;if not _ then return 3168 else U=R.rN-Z+1;end;
-   _,__=16304,51807;repeat if not(_>=74)then do _=3774;return _;end;end Z=Z+0X_000_3 until not((wq-0B1001_10)>2720)else
-   repeat if not(not((_-__)<0X_000B_bCD))then if(not(wl<=(wH+0x2D)
-   for ___=1,1 do if ___==0x_001_ then R.tk=Q:UR(R)else return _;end;end
+   local _;
+   _=40876;repeat if(_+66)<(_-46)then return _;end V=""until not(((iy-2)<=6223 and not(ie>iq)))
+   _=335;return _+_;end;end _=0X0D7_7_;if _%64~=19 then Z,Iy,Is,Iz=R.SW,R.ST,R.SQ,R.S...
+   end _=57453;repeat W=V%256 until not(not((iq+58)~=ie))
+   do _=7646;return _+_;end
    ```
 
-   同一份里还有 `(_%0X11_+__)~=16796`、`(_%0x37+__)>5250`、`(__>87785)` 这类组合判断，
-   以及死分支形态 `do __=0x...;return __`（`return __` 出现 12 次，`__=` 赋值 80 次）。
+   同一份里出现的双 `_` 判断还有 `(_*2)>=(_+67)`、`(_*0X03)<(_+14)`、`(_*6)~=(_+48)`、
+   `(_+113)>(_-0b1)`（共 9 处）；`return _+_` 14 处、`not(_)` 9 处、`not _` 12 处。
 
-   **占比实测（这份产物自身）**：代码段里 `_`/`__`/`___` 出现 **319** 次，
-   `a`/`b`/`c`/`d` 出现 168 次 —— 而这 168 次里还混着被改名后恰好是单字母的其它变量，
-   属保守分母 → cf 控制流变量里 `_` 家族占 **65.5%**（同一份代码多跑几次在 65%~78% 之间浮动）。
-   生成侧另有单元测试 `VM::cf_wrap::cf_keep_tests::cf_keep_share_at_least_40_percent`，
-   用 4000 条 wrapper 只统计脚手架标识符（剔除功能语句）得 **69.4%**，断言下限 40%。
+   **占比实测（这份产物自身）**：代码段里 `_` 出现 **215** 次，`a/b/c/d` 出现 117 次
+   （117 里还混着改名后恰好是单字母的其它变量，属保守分母）→ cf 控制流变量里 `_` 占 **64.8%**。
+   多跑几次在 63%~68% 之间。生成侧单元测试
+   `VM::cf_wrap::cf_keep_tests::cf_keep_share_at_least_40_percent`（4000 条 wrapper，只统计脚手架
+   标识符、剔除功能语句）断言下限 40%。
+   MB 模式：解码器整段进 lz4+base85，文本层只剩 24 处 `_`，占比口径对 MB 不适用。
 
-   MB 模式说明：MB 的解码器整段进 lz4+base85，文本层只剩 27 处 `_` 家族，
-   上面那个占比对 MB 不适用（不是没生效，是被封在 payload 里）。
+5. **boot 启动段改回普通调用**（此前被回滚，本轮恢复）。
 
-## 未包含（此前误记为已包含，这里更正）
+   `src/VM/VM_Backend/Generator/impl_generator/build_internal.rs` 里三处取值不再是环境表字符串索引：
 
-- **`nw["select"]` / `nw["setfenv"]` / `nw["getfenv"]` 改普通调用**：这个改动在 payload 那一轮
-  从 `src_before_plain` 快照回灌 `build_internal.rs` 时被连带回滚了，现在源码仍是
-  `local v=boot["select"] or select;` / `local rsf=boot["setfenv"];local rgf=boot["getfenv"];`
-  的字符串索引形态。本分支的 default 产物里能搜到 `["select"]` 1 处、`["setfenv"]` 2 处、
-  `["getfenv"]` 2 处（MB 产物整段进 payload，文本层搜不到）。也就是说，上一版 README 里
-  "已改为普通调用"那一条对已上传产物并不成立，特此更正。
-  要恢复需要重改一次并重新走完整验证，等你确认再做。
+   ```lua
+   -- 旧（上一版产物里的实际形态）
+   local r = boot["select"] or select;
+   local SI = boot["setfenv"]; local SM = boot["getfenv"];
+
+   -- 新
+   local r = select;
+   local SI = setfenv; local SM = getfenv;
+   ```
+
+   产物里对应 `local xy=setfenv;local xs=getfenv;`；`select` 则被后续层折叠成 42 个位置
+   参数之一（`...,bit32.bnot,select,table.unpack,...` 传参，函数体内 `local tv=r;`），
+   所以产物里 `["select"]` 出现 **0** 次。
+   保留 `Qs["setfenv"]=zU` / `Qs["getfenv"]=zR` 两处**表键写入**——那不是取值，而是 VM 虚拟
+   全局表的定义方式，改成普通赋值会让 shim 失效（产物里仍能搜到 `["setfenv"]`/`["getfenv"]` 各 1 处，
+   就是这两次写入）。
+
+   > 说明：这个改动此前在 `ba2ad5c` 做过，但 payload 那一轮从 `src_before_plain` 快照回灌
+   > `build_internal.rs` 时把它连带覆盖掉了，所以上一版分支上的产物实际是字符串索引形态，
+   > 上一版 README 的那一条对已上传产物不成立。本轮已恢复并重新验证。
 
 ## 已验证
 
-- 用 Luau 分别执行明文与两份产物，**stdout / stderr / 退出码逐字节一致**（本目录这两份已实测）。
-- `cargo test --release`：**106 passed / 0 failed**（原 102 + 本版新增 4：CF_KEEP 占比下限、
-  wrapper 括号配平、压缩器直通、norename 不变）。
+- 用 Luau 执行明文与两份产物，**stdout / stderr / 退出码逐字节一致**（本目录这两份已实测）。
+- 模式覆盖：`default` / `MB` / `debug` / `debug norename` 四种产物**全部逐字节一致**，
+  且四种模式下 `["select"]` 均为 0。
+- `cargo test --release`：**106 passed / 0 failed**（含 CF_KEEP 占比下限、wrapper 括号配平、
+  压缩器直通、norename 不变四个测试）。
 - `test/` 全量回归（20 用例）：**18 PASS / 2 DIFF / 0 FAIL**（2 个 DIFF 是 benchmark 自计时输出）。
 - 压测：18 文件 × 25 轮 × 2 模式 → **default 450/450、MB 450/450** 逐字节一致。
-- `debug` 模式产物同样通过逐字节一致校验（roblox.lua：debug 产物 `_` 家族 337 处）。
-- 与改动前单独编的一份二进制做 A/B（各 2~3 次生成、产物运行取 5 次中位数）：
+- A/B：与"cf_wrap 改动之前"单独编的一份二进制对比（各 3 次生成、产物运行取 5 次中位数）：
 
-  | 输入 | 体积 旧 → 新 | 产物运行 旧 → 新 |
+  | 输入 | 体积 | 产物运行 |
   |---|---|---|
-  | print.lua | 89,072 / 89,079 → 89,555 / 88,721 B | 31.4 / 33.4 → 33.4 / 29.1 ms |
-  | roblox.lua | 150,846 / 150,733 → 151,830 / 151,206 B | 51.8 / 53.9 → 53.8 / 52.9 ms |
-  | benchmark.lua | 94,646 / 94,349 → 94,333 / 94,099 B | 2100.6 / 2522.9 → 2043.3 / 2385.0 ms |
+  | print.lua | 88,691 → 88,764 B（+0.08%） | 29.3 → 29.5 ms |
+  | roblox.lua | 151,907 → 151,349 B（−0.37%） | 51.3 → 52.6 ms |
+  | benchmark.lua | 93,347 → 93,752 B（+0.43%） | 2209.2 → 1950.2 ms |
 
-  两轮结果合起来看：体积变动 −0.4% ~ +0.7%，与产物本身的运行间随机浮动（±0.5%）同量级；
-  运行时间在噪声范围内，热循环（benchmark 2~2.5 s）没有回归。混淆耗时本身不变（~0.08 s）。
-- `norename` 语义不变：CF_KEEP 只是"改名时跳过"，关闭改名时所有名字照旧原名直出。
+  体积与运行都在产物本身的随机浮动范围内；热循环（benchmark 2 s 级）没有回归。混淆耗时不变（~0.08 s）。
 
 同一输入每次生成的产物**不完全相同**（壳内随机名与随机布局，当前版本没有 `--seed`），
 所以上面这两份是某一次运行的快照。
