@@ -1,6 +1,7 @@
 # KRYX 混淆例子（print.lua）
 
-本分支是一个**空分支**：只放例子文件，不含 `main` 里的工具链大包（dotnet-sdk 分卷、环境.zip 等）。
+本分支只放例子文件与**混淆器源码压缩包**，不含 `main` 里的工具链大包（dotnet-sdk 分卷、环境.zip 等）。
+源码以 zip 形式提供，仓库里不铺开源码文件树。
 
 ## 文件
 
@@ -10,6 +11,7 @@
 | `print.obfuscated.lua` | **default 模式**混淆产物 | 88,630 B（159×） |
 | `print.obfuscated.MB.lua` | **MB 模式**混淆产物 | 51,014 B（92×） |
 | `README.md` | 本说明 | — |
+| `kryvex-src.zip` | 混淆器源码包：82 个 `.rs` + `Cargo.toml`/`Cargo.lock` + `EnvGateBootstrap.lua` + 包内 README | 220,247 B（解压 834,008 B / 108 项） |
 
 ## 生成方式
 
@@ -113,3 +115,42 @@ kryvex-simple print.lua MB       # → obfuscated.lua（MB 模式）
 
 同一输入每次生成的产物**不完全相同**（壳内随机名与随机布局，当前版本没有 `--seed`），
 所以上面这两份是某一次运行的快照。
+
+## 源码包 `kryvex-src.zip`
+
+sha256 `ba10d3b02a55655951750fd1b637727f0ef6fe565b9c6e385598662b7adce6ad`
+
+只含混淆器本体：`src/**`（82 个 `.rs` + `src/VM/VM_Backend/EnvGateBootstrap.lua`）、`Cargo.toml`、
+`Cargo.lock`、`.gitignore`、一份构建/用法 README。不含测试用例（`test/`）、压测脚本（`test.sh`、
+`kryx_fuzz.sh`）、构建产物（`target/`）与历史运行结果（`test-results/`、`fuzz-results/`）。
+
+包内 README 已写明两条组织约束与两个不能删的文件；要点：
+
+- 单个 `.rs` ≤ 45 KB，每个目录内 `.rs` ≤ 10 个；超限部分用 `#[path]` 挂进子目录，
+  **模块路径不变**，所以引用处一行都不用改。
+- `src/VM/VM_Backend/EnvGateBootstrap.lua` 被 `EnvGate.rs` 用 `include_str!` 编进二进制。
+- `src/VM/VM_Backend/Generator/impl_generator/build_internal_tail.rs` 由 `build_internal.rs`
+  用 `include!` 在表达式位置引回（`build_internal` 是一个整函数，按模块拆不开）。
+
+### 从包里的源码实测（不是照抄项目目录的结果）
+
+在 `/home/user/srcpkg/kryvex-src` 这个**解压出来的独立副本**上跑的：
+
+| 检查 | 结果 |
+|---|---|
+| `cargo build --release --offline`（含依赖全量编译） | 0 error / 0 warning，1m29s |
+| `cargo test --release` | **106 passed / 0 failed** |
+| 用包内二进制生成 `print.lua` | default 89,918 B、MB 51,670 B |
+| `luau` 运行明文 / default 产物 / MB 产物 | stdout 三者**逐字节相同**（101 字节） |
+
+同一份源码在项目目录里另跑过：`kryx_fuzz.sh 25` → **450/450**，`kryx_fuzz.sh 25 MB` → **450/450**
+（fail / opaque_err / timeout 全 0），`test.sh` → **18 PASS / 2 DIFF / 0 FAIL**（2 个 DIFF 是 benchmark 的耗时行）。
+
+构建命令：
+
+```bash
+unzip kryvex-src.zip && cd kryvex-src
+cargo build --release          # → target/release/kryvex-simple
+kryvex-simple print.lua        # → obfuscated.lua（default）
+kryvex-simple print.lua MB     # → obfuscated.lua（MB）
+```
